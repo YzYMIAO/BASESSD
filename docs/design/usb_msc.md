@@ -131,8 +131,10 @@ tud_msc_read10_cb / write10_cb
 立即重入回调（伪造一次传输完成事件），单线程主循环下 `ftl_service` 永远轮不到，
 表现为 `tud_task` 内死循环 + 看门狗复位。
 
-为什么需要 bounce buffer：USB 端点缓冲在主机复位/拔出后会被协议栈立刻复用
-（重新收 CBW）。FTL 只持有本模块的静态 bounce buffer，完成时再拷回端点缓冲。
+为什么需要 chunk ring：USB 端点缓冲在主机复位/拔出后会被协议栈立刻复用（重新收
+CBW），FTL 不能直接持有它。本仓用两块 **16 KiB chunk ring**（AXI `.bss`，32 B 对齐）：
+TinyUSB 通过 `tud_msc_xfer_buf_get_cb` 取一块，DWC2 把 READ/WRITE 数据 chunk 直接
+DMA 到该块；槽只持有 ring 块指针，FTL 消费完由槽归还，不再做 bounce 拷贝。
 
 ---
 
@@ -143,7 +145,7 @@ flowchart TD
     HOST["PC host"] -->|"USB Type-C / OTG_FS 12 Mbps"| PCD["TinyUSB DWC2 port + USBD core"]
     PCD -->|"tud_task() 在主循环；ISR 只做传输"| MSC["MSC class callbacks / usb_msc_task"]
     MSC -->|"SCSI: INQUIRY / READ CAPACITY / READ(10) / WRITE(10) / SYNC CACHE"| CTRL["ssd_controller_submit / ssd_req_s"]
-    CTRL -->|"512B sector ↔ FTL LBA 1:1；稳定 bounce buffer"| FTL["现有 FTL / FC / NAND"]
+    CTRL -->|"512B sector ↔ FTL LBA 1:1；16 KiB chunk ring"| FTL["现有 FTL / FC / NAND"]
 ```
 
 #### A.4.1 分层职责
@@ -173,13 +175,18 @@ flowchart TD
 - **单条 SCSI 命令在飞**（BOT 串行）；但同一条 WRITE(10) 的**两个 chunk** 可以同时在飞
   —— 写路径需要 1 chunk lookahead：缓存程序序列里 chunk k 的最后一页由 chunk k+1 的
   第一条命令的 `FAIL_CACHE` 确认（`docs/design/ftl_design.md` §3.16）。
-- 三个槽（`usb_msc_slot_s`）：0/1 是数据槽，各带 16 KiB bounce（AXI `.bss` / DTCM，
-  CPU-only）+ 一个 `ssd_req_s`；2 号是无 bounce 的控制槽（FLUSH/UNMAP）。
-  bounce 必须活到该槽的 FTL 完成（FTL 可能因背压延后消费）。
-- WRITE = **volatile write cache**：端点缓冲 → 拷进槽 bounce → 提交 → **立即回流控回执**
-  （`tud_msc_async_io_done(length)`，**含一条命令的最后一段**）。主机因此不必等
-  最后一页的 `FAIL_CACHE` 就能发下一条命令 ⇒ FTL 的设备 cache 序列可以跨 host 命令延续
-  （`ftl_design.md` §3.16.5）。槽位保留到 FTL 完成（只回收缓冲，不再发 CSW）。
+- 三个槽（`usb_msc_slot_s`）：0/1 是数据槽，各持一个 16 KiB ring chunk 指针 + 一个
+  `ssd_req_s`；2 号是无数据缓冲的控制槽（FLUSH/UNMAP）。ring 块必须活到该槽的 FTL
+  完成（FTL 可能因背压延后消费）。
+- **chunk ring**：两块 16 KiB，`s_ring_buf` 在 AXI `.bss`、32 B 对齐；TinyUSB 通过
+  `tud_msc_xfer_buf_get_cb` 取块，DWC2 直接把 READ/WRITE 数据 chunk DMA 到该块。
+  协议栈与槽各持一个引用（`ring_cls` / `ring_slot`），两者都释放才归还；
+  归还后调用 `tud_msc_xfer_buf_available()` 唤醒等待缓冲的协议栈。
+- WRITE = **volatile write cache**：TinyUSB 填满 ring chunk 后槽接管引用 → 提交 →
+  **立即回流控回执**（`tud_msc_async_io_done(length)`，**含一条命令的最后一段**），
+  FTL 直接消费 ring chunk，不再 bounce 拷贝。主机因此不必等最后一页的 `FAIL_CACHE`
+  就能发下一条命令 ⇒ FTL 的设备 cache 序列可以跨 host 命令延续（`ftl_design.md`
+  §3.16.5）。槽位保留到 FTL 完成（只回收 ring 引用，不再发 CSW）。
   FTL 侧对应地把**组完成点**提前到「页编程完成」（早回执，RISK-CACHE-27）：同一 LBA 在
   FTL 组完成后立刻读，读覆盖层直读刚编程的页。
   已回执的写段之后失败 ⇒ 置 **deferred error**，由**下一条** READ/WRITE/FLUSH 命令的 CSW
@@ -187,17 +194,79 @@ flowchart TD
   再落回控制器自己的标志——早回执后 FAILC 的结论只存在于 FTL 的粘性标志里。
   （承载错误的那条命令会设置 MEDIUM ERROR / WRITE ERROR sense；TinyUSB 侧补丁保证
   应用设置的 sense 不被默认 NOT READY 覆盖，见 `known_open_items.md` RISK-USBC-01。）
-  两槽都占用时写回调返回 `TUD_MSC_RET_BUSY`（数据留在端点缓冲重投）。
+  两槽都占用时写回调返回 `TUD_MSC_RET_BUSY`，协议栈等 ring 块归还后重投。
+- **READ 流式**：TinyUSB 先取一块 ring chunk 交给 FTL；FTL 把页数据直接写进
+  `stage`，按 512 B 段置 `ready_mask`。协议栈每次回调只取 `sent_len` 起连续就绪的
+  前缀（partial），已就绪就同步返回字节数，未就绪返 `ASYNC`，由
+  `tud_msc_async_io_done()` 交付；整 chunk 发完且组完成才归还 ring。读路径没有
+  bounce 拷贝，也不需要 lookahead。
 - 打开中的写序列会占用一个槽直到 FTL 收尾（空闲 1 s / 下一条命令 / flush 触发 padding
   END）⇒ 该槽在此期间占用 host gate，CLI 命令报 busy 或排队。
-- READ：USB 端点缓冲 → 提交到槽 bounce → 完成 → 拷回端点缓冲 → USB IN（不需要 lookahead）。
-- 主机复位/拔出时在飞槽标记 `discard`：完成后只收尾，不回写 USB 缓冲。
+- 主机复位/拔出时在飞槽标记 `discard`（session 代次变化）：完成后只收尾，不交付数据，
+  并归还 ring 引用。
 - 不支持多 LUN；支持 SCSI UNMAP（逐 range 走 controller 的异步 TRIM，全部 range
   完成后才回 CSW，保证与后续写的顺序）。
 
+**ring 引用生命周期**
+
+```mermaid
+flowchart LR
+    F["free<br/>cls=0 slot=0"] -- "xfer_buf_get" --> C["class 持有<br/>cls=1 slot=0"]
+    C -- "写槽接管 / 读 stage" --> B["class + slot<br/>cls=1 slot=1"]
+    B -- "协议栈 put" --> S["slot 持有<br/>cls=0 slot=1"]
+    S -- "槽完成 / 会话丢弃" --> F
+    C -- "reset / 错误" --> F
+```
+
+读图要点：读流式的 `stage` 由 slot 引用保到整 chunk 完成；逐 partial 的 put 只清
+`cls`，不能提前释放 ring。
+
+**READ 流式交付**
+
+```mermaid
+sequenceDiagram
+    participant H as Host
+    participant U as TinyUSB
+    participant M as usb_msc
+    participant F as FTL
+    H->>U: READ(10)
+    U->>M: read10_cb（取 ring chunk）
+    M->>F: 提交读请求
+    loop 每页/子操作就绪
+        F-->>M: page ready（512 B 段）
+        M->>M: 标记 ready_mask，取连续前缀
+        M-->>U: async_io_done(partial)
+    end
+    F-->>M: 组完成
+    M-->>U: 剩余 partial / 整 chunk 完成
+    U-->>H: data + CSW
+```
+
+读图要点：`read_error` 后剩余 partial 直接报错，不能返回部分成功。
+
+**WRITE 直写 ring**
+
+```mermaid
+sequenceDiagram
+    participant H as Host
+    participant U as TinyUSB
+    participant M as usb_msc
+    participant F as FTL
+    H->>U: OUT data chunk
+    U->>M: DWC2 DMA 到 ring，write10_cb（ASYNC）
+    M->>F: 提交写；槽接管 ring
+    M-->>U: 提交即回执（非 FUA）
+    U-->>H: CSW success
+    F-->>M: 页编程/确认完成
+    M->>M: 释放槽与 ring 引用
+```
+
+读图要点：WRITE 的 ring 块在 FTL 消费完之前不能归还；host 的提前回执不等于 FTL
+已经释放 ring。
+
 ---
 
-#### A.4.3 一次 SCSI 读写的路径
+#### A.4.4 一次 SCSI 读写的路径
 
 ```mermaid
 sequenceDiagram
@@ -242,7 +311,7 @@ CBW (Command Block Wrapper) → data → CSW (Command Status Wrapper)
 | 维度 | 当前（TinyUSB U 盘） | 主流 SSD 主控 |
 |---|---|---|
 | Host 接口 | USB MSC BOT（CBW/CSW），单命令 | NVMe over PCIe：多 SQ/CQ、doorbell、MSI-X、PRP/SGL、Admin/IO 命令集 |
-| 数据面 | STM32 FMC 单通道、PIO、512B | 多 channel / 多 die / 多 plane，ONFI/Toggle，DMA，硬件 ECC/LDPC 流水线 |
+| 数据面 | STM32 FMC 单通道、页数据 MDMA + 短传输 PIO、512B | 多 channel / 多 die / 多 plane，ONFI/Toggle，DMA，硬件 ECC/LDPC 流水线 |
 | FTL 映射 | L2P + journal/checkpoint，无 P2L | L2P + P2L（band/chunk），SLC cache，复杂 GC/WL/read-retention |
 | DRAM | DRAM-less：SRAM + NAND 快照 | DRAM 表 + nvcache；或 DRAM-less 分支 |
 | 掉电 | journal/CP，无超级电容 PLP | PLP/supercap、完整元数据一致性、原子写 |
@@ -253,7 +322,7 @@ CBW (Command Block Wrapper) → data → CSW (Command Status Wrapper)
 
 #### A.6.1 已经对齐的部分
 
-- HIL / FTL / FCC / DRAM 分层（`docs/design/fc_nand_design.md §6.2`）
+- HIL / FTL / FC / DRAM 分层（`docs/design/fc_nand_design.md §6.2`）
 - 命令/完成模型（FTL op tag + completion table）
 - L2P / GC / WL / journal / checkpoint / 掉电恢复
 - DRAM-less 方向（SRAM + NAND 快照）

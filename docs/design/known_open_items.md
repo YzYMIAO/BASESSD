@@ -6,7 +6,9 @@
 >
 > **怎么读**：先看下面的未闭合看板；按模块的完整条目见各分节；已闭合 / 不实现见 [known_closed_items.md](known_closed_items.md)。
 >
-> **板端基线**：最近一次整镜像板端验证为 `e1760dd`（2026-11-22）；其后 27 个提交（含 FC / 平台 / HIL 重构）未上板复验。条目内的上板证据均指当时镜像。
+> **板端基线**：2026-11-29 16:15:26 `release_ut.elf`（工作树未提交）全量 UT **318/318 + 5 SKIP**；
+> H2testw 415/423 MB 0 错误（写 1.04 / 读 1.05 MB/s），CDM SEQ1M 1.05/1.05、RND4K 0.79/0.84 MB/s。
+> 产品 `release.elf` 的 H2testw/CDM 尚未复跑。条目内的上板证据均指当时镜像。
 
 ## 0. 未闭合看板
 
@@ -19,11 +21,11 @@
 | 待定位 | 根因未明 | 9 |
 | 待验证 | 实现完成，缺板端证据 | 1 |
 | 待实现 | 功能/验证未开始 | 26 |
-| 进行中 | 已做一部分 | 4 |
+| 进行中 | 已做一部分 | 7 |
 | 待外部 | 等硬件/测试源/第三方 | 16 |
 | 信息 | 判定结论/维护不变量 | 20 |
 
-> 已闭合 / 不实现：405 / 44 → [known_closed_items.md](known_closed_items.md)
+> 已闭合 / 不实现：411 / 44 → [known_closed_items.md](known_closed_items.md)
 <!-- /ledger-stats:end -->
 
 ### 0.2 待用户裁决（待决策）
@@ -86,15 +88,15 @@
 | 5. GC / 迁移 / Journal / wbuf | 0 | 3 | 0 | 0 | 0 | 0 | 0 | 3 |
 | 6. 磨损均衡 / BBT / 坏块 | 0 | 0 | 0 | 4 | 0 | 0 | 1 | 5 |
 | 7. FTL 服务 / 后台调度 / 完成组 | 0 | 2 | 0 | 0 | 0 | 0 | 1 | 3 |
-| 8. FTL↔FC 接口 / handle 契约 | 0 | 0 | 0 | 3 | 0 | 1 | 0 | 4 |
+| 8. FTL↔FC 接口 / handle 契约 | 0 | 0 | 0 | 2 | 0 | 1 | 0 | 3 |
 | 9. FC-NAND（队列 / 池 / 引擎 / ECC / CRC / PAA） | 0 | 0 | 0 | 2 | 0 | 2 | 0 | 4 |
 | 10. NAND / FMC / 拓扑 / 时序 | 0 | 3 | 0 | 1 | 1 | 11 | 2 | 18 |
 | 11. HIL（USB MSC / host queue / controller） | 0 | 0 | 0 | 3 | 0 | 0 | 3 | 6 |
 | 12. CLI / 观测 / 调试 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | 13. 平台（timer / watchdog / logging / fault capture / build） | 0 | 0 | 0 | 3 | 0 | 0 | 4 | 7 |
 | 14. UT / 测试基础设施 | 0 | 0 | 0 | 1 | 1 | 2 | 5 | 9 |
-| 15. 类型 / 契约 / 架构 / 跨模块 | 0 | 0 | 0 | 1 | 0 | 0 | 2 | 3 |
-| 16. 文档 / 开源 / 发布 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 |
+| 15. 类型 / 契约 / 架构 / 跨模块 | 0 | 0 | 0 | 1 | 3 | 0 | 2 | 6 |
+| 16. 文档 / 开源 / 发布 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 2 |
 <!-- /ledger-stats:end -->
 
 ### 0.7 发布收敛（2026-11-20）
@@ -205,7 +207,7 @@
 | ID | 类型 | 状态 | 一句话 | 验证 |
 |---|---|---|---|---|
 | RISK-MD-23 | 风险 | 待实现 | ring frontier 落在块中时复用半编程槽 | 2026-11-15 判定 K（判定见 `docs/design/ftl_ut_design.md` §7.2） |
-| RISK-MD-26 | 风险 | 待验证 | 运行期候选池重算后 Journal 重扫忽略读错误，可能二次编程 | 2026-11-26 审计（静态核对） |
+| RISK-MD-26 | 风险 | 待验证 | 运行期候选池重算后 Journal 重扫忽略读错误，可能二次编程 | 2026-11-26 静态审计；2026-11-29 方案评估后回退（CP 会清 rebuild_required） |
 
 ### 详情
 
@@ -220,12 +222,13 @@
 
 #### RISK-MD-26 运行期候选池重算后 Journal 重扫忽略读错误
 
-- **后果**：`md_pool_service` 在元数据候选池变化后按新候选表重扫 Journal，调用 `jrn_page_scan_latest` 但丢弃 `read_error`（`metadata.c:1307`）。环内有不可读页时，扫描可能返回更旧的“最新有效页”；`jrn_resume` 只跳过一个非空白页（`journal.c:989-1004`），后续 append 仍可能落到已编程页 ⇒ 二次编程（AND 损坏）或丢条目。坏块上的映射丢失由下次开机 `REBUILD_REQUIRED` 兜底，但 Journal 页自身被二次编程后不一定能恢复。
+- **后果**：`md_pool_service` 在元数据候选池变化后按新候选表重扫 Journal，调用 `jrn_page_scan_latest`。环内有不可读页时，扫描可能返回更旧的“最新有效页”；`jrn_resume` 只跳过一个非空白页，后续 append 仍可能落到已编程页 ⇒ 二次编程（AND 损坏）或丢条目。
 - **缓解**：`jrn_page_scan_latest` 自身打 WRN；`jrn_resume` 会跳过紧邻的 torn page / 换块先擦；池构建失败时上层置 `REBUILD_REQUIRED`。
-- **下一步**：把 `read_error` 纳入控制流（置 `ring_full` 停止运行期 Journal 写入，或强制下次开机 rebuild / 重建写指针）；上板负例：运行期 metadata BAD 注入 + Journal 环页读失败后继续写，检查二次编程与回放丢条。
-- **证据**：`src/ftl/metadata.c:1307`；`src/ftl/journal.c:942-954` / `:989-1004`。
+- **下一步**：先解决 `read_error` 与 Checkpoint 的次序：CP 成功会清 `rebuild_required`，若此时只置标志而不禁止 CP，下一次 CP 会把“未完成重建”误判为已提交。方案需同时约束 CP 清除条件；在此之前不落代码。上板负例：运行期 metadata BAD 注入 + Journal 环页读失败后继续写，检查二次编程与回放丢条。
+- **证据**：`src/ftl/metadata.c:md_pool_service`；`src/ftl/journal.c:jrn_page_scan_latest` / `jrn_resume`；`src/ftl/checkpoint.c` 的 `rebuild_required` 清除点。
 - **历史/验证**：
   - 2026-11-26 模块 2 审计登记（静态核对，未上板）
+  - 2026-11-29 尝试 `read_error ⇒ ring_full + rebuild_required`；发现 CP 成功路径会清 `rebuild_required`，方案不完整，**已回退**，不进入本轮提交。
 
 ## 3. FTL 映射与缓存（L2P cache / cache read / cache program）
 
@@ -496,7 +499,6 @@
 | RISK-ARCH-02 | 风险 | 待外部 | 跨 LUN superblock 条带 / 跨 LUN GC/WL 未实现 | —；2026-11-20 发布收敛：非发布阻塞项；2026-11-27 用户裁决：维持单 LUN，转待外部（多 LUN 硬件到位后重开） |
 | RISK-IF-09 | 风险 | 待实现 | 放弃序列只清 RAM 不发设备 LAST | 2026-11-15 判定 K（判定见 `docs/design/ftl_ut_design.md` §7.2） |
 | RISK-IF-12 | 风险 | 待实现 | 确认待入账 × 序列门控可能退化到 1s idle 守卫 | 2026-11-15 判定 K（判定见 `docs/design/ftl_ut_design.md` §7.2） |
-| RISK-IF-19 | 风险 | 待实现 | `ftl_async_write_page_mirror` 的短页补齐缺少 `length <= PAGE_MAIN_SIZE` 守卫 | 2026-11-26 审计（静态核对） |
 
 ### 详情
 
@@ -527,15 +529,6 @@
 - **历史/验证**：
   - 2026-10-30 free=2 + 持续 GC，未观测 1s 停顿/IO_ERROR → 满盘压测上板；注入式验证未做
   - 2026-11-28 复核：2026-10-30 free=2 + 持续 GC 未见 1s 停顿/IO_ERROR；注入式验证未做。
-#### RISK-IF-19 mirror 短页补齐缺长度守卫
-
-- **后果**：`ftl_async_write_page_mirror` 在 `length != PAGE_MAIN_SIZE` 时执行 `memset(s_mirror_page,0xFF,sizeof)` + `memcpy(s_mirror_page, data, length)`（`ftl_fc_interface.c:706-713`），但没有断言 / 拒绝 `length > PAGE_MAIN_SIZE`。`s_mirror_page` 是 `PAGE_MAIN_SIZE` 的静态缓冲，越界写会踩相邻文件级变量。当前调用者（BBT header 540B、CP Header 2KB）都满足约束；风险来自未来新增调用者或参数改动。H31/H3。
-- **缓解**：函数文档写明 `length <= PAGE_MAIN_SIZE`；现有调用点全部固定短页。
-- **下一步**：入口增加 `ASSERT(length <= PAGE_MAIN_SIZE)`，release 对超界返回 `FTL_ERROR`（不写缓冲）；负例传 `PAGE_MAIN_SIZE + 1`。
-- **证据**：`src/ftl/ftl_fc_interface.c:44`（buffer 尺寸）/ `:706-713`（memcpy）。
-- **历史/验证**：
-  - 2026-11-26 模块 8 审计登记（静态核对，未上板）
-
 ## 9. FC-NAND（队列 / 池 / 引擎 / ECC / CRC / PAA）
 
 ### 索引
@@ -815,7 +808,7 @@
 #### RISK-USB-02 MSC 异步完成路径未实测
 
 - **后果**：`tud_msc_async_io_done()` 的 deferred 回调、主机复位/拔出后的会话切换收尾都只在静态路径成立。
-- **缓解**：会话代次 `session_gen`（`tud_mount_cb` / `tud_umount_cb` 推进）+ `tud_ready()` 守卫；`usb_msc_session_apply()` 退役 WAIT_GATE、撤销 stale FLUSH，完成路径按代次判 stale 且不配对 `async_io_done`；ISR 不参与应用状态机。FTL 只持有静态 bounce buffer。
+- **缓解**：会话代次 `session_gen`（`tud_mount_cb` / `tud_umount_cb` 推进）+ `tud_ready()` 守卫；`usb_msc_session_apply()` 退役 WAIT_GATE、撤销 stale FLUSH，完成路径按代次判 stale 且不配对 `async_io_done`；ISR 不参与应用状态机。FTL 只持有 chunk ring 指针，不持有 USB 端点缓冲。
 - **下一步**：读写过程中拔线/总线复位/重新枚举，确认无死命令、无残留 CSW 错误；确认 `pending_io` 不会永久为真；确认重插后第一条命令不继承旧会话 deferred error（已知残留：旧会话在飞写可能在会话清错之后才置位，见下）。
 - **证据**：`src/hil/usb_msc.c:usb_msc_session_apply` / `usb_msc_task` / `tud_mount_cb` / `tud_umount_cb`。
 - **已知边界**：新会话开始时清 `s_deferred_write_error` 与 FTL 粘性 deferred；但旧会话的在飞写在清错**之后**失败仍会置位 FTL 错误，可能让新会话第一条命令误报一次（无数据损坏，host 重试可恢复）。彻底区分需要 FTL 按会话打标，当前不做。
@@ -1253,6 +1246,9 @@
 | ISS-FTL-08 | 缺口 | 信息 | F8/F9 跨层项缺板端证据 | 未上板；2026-11-20 发布收敛：测试/观测缺口，不阻塞发布 |
 | RISK-BIT-01 | 风险 | 信息 | 通用掩码构造器挂在 NAND 层，FTL/FC 各自另写字面量宏 | 未上板 |
 | ISS-E2E-01 | 缺口 | 待实现 | 端到端完整性（DIF/DIX/E2E） | 见文档指针 |
+| ISS-ARCH-04 | 缺口 | 进行中 | host 数据直连 FC 页缓冲（免布局转换拷贝）与硬件 ECC 的平台边界 | 2026-11-29 00:11 H2testw 415/423 MB 0 错误、write 1.06 MB/s（1b 异步流水）；全量 UT/format/掉电未跑 |
+| ISS-ARCH-05 | 缺口 | 进行中 | 读流式已上板：格式化正常，H2testw 415/423 MB 0 错误、读 1.05 / 写 1.05 MB/s | 2026-11-29 01:13 release 00:57 镜像；全量 UT / 掉电未跑 |
+| ISS-ARCH-06 | 缺口 | 进行中 | H63/H64 存量表达式未收敛（`return` 算式 / 多点累积） | 2026-11-29 12 个热点文件 / 88 返回点已完成并板验（H2testw 415/422 MB 0 错误）；长尾 64 文件待触碰 |
 
 ### 详情
 
@@ -1275,12 +1271,47 @@
 - **历史/验证**：
   - （日期未记录）从 `CLAUDE.md` H15 迁入并判定 → 未改代码
 
----
-
 #### ISS-E2E-01 端到端完整性（DIF/DIX/E2E）
 
 - **状态**：待实现（backlog）。
 - **文档指针**：`docs/design/controller_target_features.md` §加扰/CRC/E2E；`README.md` 已知限制。
+
+#### ISS-ARCH-04 host 直连 FC 页缓冲 / 硬件 ECC 边界
+
+- **当前事实**：host 数据已由 DWC2 DMA 落进 HIL ring，但 FTL 仍要把连续 512B 扇区按 528B/CW 布局拷进 FC buffer（`src/ftl/ftl_fc_interface.c:370`、`src/ftl/wbuf.c:486`）。主流零拷贝的形态是 host DMA 直接落控制器 buffer、FTL 只引用（`docs/design/storage_controller_design.md:77/521/528-529`；`docs/design/fc_nand_design.md:803-804`），并由 NAND 控制器硬件完成 ECC/加扰。
+- **影响**：最后一次 CPU 拷贝无法去掉；在该平台上也无法把 4-bit BCH 交给硬件（FMC 只有 1-bit Hamming ECC 逻辑，见 ISS-DOC-03），CPU 仍需跑软件 BCH/CRC/加扰。
+- **候选方案**（二选一，均需 P10 契约）：
+  1. **页级连续 FC buffer**：一页 8 个 CW 的 544B 槽保证连续，MDMA 2D（源 stride 512 / 目的 stride 544 / 8 块 ×512B）一次搬完；
+  2. **FC 页缓冲宿主线性化**：4KB user 连续 + meta/CRC/ECC 分离；host DMA 一次落 4KB，但 NAND 侧 SG 需按 CW 交错取段（当前 `segs[8]`、每 CW 528B，见 `src/fc/fc_nand_dispatch.c:490-519`）。
+- **下一步 / 判据**：等当前数据面批次（USB ring + FC 逐条派发）上板稳定后，按方案 1 先做（不动 NAND SG 与介质格式）；用 FC raw 写 UT 与 CPU 周期计数判断是否值得；方案 2 仅在方案 1 不成立时评估。硬件 ECC 不在 H743 上排期。
+- **证据**：`include/fc/fc_interface.h:427`（stride 544）、`include/common/media_layout.h:22-23`（USER 偏移 8/512B）、`src/fc/fc_nand_dispatch.c:490-519`（8 段/CW）、`src/fc/fc_pool.c`（buffer free list，地址不保证连续）。
+- **关联**：`ISS-DOC-03`；`.claude/review/DMA_MEM2MEM_DISCUSSION.md §9.36/§9.37`。
+- **历史/验证**：
+  - 2026-11-28 用户裁决先做阶段 1 再统一上板；方案 1（页级连续 run + MDMA 2D）实现完成，未上板。
+  - 2026-11-28 release 21:16→23:08：8 KiB chunk 版在 near-full 出现 host 写超时（`hil.cmd_us` 10–50ms 翻倍、`wb_declines` 51 万）；chunk 恢复 16 KiB（控制缓冲独立 1 KiB）后 H2testw 415/423 MB 0 错误，`complete_err=0`、`erase_kick_blocked=0`、`nogain=0`、`free=48`；write 952 / read 907 KB/s（write 较 973/975 基线低约 2%，待判是否 Stage 1 同步拷贝成本）。全量 UT / format / 掉电未跑。
+  - 2026-11-28 用户裁决追回 2%：实现 Stage 1b 异步页拷贝流水（release 23:49，未上板）；下一步上板看写速是否回到 ≥971 KB/s 噪声带。
+  - 2026-11-29 00:11 上板：H2testw 415/423 MB 0 错误，write **1.06 MB/s**（较 23:08 同步版 +13.9%，较 21:16 基线 +11.5%），read 906 KB/s；`complete_err=0`、`bad=0`、`nogain=0`、`sys.loop over_1ms=67`（同步版 859）。异步拷贝去掉的 0.5 ms/页主循环阻塞是关键；全量 UT / format / 掉电未跑。
+
+#### ISS-ARCH-06 H63/H64 存量表达式收敛
+
+- **状态**：进行中（首批已改，剩余存量触碰时收敛）。
+- **后果**：H63/H64 落地后，存量仍有大量 `return` 算式与多点累积；一次性机械改写会把地址 / 位运算批次搅在一起，review 噪音大。
+- **缓解**：新代码按 H63/H64；触碰函数时顺手收敛；地址层（`ftl_config.h` / `nand_config.h`）优先随下一次地址批次一起改，避免单独扩大未上板面。
+- **下一步 / 判据**：按文件分批，只改表达式形态、不改值；每批 `make all` / `make release` / UT 四档零告警；地址层批次按 R2 上板。
+- **证据**：2026-11-29 近似扫描 `src/ include/`：87 个文件、420 处 `return` 含运算符（含取址等误报）、157 处 ≥3 个运算符；热点 `src/ftl/ftl_config.h` 24 / `src/ftl/l2p_cache.c` 23 / `src/hil/usb_msc.c` 14 / `src/fc/fc_bch_engine.c` 14 / `include/nand/nand_config.h` 11。
+- **历史/验证**：
+  - 2026-11-29 扫描登记；未改代码。
+  - 2026-11-29 首批：`src/ftl/l2p_cache.c` / `l2p_cache.h` 17 个函数、19 个返回点按 H63/H64 收敛（表达式拆局部 / guard clause / 多条件命名）；`make all` / `make release` / UT 四档零告警；release `.bin` 286620 B 不变；未上板。
+  - 2026-11-29 二批：`src/hil/usb_msc.c` 11 个函数、14 个返回点（11 改 / 3 处允许形态保留：`&…`、具名调用、边界 cast）；`make all` / `make release` / UT 四档零告警；release 286596 B；未上板。
+  - 2026-11-29 H63 放宽：单运算符且语义自明的返回不再强制落局部；前两批回退 9 处（`lun == USB_MSC_LUN`、`lba & mask`、`flush != 0U` 等），规则与 review 清单同步。
+  - 2026-11-29 同日修正（用户澄清）：H63 收回“单运算符直接返回”；`return` 只返回单变量 / 常量 / 具名调用，**1 个运算符也先落局部**。上一条“放宽 / 回退 9 处”作废，9 处已恢复局部变量。
+  - 2026-11-29 三批：`src/fc/fc_bch_engine.c` 5 个函数、5 个返回点（GF 逆元 / α 幂 / 平方根 / input byte / 域表自检）；其余 9 处为允许形态（`-1` 常量、变量下标、`&s_bch`）。`make all` / `make release` / UT 四档零告警；release 286660 B；未上板。
+  - 2026-11-29 四批：`src/ftl/metadata.c` 4 个函数、`src/ftl/checkpoint.c` 6 个函数，共 10 个返回点（目录查找 / CP 页头校验 / 节流判据 / record 探针 / CP flush 状态）；`make all` / `make release` / UT 四档零告警；release 286684 B；未上板。
+  - 2026-11-29 五批：`src/ftl/migrate.c` 6、`src/ftl/allocator.h` 1、`src/hil/controller.c` 5、`src/ftl/cache_batch.c` 8，共 20 个函数 / 22 个返回点；新增 `mig_name_lookup` 收掉 3 处重复名字表越界判断（C2）；`controller` 的 LBA 范围判据改为减法（H3，避免 `lba + count` 回绕）；`make all` / `make release` / UT 四档零告警；release 286676 B；未上板。
+  - 2026-11-29 同日修正（用户澄清）：三元表达式统一用同类型局部变量接结果再 `return`，不改写成 if/else guard；前五批中 24 处三元 guard 已回退（`l2p_cache` 5、`usb_msc` 3、`metadata` 2、`checkpoint` 4、`cache_batch` 6、`migrate` 2、`fc_bch_engine` 2）。`make all` / `make release` / UT 四档零告警；release 286676 B 不变；debug 331520 B；未上板。
+  - 2026-11-29 热点集收口：12 个文件 / 88 个返回点完成——A `fc_pool`/`fc_nand_dispatch`/`journal.h` 19；B `nand_fmc`/`ftl_fc_interface.h`/`delay.c`/`fc_interface.h` 23；C `metadata.h`/`journal.c`/`allocator.c` 13；D `ftl_config.h`/`nand_config.h` 33。地址层 `pba_make`/`paa_from_addr`/`lba_to_meta`/`pba_with_*`/`paa_with_*` 全部改为局部量 + 多行 `|=`（H64）。`make all` / `make release` / UT 四档零告警；release 286668 B、debug 331488 B；`make check` 通过；未上板。
+  - 2026-11-29 长尾：剩余 64 文件 / 约 121 处真实 H63 候选，按“触碰时收敛”处理。
+  - 2026-11-29 热点集上板验证：release `13:15:46`，POR 上电；format 正常；H2testw 415/422 MB **0 错误**（写 1.06 / 读 1.05 MB/s）；`complete_err=0`、`bad_status=0`、`timeout=0`、`dangling_total=0`、`flush_fail=0`、`load_done_err=0`。12 文件 / 88 返回点按 H2testw 路径验证通过；全量 UT 未跑。
 
 ## 16. 文档 / 开源 / 发布
 
@@ -1289,6 +1320,7 @@
 | ID | 类型 | 状态 | 一句话 | 验证 |
 |---|---|---|---|---|
 | ISS-DOC-02 | 缺口 | 待实现 | FC 重构改名未同步到活跃文档（约 20 处旧 API 名） | 2026-11-27 grep 回扫 |
+| ISS-DOC-03 | 缺口 | 待实现 | 平台文档称「无硬件 ECC 外设」；FMC 实际有 1-bit Hamming ECC 逻辑，表述需更正 | 2026-11-28 代码复核 |
 
 ### 详情
 
@@ -1300,6 +1332,67 @@
 - **证据**：`grep -rn 'fc_complete_from_nand\|fc_command_id_to_command\|fc_get_cmd_\|fc_get_resource_stats\|FC_BUFFER_ID_INVALID' docs/`（排除 archive / revision_history）；改名映射见 `.claude/review/FC_NAND_REFACTOR.md §5.3`（工作目录，gitignored）。
 - **历史/验证**：
   - 2026-11-27 代码提交前 grep 回扫 → 活跃文档约 20 处旧名；登记待做。
+
+#### ISS-ARCH-05 读流式（R1）
+
+- **当前事实**：读方向改为逐页交付——FTL 读 subop 数据拷进 host buffer 后回调
+  `read_ready(lba,count)`；HIL 按 512B 段标就绪，用 TinyUSB 上游 partial return
+  先发已就绪页；页数据原地（`stage + sent_len`），不 memmove、不占第二块 buffer；
+  class/槽双引用保证 stage 活到最后一个 partial 的 IN 完成。
+- **影响**：目标把每 16 KiB chunk 的 ~3 ms 设备延迟与 USB 传输重叠（读速 906 → ≥1000 KB/s）。
+- **下一步 / 判据**：上板 H2testw 读阶段看读速与 0 错误；看 `hil.rd_page_us` /
+  `ftl.stats.rd_copy_us` / `fc.read.decode_us` 分布；再决定 R3 优化目标与 R2 是否值得。
+- **来源**：`.claude/review/DMA_MEM2MEM_DISCUSSION.md §9.42-§9.44`
+- **历史/验证**：
+  - 2026-11-29 实现完成（release 00:35，未上板）。
+  - 2026-11-29 上板启动盘不识别：同步读组完成未置 `read_waiting`，host 读分区引导扇区
+    （未映射零填，组同步完成）等不到 async_done；同时 `fc.read` hist 未先注册标量组
+    （debug 会 ASSERT）。已修（release 00:45），待复测。
+  - 2026-11-29 00:53 上板：识别盘，但 Windows 格式化慢/卡死，盘重挂 11 次。`stats`：
+    `hil.cmd_read=2682 / cmd_write=16 / timeout=0`，`fc.submit` 全成功、三池无泄漏。
+    根因 = 续传判据错误（后果：数据槽泄漏，见下）。
+  - **根因（已修，未上板）**：TinyUSB 每次读回调给的 `length` 是**整条 SCSI 命令**的
+    剩余 `min(EP, total - xferred)`，不是本 16 KiB chunk 的剩余。原续传匹配要求
+    `stream_total - sent_len == length`：命令 >16 KiB 且 chunk 内出现短 partial 时
+    必然失配 ⇒ 误判为新 chunk、旧槽 `sent<total` 再也等不到回调 ⇒ 两次即耗尽数据槽，
+    读只回 BUSY，主机 5 s 超时→总线复位（即 11 次重挂）。同源第二处：
+    `tud_msc_xfer_buf_get_cb` 把 `size > chunk 剩余` 当编程错误返回 NULL，协议栈
+    进入 `wait_buf` 且不置 `pending_io`，组完成也无从唤醒。
+    修复：续传改以「`buffer == stage + sent_len` 且 LBA 对齐」判身份；`get_cb` 不再按
+    `size` 拒绝；续传匹配移到 LBA 范围检查之前（否则盘尾续传按整块误判越界）；
+    槽匹配/取缓冲加会话代次过滤，避免复位后新旧会话串槽。
+  - **观测缺陷（已修，未上板）**：`fc.o` 的 `.bss` 被链接脚本放进 `.dtcm_data`
+    （NOLOAD，启动不清零），`fc_init` 只 memset 了 `fc.submit/fill/poll`，漏了新增的
+    `s_stats_fc_read` ⇒ `fc.read` 读到上次开机残留（`decodes=23 亿`、桶和与 n 自相矛盾）。
+    已补 memset；新增 DTCM NOLOAD 段的 static 统计结构必须显式清零。
+  - 构建证据（2026-11-29）：`make all` / `make release` / `make tests UT=HIL` /
+    `make tests UT=FC` 全过，`check-c` 0 error 0 warning；release AXI 325.9 KB、
+    ITCM 62.9 KB。
+  - **2026-11-29 01:13 上板验证（release 00:57:37 镜像）**：
+    - 格式化恢复正常（单次 mount，无重挂）；H2testw **415/423 MB、0 错误**，
+      **写 1.05 MB/s / 读 1.05 MB/s**——读写对称，已到 USB FS BOT 上限附近
+      （理论 ~1.1–1.2 MB/s）。
+    - `hil: cmd_read=28458 cmd_write=26691 timeout=0 bad_status=0`；
+      `cmd_us max=24.3ms`；`fc.submit` 251651/251651、`fc.pool` 三池全 0。
+    - `fc.read` 统计已正常：`decodes=127950`、`decode_us n=127950 max=1493µs`
+      （123500 在 <500µs）——NOLOAD 清零修复生效。
+    - **R2 判定：不做**。`ftl.stats.rd_copy_us n=108203 max=42µs`（全部 <50µs），
+      CPU 拷贝远快于 HAL MDMA 同步拷贝（~0.5ms/页），异步 DMA 只会加延迟。
+    - **R3 判定：读速已与写速相同、逼近 USB FS 上限，无速度缺口**；
+      `fc.read.decode_us` 大部分 100–500µs 且与 USB 传输重叠，不再优化。
+    - 残余后台告警（非阻塞，已有基线记录）：`CP submit`/`JRN erase kick blocked`、
+      `predictive relocate retired`、`cp.job_us max=2.69s`（连续写负载下的 CP 窗口）。
+    - 待做：全量 UT、format/掉电验收、README 结果基线更新（P12 收口时一次做）。
+
+#### ISS-DOC-03 「无硬件 ECC 外设」表述不准确
+
+- **当前事实**：`docs/design/fc_nand_design.md:99/:248` 写「没有硬件 ECC 外设」。实际 FMC NAND 控制器自带 ECC 逻辑：`FMC_ECCR/ECCR2/ECCR3`（`third_party/stm32h743/cmsis-device/stm32h743xx.h:990/1004/11353-11356`）、HAL 提供 `HAL_NAND_ECC_Enable/Disable/GetECC`（`third_party/stm32h743/hal/src/stm32h7xx_hal_nand.c:2021/2053/2087`），ECC 页大小 256B~8KB（`stm32h7xx_ll_fmc.h:677-682`）、结果为 32-bit 值。该引擎是 **1-bit Hamming** 级别；本仓需要 4-bit BCH（软件 `BCH(13,4)`，`src/fc/fc_ecc_engine.c:5-10`），32-bit ECCR 装不下 4-bit BCH 的 52-bit parity，故不可直接替换。
+- **后果**：结论（本仓必须用软件 4-bit BCH）不变，但文档把「无硬件 ECC 外设」写成事实，会让读者误判平台能力与 ISS-ARCH-04 的可行性。
+- **缓解**：以 `src/fc/fc_ecc_engine.c` 与 HAL/CMSIS 源码为准；正文更正措辞。
+- **下一步 / 判据**：把 `fc_nand_design.md:99/:248` 改为「FMC 自带 1-bit Hamming ECC，不满足本仓 4-bit BCH；4-bit 级硬件 ECC 需 GPMI/FMC2 类外设」；同步检查其它文档同类表述。纯文档，不编译、不上板。
+- **证据**：上列 HAL/CMSIS 行号；`docs/design/fc_nand_design.md:99/248/1710`。
+- **历史/验证**：
+  - 2026-11-28 代码复核（FMC ECC 寄存器/HAL API）→ 登记待做。
 
 ---
 

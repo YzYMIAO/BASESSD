@@ -226,7 +226,7 @@ CBW (Command Block Wrapper) → data → CSW (Command Status Wrapper)
 
 ### 6.1 已经对齐的部分
 
-- HIL / FTL / FCC / DRAM 分层（`docs/design/fc_nand_design.md §26`）
+- HIL / FTL / FC / DRAM 分层（`docs/design/fc_nand_design.md §26`）
 - 命令/完成模型（FTL op tag + completion table）
 - L2P / GC / WL / journal / checkpoint / 掉电恢复
 - DRAM-less 方向（SRAM + NAND 快照）

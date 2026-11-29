@@ -63,7 +63,7 @@
   （说明见 `docs/reference/README.md` §A4）
 - 分层 / 资源地图：`docs/design/storage_controller_learning.md` §2 与资源地图
 - 本仓的分层判据：`docs/design/fc_nand_design.md` §26
-  （HIL / FTL / FCC / DRAM + 队列·门铃·完成模型）
+  （HIL / FTL / FC / DRAM + 队列·门铃·完成模型）
 
 ---
 

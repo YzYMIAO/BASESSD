@@ -25,7 +25,7 @@ STM32H743 + MT29F4G08 的现成开发板做案例，并给出下一平台的选�
 2. 消费级 vs 企业级不是功能清单，而是**约束强度**：稳态/P99.9、DWPD、PLP、QoS、
    可靠性；很多功能两边都有，差在要求。
 3. 当前平台是「**现成板卡 + 低成本 + 不能自绘 PCB**」下的学习载体：DRAM-less、
-   USB MSC、单 NAND/单 LUN/2 plane、PIO、BCH；很多硬件不符合主控，这是
+   USB MSC、单 NAND/单 LUN/2 plane、页数据 MDMA + 短传输 PIO、BCH；很多硬件不符合主控，这是
    被迫约束 + 主动取舍的结果。
 4. 这块板能学 HIL/FTL/软件 FC/掉电恢复/板端验证；学不到 PCIe/NVMe 队列、
    多通道、硬 FC/DMA、LDPC、PLP、ZNS/FDP。
@@ -353,7 +353,7 @@ Host 提交命令 → 提交队列 → 设备取命令 → 执行 → 完成队�
 | 消费级 | 1~2 核 ARM/RISC-V |
 | 企业级 | 多核 + 硬件加速（XOR/ECC/压缩/加密） |
 | 当前平台 | Cortex-M7 400 MHz，单核；ICache/DCache on；MPU 12 区 |
-| 设计取舍 | 单核足够跑通 FTL，但数据面 PIO + 后台 GC/CP 会 CPU-bound |
+| 设计取舍 | 单核足够跑通 FTL；页数据用 MDMA，但软件 BCH/加扰/CRC 与后台 GC/CP 仍让 CPU 成为瓶颈 |
 | 学习点 | 裸机/RTOS、静态分配、状态机、轮询 vs 中断 |
 | 细节 | `docs/architecture.md`、`src/main.c` |
 
@@ -364,7 +364,7 @@ Host 请求
   → HIL：解析/拆分/排队
   → FTL：L2P 查表/更新、GC/WL 调度
   → FC：建命令/描述符
-  → NAND（硬件或 PIO）
+  → NAND（硬件 FC / DMA / PIO）
   → 完成回收/telemetry
 ```
 
@@ -372,7 +372,7 @@ Host 请求
 - FTL：L2P 映射、cache、GC/WL、BBT；
 - 元数据：Journal / Checkpoint / PFR（Power-Fail Recovery，掉电恢复）；
 - 后台：GC、WL、read scrub、telemetry；
-- 数据面：PIO 时 CPU 搬数据；DMA/硬 FC 时 CPU 只配描述符。
+- 数据面：PIO 时 CPU 搬数据；mem2mem DMA 时 CPU 只配段表与 completion；硬 FC 时 CPU 只配描述符。
 
 #### 3.4.2 CPU 子系统组成
 
@@ -404,7 +404,7 @@ Host 请求
 - STM32H743IIT6：Cortex-M7 400 MHz，单核；2 MB Flash、1060 KB SRAM；
 - ICache/DCache on，ITCM/DTCM，MPU 12 区；无 MMU；
 - 裸机 superloop，HIL/FTL/FC/NAND 全在一个核上；
-- 数据面 PIO，GC/CP/Journal 作为后台任务与 host I/O 竞争 CPU。
+- 页数据 MDMA、短传输 PIO；软件 BCH/加扰/CRC 与 GC/CP/Journal 作为后台任务与 host I/O 竞争 CPU。
 
 取舍：
 
@@ -584,7 +584,7 @@ FTL: 读 page(PBA)
 #### 3.6.5 当前平台：软件 FC-NAND
 
 - `src/fc/` 是**软件 FC**：命令/描述符/缓冲池（cmd=64/desc=256/buf=128）、UOP 引擎；
-- `src/nand/nand_fmc.c` 负责 FMC 引脚级时序；数据面 **PIO**；
+- `src/nand/nand_fmc.c` 负责 FMC 引脚级时序；页数据用 **MDMA mem2mem**，短传输 **PIO**；
 - 1 ch × 1 CE × 1 LUN × 2 plane；ONFI 1.0 Mode 5；
 - BCH(13,4)、LFSR16 加扰、CRC 在 FC 数据面；
 - 取舍：不上硬 FC，用软件池 + UOP 学命令流；代价是 CPU 开销、无硬件并行；
@@ -689,7 +689,7 @@ LUN 数、ECC、支持的 timing modes。本仓启动日志里的 `ONFI ...` 就
 #### 3.7.7 当前平台
 
 - MT29F4G08：ONFI 1.0，SDR，Mode 5；512 MiB，page 2048+64，block 64 页，4096 块，1 LUN，2 plane；
-- FMC bank 3；PIO 数据面；BCH(13,4)；
+- FMC bank 3；页数据 MDMA、短传输 PIO；BCH(13,4)；
 - 无 read-retry table，`0x89` 是保留地址、自始空转（本项目决定不处理）；
 - 启动时读 ONFI 参数页并打印 device/model/timing modes。
 
@@ -795,8 +795,8 @@ LUN 数、ECC、支持的 timing modes。本仓启动日志里的 `ONFI ...` 就
 | 职责 | host↔device、memory↔NAND 数据搬运；描述符/SG；多队列 |
 | 消费级 | DMA |
 | 企业级 | 描述符/SG、多队列 DMA、QoS |
-| 当前平台 | **PIO 逐字节 NAND 数据面**；UART 用 DMA；未用 NAND DMA（可用 mem2mem 固定地址，未验证） |
-| 设计取舍 | PIO 先走通 FMC 时序/ECC；代价是 CPU-bound、单核吞吐；DMA 可选，需实测 NAND 数据窗口的 mem2mem 时序 |
+| 当前平台 | **页数据 mem2mem MDMA + 短传输 PIO**；UART 用 DMA；host 页 → FC 页缓冲用 2D mem2mem |
+| 设计取舍 | 页数据 MDMA 释放 CPU 搬运；软件 BCH/加扰/CRC 仍是 CPU 瓶颈；短传输保留 PIO 以简化 Feature/ID/参数页 |
 | 学习点 | PIO vs DMA、FMC 时序、总线/缓存一致性 |
 | 细节 | `src/nand/nand_fmc.c`、`docs/design/fc_nand_design.md` §3.9 |
 
@@ -827,8 +827,9 @@ NAND 控制器 / NAND die
 | 吞吐 | 高 | 低，CPU-bound |
 | 典型 | 主控标配 | 小 MCU/学习原型 |
 
-本仓：**NAND 数据面 PIO**；UART 用 DMA；FC 池在 `.noncacheable_buffer` 段，
-避免 D-Cache 一致性问题。
+本仓：**NAND 页数据用 mem2mem MDMA，短传输 PIO**；UART 用 DMA；FC 池在
+`.noncacheable_buffer` 段，避免 D-Cache 一致性问题；2D 拷贝源未对齐时按整条
+cache line Clean。
 
 #### 3.9.3 描述符 / SG / cache
 
@@ -851,10 +852,11 @@ NAND 控制器 / NAND die
 
 #### 3.9.5 当前平台
 
-- NAND 数据面 **PIO**：CPU 通过 FMC 逐字节搬；ECC/加扰/CRC 在软件/FC；
+- NAND 页数据 **mem2mem MDMA**，短传输 PIO；ECC/加扰/CRC 在软件/FC；
+- host 页 → FC 页缓冲 **2D mem2mem**；源未对齐时按 32 B 边界 Clean；
 - UART DMA：Clean + 32 B 对齐；
 - FC 池放 `.noncacheable_buffer`，避免 cache 维护；
-- 取舍：PIO 先走通 FMC 时序/ECC；代价是 CPU-bound、单核吞吐；
+- 取舍：MDMA 释放搬运 CPU，但软件 ECC/加扰/CRC 与单核后台任务仍限制吞吐；
 - 学习点：PIO vs DMA、FMC 时序、cache 一致性、总线竞争。
 
 #### 3.9.6 FPGA / 多核平台
@@ -3155,7 +3157,7 @@ host → HIL → DRAM/缓冲 → NAND → DRAM → HIL → host
 
 主动选择：
 
-- DRAM-less、单 NAND / 单 LUN / 2 plane、PIO 数据面、USB MSC；
+- DRAM-less、单 NAND / 单 LUN / 2 plane、页数据 MDMA + 短传输 PIO、USB MSC；
 - BCH 硬判决；无 PLP、无 RAID、无 DIF/E2E；
 - 无加密 / 安全启动 / sanitize；
 - 无 host 侧固件更新 / A/B 双槽；
@@ -3241,7 +3243,7 @@ host → HIL → DRAM/缓冲 → NAND → DRAM → HIL → host
 **判断顺序**：
 
 1. 先接受平台固定 —— 不把「换硬件」当作解题手段；
-2. 再在固定平台上选**能学的分支**（DRAM-less、软件 FC、PIO、USB MSC）；
+2. 再在固定平台上选**能学的分支**（DRAM-less、软件 FC、MDMA/PIO、USB MSC）；
 3. 最后明确哪些能力**这块板学不到**，留给下一块板或资料。
 
 ### 6.2 与真实主控的差距
@@ -3269,7 +3271,7 @@ host → HIL → DRAM/缓冲 → NAND → DRAM → HIL → host
 |---|---|---|---|
 | USB FS / MSC BOT | 被迫 | 板载只有 OTG_FS，无 PCIe | 学不到 NVMe 队列 / 门铃 |
 | 单 NAND / 单 LUN / 2 plane | 被迫 | 板载一颗 NAND | 学不到多通道仲裁 |
-| PIO 数据面 | 被迫 | 无硬 FC / NAND 专用 DMA 通路 | CPU 开销大、吞吐受限 |
+| 无 per-channel DMA / 硬 FC | 被迫 | 无 NAND 专用 DMA 请求线、无硬 FC | 页数据用 mem2mem MDMA，短传输 PIO；软件 ECC 仍使 CPU 成为瓶颈 |
 | 无 PLP | 被迫 | 板级电源没有掉电保持 | 只能用 journal/CP 兜底 |
 | BCH 硬判决 | 被迫 | 器件 / 算力约束 | 学不到 LDPC 软判决 |
 | DRAM-less | **主动** | SDRAM 可用，但选择学 DRAM-less 分支 | 元数据路径更复杂，换到 cache/PFR 经验 |
@@ -3323,7 +3325,7 @@ host → HIL → DRAM/缓冲 → NAND → DRAM → HIL → host
 ```text
 一笔 16 KiB host 写：
 USB MSC WRITE(10) → HIL 拆 run → FTL 更新 L2P cache + journal + wbuf
-→ FC 分配 cmd/desc/buf → UOP 建链 → FMC PIO + BCH/加扰 → NAND program
+→ FC 分配 cmd/desc/buf → UOP 建链 → FMC MDMA/PIO 数据阶段 + 软件 BCH/加扰 → NAND program
 → 完成回调 → host 回执
 
 一笔读：

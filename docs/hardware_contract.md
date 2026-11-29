@@ -28,6 +28,14 @@ NAND 层仍在 `src/nand/nand_fmc.c` 直接写 FMC 窗口，并在 `src/nand/nan
 MT29F4G08 真硬件约束：先擦后写、页编程次数受限、坏块与操作延迟（详见
 `docs/design/fc_nand_design.md` 的 §3.14（时序）与 §3.10~§3.12（器件与命令表））。
 
+## NAND data path and DMA
+
+- **页数据走 MDMA**：`DATA_IN` / `DATA_OUT` 的整页/多段传输由 MDMA mem2mem 完成；传输源/目的固定指向 FMC 数据窗口，段表指向 FC CW buffer。
+- **短传输走 PIO**：小于一个 CW 的 Feature / READ ID / 参数页 / 状态字节等仍由 CPU 逐字节访问。
+- **16 条 MDMA 通道**：0–14 作为 NAND target 池，按 `(ch, ce)` 申请/归还；15 保留给 host 页 → FC 页缓冲的 2D mem2mem 拷贝。
+- **缓存维护**：FC 页缓冲在 `AXI_NOCACHE`；2D 拷贝的源缓冲若为可缓存内存，必须在启动 DMA 前按 32 B 边界 Clean，源未对齐时覆盖整段 cache line。
+- **生命周期**：传输完成由 MDMA 中断只置状态，主循环 `dma_port_nand_state()` 轮询终态；NAND 命令的 tR/tPROG 仍由 UOP 状态机等待。
+
 ## Memory layout (AXI_RAM)
 
 | Region | Base | Size | Purpose |

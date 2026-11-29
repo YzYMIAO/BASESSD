@@ -96,7 +96,7 @@
 **内容**：在 `buffer_id` 句柄模型之上增加两条便捷接口 `fc_write_cmd_data` / `fc_get_cmd_data_ptr`，
 让上层不必每次自己按 CW 号算 buffer 基址。
 
-**结局**：两条接口后来随 v13「策略层上移 FTL」删除——数据搬运按硬件 FCC 判据不属于 FC。
+**结局**：两条接口后来随 v13「策略层上移 FTL」删除——数据搬运按硬件 FC 判据不属于 FC。
 `fc_get_cmd_data_ptr` 的读侧能力由 ID 版 `fc_buffer_get_user_data` / `fc_get_cmd_data_ptr` 保留。
 
 ### 2.2 Phase B — 核心结构重组
@@ -255,7 +255,7 @@ CW 索引空间统一为 **flat 绝对号 `n = plane*CW_NUM + cw`**——删 `cw
 
 #### v13 — 2026-10-07
 
-**FC 定位下沉——策略层上移 FTL**。按「硬件 FCC 寄存器表」判据（§26）删除 FC 的 `fc_command_configure_descriptors()`（掩码枚举）与 `fc_write_cmd_data()` / `fc_read_cmd_data()`（数据搬运），改由 FTL 侧 `ftl_cmd_configure_descriptors()` / `ftl_cmd_write_data()` / `ftl_cmd_read_data()` 承担；FC 侧建链只剩 `fc_command_attach_cw()` 一个入口，新增 `fc_get_cmd_cw_mask()`（从链重建掩码，供 RAID 断言）。顺带修掉 v12 的 `ftl_cmd_setup_ppa_pair` plane 下标回归（§2.9、§25.4、§26）
+**FC 定位下沉——策略层上移 FTL**。按「硬件 FC 寄存器表」判据（§26）删除 FC 的 `fc_command_configure_descriptors()`（掩码枚举）与 `fc_write_cmd_data()` / `fc_read_cmd_data()`（数据搬运），改由 FTL 侧 `ftl_cmd_configure_descriptors()` / `ftl_cmd_write_data()` / `ftl_cmd_read_data()` 承担；FC 侧建链只剩 `fc_command_attach_cw()` 一个入口，新增 `fc_get_cmd_cw_mask()`（从链重建掩码，供 RAID 断言）。顺带修掉 v12 的 `ftl_cmd_setup_ppa_pair` plane 下标回归（§2.9、§25.4、§26）
 
 #### v17 — 2026-10-08
 
@@ -331,6 +331,23 @@ CW 索引空间统一为 **flat 绝对号 `n = plane*CW_NUM + cw`**——删 `cw
 `block_cache_ops` / `block_cache_multi_plane` 均 OK。
 ⚠ 本次只到 NAND/FC + UT，FTL batch 与掉电恢复未接；失败注入未验。
 （后续又补 op 50，当前 `OP_COUNT = 51`。）
+
+### 3.5 页数据 MDMA（2026-11-29，未版本化工程批）
+
+FMC 没有专用 NAND DMA 请求线，但 mem2mem DMA 可以用固定地址访问数据窗口。原先
+“数据阶段固定 PIO”改为按长度分派：整页/多段 `DATA_IN`/`DATA_OUT` 走 MDMA
+mem2mem，小于一个 `CW_SIZE` 的 Feature / READ ID / 参数页 / 状态仍走 PIO。
+MDMA 通道 0–14 作为 NAND target 池，15 保留给 host 页 → FC 页缓冲的 2D mem2mem；
+页数据缓冲仍在非缓存段，2D 拷贝源按 32 B 边界 Clean（源未对齐时覆盖整条 cache line）。
+
+**决策**：不引入 per-channel DMA / 硬件 FC；共享总线上的 MDMA 只减少 CPU 搬数据，
+不增加数据面并行度。**拒绝方案**：继续固定 PIO（CPU-bound，无法利用已有 mem2mem）；
+为多通道增加虚拟并行（平台只有一条 FMC 总线）。
+
+**验证**：`make all` / `make release` / `make tests UT=FTL` 零告警；
+`/platform/dma/` 的 `page_roundtrip` / `page_roundtrip_full_path` / 通道池 / IRQ-off
+超时用例通过；release 全量 UT 318/318、H2testw 415/423 MB 0 错误。产品
+`release.elf` 的 H2testw/CDM 尚未复跑。
 
 ---
 
@@ -977,7 +994,7 @@ FTL 侧的 `ftl_cmd_setup_ppa_pair()`（`src/ftl/ftl_fc_interface.c`）是第一
 ##### v13：策略层上移 FTL
 
 v11 把"策略 / 机制"拆成了两层，但**两层都在 FC 内**。v13 把策略层整个搬到 FTL——
-FC 的对外函数按"硬件 FCC 寄存器表"判据过了一遍（见 §26），只留下有寄存器对应物的部分。
+FC 的对外函数按"硬件 FC 寄存器表"判据过了一遍（见 §26），只留下有寄存器对应物的部分。
 
 | 项 | v12 | v13 |
 |---|---|---|

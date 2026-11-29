@@ -164,9 +164,9 @@ typedef struct STATS_GROUP_S
 
 ```c
 #if SSD_STATS_ENABLE
-BOOL stats_register(const char *module, BYTE inst, void *base,
+void stats_register(const char *module, BYTE inst, void *base,
                     const stats_name_s *names, BYTE count);
-BOOL stats_register_hist(const char *module, BYTE inst, void *base,
+void stats_register_hist(const char *module, BYTE inst, void *base,
                          const stats_hist_name_s *hists, BYTE count);
 void stats_hist_observe(stats_hist_s *hist, DWORD value_us);
 typedef enum STATS_FORMAT_E { STATS_FORMAT_TEXT = 0, STATS_FORMAT_CSV, STATS_FORMAT_BRIEF, STATS_FORMAT_NUM } stats_format_e;
@@ -174,6 +174,7 @@ BOOL stats_print(const char *prefix, stats_format_e format);
 void stats_list(void);                  /* 组名 + 条目数 */
 BOOL stats_delta(const char *prefix);   /* 标量差值；直方图打当前值 */
 void stats_clear(const char *prefix);   /* 清匹配的 counter + 直方图桶；gauge 不动 */
+/* stats_register / stats_register_hist 无返回码：失败只记日志（所有调用点都不处理返回值）。 */
 #else
 #define stats_register(...)      ((void)0)
 #define stats_register_hist(...) ((void)0)
@@ -213,8 +214,8 @@ static const stats_name_s s_l2p_stats_names[] = { L2P_STATS_LIST(L2P_STATS_NAME)
 
 void l2p_stats_register(l2p_cache_s *cache, BYTE inst)
 {
-    (void)stats_register("ftl.l2p", inst, &cache->stats, s_l2p_stats_names,
-                         (BYTE)(sizeof(s_l2p_stats_names) / sizeof(s_l2p_stats_names[0])));
+    stats_register("ftl.l2p", inst, &cache->stats, s_l2p_stats_names,
+                   (BYTE)(sizeof(s_l2p_stats_names) / sizeof(s_l2p_stats_names[0])));
 }
 ```
 

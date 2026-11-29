@@ -48,7 +48,7 @@
 - ONFI：<https://www.onfi.org/specifications>
 - USB-IF：<https://www.usb.org/compliance>
 
-⚠ 本仓分层对照见 `docs/design/fc_nand_design.md` §6.2；它只讲 HIL/FTL/FCC/DRAM 与
+⚠ 本仓分层对照见 `docs/design/fc_nand_design.md` §6.2；它只讲 HIL/FTL/FC/DRAM 与
 队列·门铃·完成模型，**不定义 BIT 内部细节**。
 
 ### 2.1 标准要求 vs 当前能力
@@ -333,9 +333,11 @@ preconditioning**；若报告引用 PTS，必须按标准补做 preconditioning/
 ### 7.5 速度分层对照（release -O2）
 
 > 关键结论：NAND 阵列 + 总线理论上限约 **61 MB/s 读 / 20.5 MB/s 写**（2-plane）；
-> FC raw **3.68 / 4.42 MB/s**；FTL host **3.45 / 2.75 MB/s**；USB MSC 当前
-> **0.885 / 0.950 MB/s**（读 / 写，2026-11-15）。当前内部瓶颈是 **CPU 数据面**
-> （PIO + randomizer/CRC + BCH），不是 NAND/总线。各层耗时折算见
+> FC raw 当前约 **4.0 MB/s 读 / 4.0–4.8 MB/s 写**；FTL host（`release_ut`，2026-11-29）
+> chunk 8/16/32 写 **4.08/4.02/3.14 MB/s**、读 **3.65/3.47/3.38 MB/s**；
+> USB MSC 写 **1.04 MB/s**、读 **1.05 MB/s**。
+> 页数据已由 MDMA 搬运，短传输仍 PIO；当前内部瓶颈是 **软件 BCH/加扰/CRC +
+> 单核命令开销**，不是 NAND/总线。各层耗时折算见
 > `docs/archive/testing_guide_results_history.md`。
 
 ---
@@ -500,9 +502,10 @@ build/test-results/<YYYYMMDD-HHMMSS>_<build>_<target>/
 
 - `[USB ] latency` 只在部分轮次取到写阶段数据（写后断电会丢尾部日志）；
 - 4K 随机那组**未同步记录 banner/free**，只能当量级参考；
-- UT 已可构建：2026-11-28 release 全量 `test` 为 **318/318 通过 + 3 SKIP**
-  （seed `0x073e11c9`，706.40 s；原始日志 `docs/archive/test_logs/2026-11-28_release_ut_full.log`）；
-  3 SKIP 为 `/fc-nand/lifecycle/init_sequence`、`feature_write_read`、`chain_priority_lock`；
+- UT 已可构建：2026-11-29 release 全量 `test` 为 **318/318 通过 + 5 SKIP**
+  （seed `0x12b4311d`，598.20 s；原始日志 `docs/archive/test_logs/2026-11-29_release_ut_full.log`）；
+  5 SKIP 为 3 个 lifecycle（`init_sequence`、`feature_write_read`、`chain_priority_lock`）
+  + 2 个 release-only（`cmd_validate_op_range`、`cmd_validate_set_get_no_desc`）；
   `UT=FC` / `UT=FTL` / `UT=HIL` 均需上板运行；
 - 未做 USB-IF 认证、USB 协议分析仪、NAND ATE；
 - 未做完整 JEDEC 耐久性 / retention / read disturb / P/E 循环；

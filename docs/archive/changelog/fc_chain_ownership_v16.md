@@ -95,7 +95,7 @@ v15 的 `fc_command_configure_descriptor_internal` 顺序是：
   **不碰数据。**
 - 数据由 `ftl_cmd_write_data()` 在链建好之后、**仅写操作**调用（`ftl_sync_read_page_raw`
   等读路径不调）。
-- 判据与 v13 一致：硬件 FCC 不提供「按 CW 拷贝」寄存器，数据是固件填的 → 属 FTL 侧策略。
+- 判据与 v13 一致：硬件 FC 不提供「按 CW 拷贝」寄存器，数据是固件填的 → 属 FTL 侧策略。
 
 ---
 

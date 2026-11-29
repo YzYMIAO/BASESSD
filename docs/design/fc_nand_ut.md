@@ -54,6 +54,7 @@
 | `fc_nand_dispatch` | `src/fc/fc_nand_dispatch.c` | `fc_nand_dispatch_submit*`、`fc_nand_dispatch_poll`、`fc_nand_dispatch_test_completion` | lifecycle / negative |
 | `fc_nand_engine` | `src/fc/fc_nand_engine.c` | `fc_nand_init`、`fc_nand_enable_high_speed`、`fc_nand_test_read_parameter_page` | lifecycle / negative |
 | `onfi_1_0` | `src/nand/onfi_1_0.c` | 参数页解码、uop 解释器、命令参数构造 | pure / lifecycle / negative |
+| `nand_data` / `nand_fmc_dma` | `src/nand/nand_data.h`、`src/nand/nand_fmc_dma.c`、`src/nand/nand_fmc_pio.c` | `g_nand_data_ops_mdma`、`dma_nand_*` | platform / lifecycle / negative |
 | `fc.c` / `fc_interface` | `src/fc/fc.c`、`include/fc/fc_interface.h` | `fc_init`、`fc_submit*`、`fc_poll_completion*`、`fc_command_release`、`fc_get_cmd_data_ptr` | lifecycle / negative |
 | `fc_raid_engine` | `src/fc/fc_raid_engine.c` | `fc_raid_*`（`CONFIG_FC_RAID=0`） | 不覆盖 |
 
@@ -68,6 +69,7 @@
 | **data_path** | `/fc-nand/data_path/` | `fc_init()` 池，无 NAND | 计算引擎与 data_path 编排的 round-trip | NAND 时序、命令下发 |
 | **lifecycle** | `/fc-nand/lifecycle/` | 真 NAND | alloc → configure → submit → service → poll → release 全链路 | 多 target / 掉电 / 长时 soak |
 | **negative** | `/fc-nand/negative/` | 池 + 部分真 NAND | 非法输入、release 守卫、故障注入 seam | debug 下的拒绝语义（用 release 档） |
+| **platform DMA** | `/platform/dma/` | 真 NAND | 页数据 MDMA roundtrip、完整 CRC/加扰/BCH 路径、IRQ-off 超时、通道池 | 默认全量 UT 不含；需 `make tests UT=PLATFORM` |
 | **PERF** | `/bench/speed/fc_nand_rw` | 真 NAND | 能不能跑完 + 错误计数 | 功能正确率（不是通过判据） |
 
 - debug 构建 `ASSERT` 停机；release（`-DNDEBUG`）下 `ASSERT_REJECT` 返回错误码。
@@ -281,6 +283,27 @@
   不覆盖 RAID 恢复与 stripe parity。
 - 风险登记：`RISK-DP-05`。
 
+### 2.12 `nand_data` / `nand_fmc_dma` — 页数据 MDMA
+
+**设计要点**
+
+- `nand_data_ops_s` 按本次传输总长度分派：整页/多段 `DATA_IN`/`DATA_OUT` 走 MDMA
+  mem2mem，小于一个 `CW_SIZE` 的 Feature / READ ID / 参数页 / 状态仍走 PIO。
+- MDMA 通道 0–14 是 NAND target 池，按 `(ch, ce)` 申请/归还；通道 15 保留给 host 页 →
+  FC 页缓冲的 2D mem2mem 拷贝。
+- MDMA 中断只置状态，主循环轮询终态；中断被屏蔽必须由后端超时收尾，不能永久 BUSY。
+- 页数据缓冲在 `AXI_NOCACHE`；2D 拷贝源若可缓存，必须在启动 DMA 前按 32 B 边界 Clean。
+
+| 设计点 | 判据 | 代表用例 | 缺口 |
+|---|---|---|---|
+| MDMA 页读写 | 裸页写读回逐字节一致；擦除后先读回全 0xFF | `page_roundtrip` | — |
+| 完整数据路径 | CRC / 加扰 / BCH 全开时写读回一致 | `page_roundtrip_full_path` | — |
+| 中断超时 | 屏蔽 MDMA 中断后传输仍完成，但状态不到 DONE；后端超时收尾 | IRQ-off 负例 | — |
+| 通道池 | 16 条全部可申请；第 17 次拒绝；释放后可复用 | 通道池用例 | 多 target 并发未覆盖 |
+| 2D host 页拷贝 | 未对齐源按 32 B 边界 Clean 后数据一致 | 板端 `wr/rd --compare`（见 `testing_guide`） | 不在 `/platform/dma/` 套件内 |
+
+> 该套件破坏性、真 NAND；默认全量 UT 不编入，需 `make tests UT=PLATFORM`。
+
 ---
 
 ## 3. 跨模块 / 系统级场景
@@ -396,6 +419,7 @@
 |---|---|---|---|
 | debug | `make tests UT=FC` | `build/debug/bin/debug_ut.elf` | `ASSERT` 停机；13 条 release-only 负例 `MUNIT_SKIP` |
 | release | `make tests BUILD_TYPE=release UT=FC` | `build/release/bin/release_ut.elf` | `-O2 -DNDEBUG`；`ASSERT` 裁空；`ASSERT_REJECT` 返回错误码；24 条负例执行 |
+| platform DMA | `make tests UT=PLATFORM` | `build/debug/bin/debug_ut.elf` | `/platform/dma/` 真 NAND 页数据 MDMA；默认全量 UT 不编入 |
 
 - `FC_NAND_TEST_ENABLE=1` 时链接 `src/platform/boards/apollo_v2/linker/stm32h743xx_flash_ut.ld`；生产镜像仍用生产链接脚本。
 - `UT=FC` / `UT=FTL` / `UT=HIL` 共用产物名；烧写前确认最后一次构建是 `UT=FC`。
@@ -424,7 +448,7 @@ test                                  # 全套；不加过滤串才是全套
 |---|---|---|
 | `CONFIG_NAND_TIMING_MODE != 0`（默认 Mode 5） | `init_sequence`、`feature_write_read`、`chain_priority_lock` | 依赖「启动低速、运行高速」的自洽性；Mode 0 构建会执行 |
 | debug UT（`!NDEBUG`） | 13 条 release-only 负例 | `ASSERT_REJECT` 在 debug 停机，无法用 munit 断言 |
-| release UT | 无额外 SKIP | 仅保留 Mode 5 的 3 条 lifecycle SKIP |
+| release UT | `cmd_validate_op_range`、`cmd_validate_set_get_no_desc` | 这两条只验 debug `ASSERT` 语义，`NDEBUG` 下无等价路径；保留 Mode 5 的 3 条 lifecycle SKIP |
 
 ### 5.4 Mode 0 专项
 

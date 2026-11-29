@@ -3239,7 +3239,7 @@ the first page of each block prior to performing any PROGRAM or ERASE operations
   `v0.58 — FTL 对外接口对齐主流（plane 策略下沉 + 组完成语义） 条目`、`ftl_optimization_plan.md`），三处均标「主流」
   但**无任何外部引用**。
 - 它唯一援引的 `fc_nand_design.md §26`（本项目锁定的判据）**通篇不谈** L2P 在
-  通道/die 间如何分布——只定 HIL/FTL/FCC 分层边界。
+  通道/die 间如何分布——只定 HIL/FTL/FC 分层边界。
 - 仓内还存在**反方向**的无出处断言（`v0.35 — 数据平面多维度化（L2P 分片 + ch/ce/lun 泛化 + 路由哈希） 条目`「行业标准：每 LUN
   独立 region 表」）⇒ 两个方向都被断言过，都无证据。
 - 唯一可能支持「单一 FTL 拥有全 LBA 空间」的**已备份**厂商文档（SPDK FTL，
@@ -3887,8 +3887,8 @@ crash record cleared
 
 #### 起因：三处「谁拥有这个事实」的错位
 
-判据 = `fc_nand_design.md §26` 的分层（HIL / FTL / FCC / DRAM；`src/fc/` + `src/nand/`
-合起来才是行业的一个硬件 FCC）。结构重整收的是**功能定义分布不合理**，两处已修：
+判据 = `fc_nand_design.md §26` 的分层（HIL / FTL / FC / DRAM；`src/fc/` + `src/nand/`
+合起来才是行业的一个硬件 FC）。结构重整收的是**功能定义分布不合理**，两处已修：
 
 | # | 错位 | 决定性证据 | 修法 |
 |---|---|---|---|
@@ -6623,6 +6623,32 @@ media 会话状态（RISK-UT-08）。
 10.28 s（release 格式化量级）证明重格式化生效，156/156 通过。
 
 **仍未验**：H2testw 全盘、USB 端到端 deferred 注入、断电窗口量化（`RISK-CACHE-18/29`）。
+
+**介质布局**：无变化（v13）。
+
+---
+
+### v1.11 — 代码规范化与 DMA 适配（2026-11-29，未版本化工程批）
+
+**起因**：FC/NAND 数据面从固定 PIO 改为页数据 mem2mem MDMA；同批完成 H63/H64
+表达式收敛、Linux 风格位/字段宏、PBA/PAA 单一编码点回扫。
+
+**改动**：
+- 页数据 MDMA、短传输 PIO、host 页 → FC 页缓冲 2D mem2mem；FTL 侧数据路径与
+  wbuf/cache 缓冲归属不变。
+- `bit_ops.h` 统一 `BIT/GENMASK/FIELD_GET/FIELD_PREP`；PBA/PAA 字段掩码由同一
+  shift+width 派生，静态断言校验。
+- `lba_to_meta` 修正：META 低 3 位是 LBA/PBA 的 `[plane:1][cw:2]`，不能误用 PAA
+  plane 字段（PAA plane 在 bit 8）。
+- 统计注册 API 去掉无消费者返回值（`stats_register*` → `void`）。
+
+**拒绝方案**：保留固定 PIO（CPU-bound）；为 DMA 引入 per-channel 虚拟并行
+（平台只有一条 FMC 总线）。
+
+**验证**：`make all` / `make release` / `make tests UT=FTL` 零告警；release 全量 UT
+318/318 + 5 SKIP（seed `0x12b4311d`，598.20 s）；H2testw 415/423 MB 0 错误
+（写 1.04 / 读 1.05 MB/s）、CDM SEQ1M 1.05/1.05。产品 `release.elf` 的
+H2testw/CDM 尚未复跑。
 
 **介质布局**：无变化（v13）。
 

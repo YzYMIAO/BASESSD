@@ -565,7 +565,8 @@ media：`alloc_fail_bounded`、`gc_read_fail_bounded`、`gc_write_fail_bounded`�
 | 参数矩阵 | count=1/7/8/9/64；8 是 pair 边界、9 跨 pair、7 奇尾；起点按种子随机 | `host_io_matrix` | — |
 | 随机构造 | 固定种子 8 轮随机 LBA/长度写读，每轮 flush 后读回 | `host_io_random` | — |
 | 活实例基线 | free/op/spare/bad 账本与池/组/ctx 基线 | `media_live` | — |
-| 基准 | 100 gblock（51,200 LBA = 25 MiB）host 读写；只判跑完 + 错误计数 | `ftl_rw`（chunk=8/16/32） | — |
+| 镜像写长度 | `length > PAGE_MAIN_SIZE` / `data == NULL` 在分配命令前拒绝 | `mirror_oversize_guard` | — |
+| 基准 | 100 gblock（51,200 LBA = 25 MiB）host 读写；请求深度由 16 KiB arena 推导（8→4 / 16→2 / 32→1）；只判跑完 + 错误计数 | `ftl_rw`（chunk=8/16/32） | — |
 
 **负例 / 守卫**
 
@@ -991,7 +992,7 @@ build/test-results/<YYYYMMDD-HHMMSS>_<build>_<target>/
 | `RISK-BOOT-04` / `RISK-BBT-03` / `RISK-BBT-14` / `RISK-BBT-22` | `PFR` / `BBT` | 两阶段格式化 / BBT save 掉电；完成态写失败标坏 | `format_in_progress_resume`、`bbt_write_fail` |
 | `RISK-CACHE-26` / `RISK-CACHE-32` / `RISK-L2P-07` | `cache_batch` / `L2P` | 1536 LBA 读回全 0；环满静默丢写；预取占 cache 行 | `cache_seq_cross_block`、`cache_pad_no_free_aborts`、`l2p_cmt_line_invalidate` |
 | `RISK-GC-02` / `RISK-MIG-07` / `RISK-WB-07` | `migrate` / `GC` / `wbuf` | 目的页写失败 / GC 读失败退役 / wbuf 半页卡死 | `gc_write_fail_bounded`、`gc_systemic_read_fuse`、`wbuf_append_read` |
-| `RISK-FC-05` / `RISK-HOST-05` / `RISK-IF-09` / `RISK-IF-12` / `RISK-IF-19` | `ftl_sched` / `pending` / `ftl_op` | teardown SQ 头残留；confirm park timeout；放弃序列 / 1s idle / mirror 长度 | `pend_confirm_park_timeout`、`op_ctx` |
+| `RISK-FC-05` / `RISK-HOST-05` / `RISK-IF-09` / `RISK-IF-12` / `RISK-IF-19` | `ftl_sched` / `pending` / `ftl_op` | teardown SQ 头残留；confirm park timeout；放弃序列 / 1s idle / mirror 长度 | `pend_confirm_park_timeout`、`op_ctx`、`mirror_oversize_guard` |
 | `RISK-ALLOC-17` | `allocator` | 容量公式缺「元数据 + OP + Spare ≤ 每 plane 块数」编译期守卫 | `alloc_free_pool_invariants` |
 | `RISK-NAND-06` / `RISK-RD-01` | NAND / PFR | 运行期 BAD 标记来源未定；`CRC/MATA` 单次不可纠读 | `gc_read_unc_marks_bad` |
 | `RISK-ARCH-02` | 跨 LUN | 跨 LUN superblock 条带 / GC/WL 未实现（多 LUN 硬件未接） | — |
@@ -1039,7 +1040,7 @@ build/test-results/<YYYYMMDD-HHMMSS>_<build>_<target>/
 | `RISK-HOST-05` | — | `pend_confirm_park_timeout` 已覆盖停车超时；上游三支未定 |
 | `RISK-IF-09` | K | 读中途拔线 / 主机中止，再读同 LBA 比对；当前无设备 LAST |
 | `RISK-IF-12` | K | 大顺序写 + free 低位，看 >100ms 停顿 / IO_ERROR |
-| `RISK-IF-19` | K | 静态守卫缺失；负例传 `PAGE_MAIN_SIZE + 1` |
+| `RISK-IF-19` | N | `mirror_oversize_guard`（`PAGE_MAIN_SIZE + 1`）；release 拒绝路径 |
 
 **allocator / NAND / RD（3）**
 

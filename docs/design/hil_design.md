@@ -35,14 +35,14 @@
 
 ### 1.1 在 SSD 分层中的位置
 
-`fc_nand_design.md` §6.2 的行业分层是 **HIL / FTL / FCC / DRAM + 队列·门铃·完成**。
+`fc_nand_design.md` §6.2 的行业分层是 **HIL / FTL / FC / DRAM + 队列·门铃·完成**。
 本仓的对应关系：
 
 | 行业部件 | 本仓实现 | 说明 |
 |---|---|---|
 | HIL | HIL 模块 + 主循环 | 主机前端、请求表示、路由、完成回执 |
 | FTL | FTL 模块 | L2P、GC、WL、Journal、Checkpoint、BBT |
-| FCC（硬件） | FC 模块 + NAND 模块 | 两者合起来才等于行业的一个硬件 FCC |
+| FC（硬件） | FC 模块 + NAND 模块 | 两者合起来才等于行业的一个硬件 FC |
 | DRAM | FC 缓冲池 + FTL 片上数组 | DRAM-less：片上缓冲即页缓冲 |
 | 队列 / 门铃 / 完成 | 无环形队列与门铃；用 host queue 表 + `complete_flag` 轮询替代 | 见 §8 |
 
@@ -60,7 +60,7 @@ HIL 拿到的是一条**已解析的主机请求**（地址 + 长度 + 数据缓
 
 ### 1.3 HIL 不做什么
 
-以下属于 FTL 或 FCC，**不得**在 HIL 里重复实现：
+以下属于 FTL 或 FC，**不得**在 HIL 里重复实现：
 
 - 访问哪些物理 plane / block、单 plane 还是双 plane 编程；
 - L2P 查表、GC / WL / Journal / Checkpoint、坏块管理；
@@ -424,7 +424,9 @@ CLI `wp` 虽绕过 controller 直接调 FTL 写提交（为了在飞多个组把
 
 ### 6.3 USB MSC 槽状态机
 
-3 个槽：2 个数据槽（各带 16 KiB bounce）+ 1 个控制槽（FLUSH / UNMAP，无数据缓冲）。
+3 个槽：2 个数据槽（各持一个 16 KiB chunk ring 指针）+ 1 个控制槽（FLUSH / UNMAP，
+无数据缓冲）。ring 引用生命周期、READ partial 交付与 DWC2 DMA 路径见
+`docs/design/usb_msc.md` A.4.3。
 控制槽存在的理由：两个写 chunk 都在飞时，主机紧跟的 SYNCHRONIZE CACHE / UNMAP
 仍能排队并异步完成，而不是被 host busy 门拒掉。
 
@@ -463,7 +465,9 @@ stateDiagram-v2
 
 1. MSC 回调提交请求后返回 ASYNC 返回码（协议栈保持 pending 状态）；
 2. 主循环每轮先跑 FTL 服务与 controller 服务，再由 USB MSC 任务检查 `complete_flag`；
-3. 完成时回填 READ 数据并调异步完成回调，随后 USB 设备任务发出数据 / CSW。
+3. READ 由 FTL 把页数据直接写进 ring stage，按 512 B 段置就绪位；协议栈取连续就绪
+   前缀通过异步完成回调交付，整 chunk 完成后再发 CSW。WRITE 的 ring chunk 由槽接管
+   后交给 FTL，不再 bounce 拷贝。
 
 > [!WARNING]
 > 不要把 ASYNC 返回码改成 BUSY：TinyUSB 会在同一个 TinyUSB 任务调用里立即重入
@@ -477,7 +481,7 @@ USB 写路径按主流 SSD 的 **volatile write cache (VWC，易失写缓存)** 
 |---|---|---|
 | WRITE(10) 非 FUA | **提交即回执**（`ack_sent`），主机可立刻发下一段 / 下一条命令 | 回执后的失败置 **deferred error**，由后续能承载状态的命令以 MEDIUM ERROR / WRITE ERROR sense 报一次 |
 | WRITE(10) FUA | FTL 完成才回执 | 本条命令直接 CSW failed，不置 deferred |
-| READ(10) | FTL 完成 → 拷回端点缓冲 → 回执 | 本条命令 |
+| READ(10) | FTL 页就绪 → ring partial 交付 → 整 chunk 完成 → 回执 | 本条命令 |
 | SYNCHRONIZE CACHE | FLUSH job 完成 | 本条命令 |
 | UNMAP | 内部 FLUSH 屏障 + 逐 range TRIM，全部完成才回 CSW | 本条命令 |
 
@@ -545,7 +549,7 @@ cache 序列的 END 落点；传输段本身的边界不是 FTL 的序列边界�
 1. 标记超时：置 `timed_out`、`completion_status = SSD_STATUS_TIMEOUT`、
    `complete_flag = 1`。USB 对**未回执**的命令回 `ABORTED COMMAND`（非 FUA 写已提前
    回执，不再发 host 错误）；CLI 打印超时。
-2. **延迟释放**：`entry` / USB 槽 / bounce 必须等可回收判据为真才能归还：
+2. **延迟释放**：`entry` / USB 槽 / ring chunk 必须等可回收判据为真才能归还：
    - READ/WRITE：`sub_remaining == 0`（FTL 的 run 全部完成）；
    - FLUSH：`flush_req != request`（超时路径调用 FLUSH 撤销）；
    - TRIM：`trim_req != request`（超时路径中止 TRIM job 后摘除）。
@@ -587,7 +591,7 @@ cache 序列的 END 落点；传输段本身的边界不是 FTL 的序列边界�
 | 超时 / 中止 | abort / timeout | 超时 | — | 请求级 deadline + 尽力中止；无 host 发起的中止命令 |
 
 共同点（本仓已对齐）：设备侧拿到的是**已解析请求**；HIL 只负责排队、执行、回完成；
-物理访问与数据搬运归 FTL/FCC。
+物理访问与数据搬运归 FTL/FC。
 
 ### 8.2 本仓缺什么、为什么现在不补
 
@@ -595,7 +599,7 @@ cache 序列的 END 落点；传输段本身的边界不是 FTL 的序列边界�
   消费者；host queue 契约明确要求接 NVMe 时在**本模块**扩展环形队列 / 完成队列，
   不要把 USB MSC 的槽状态再复制一份。
 - **MSI-X / 中断完成**：本仓完成全部在主循环轮询；数据面本来就是主循环驱动。
-- **PRP / SGL**：主机缓冲是指针，没有 IOMMU / 页表；USB bounce 缓冲已由前端管理。
+- **PRP / SGL**：主机缓冲是指针，没有 IOMMU / 页表；USB chunk ring 已由前端管理。
 - **多 outstanding + 仲裁**：只有两个 host 前端、一个 BOT 通道，host gate 把并发
   收窄到“一个前端在飞”。
 - **host 发起的 abort / 强制丢弃**：本仓有请求级 deadline 与尽力中止，但 BOT 没有

@@ -1,7 +1,7 @@
 > 常驻一句话规则在 `.claude/rules/c-coding.md`；本文件是细则 / why / 反例，按需读。
 > 通用 15 章见 [coding_rules_generic.md](coding_rules_generic.md)。
 
-# C 编码规则细则（本项目 H1~H53）
+# C 编码规则细则（本项目 H1~H64 / S1~S8）
 
 三层关系：
 
@@ -63,7 +63,7 @@ buffer 看 `buf_own`。漏配对的症状是**池泄漏 → 全系统 `FTL_AGAIN
 
 ### H30 库函数 / HAL 返回值必须处理
 
-允许显式 `(void)HAL_...`，但必须写成 `(void)`；「静默忽略」与「显式丢弃」的差别，
+允许 `SSD_DISCARD(HAL_...)`（`ssd_types.h`，等价 `(void)(x)`）；「静默忽略」与「显式丢弃」的差别，
 是下次读代码能否看出你考虑过。失败后果是静默介质破坏时，不能只丢弃，走 H14 release 拒绝。
 
 ## 类型、位运算与整数
@@ -75,19 +75,47 @@ buffer 看 `buf_own`。漏配对的症状是**池泄漏 → 全系统 `FTL_AGAIN
 第三方 / 厂商边界（`third_party/`、CMSIS/HAL）保持原生 `uint*_t`；跨边界按值传递即可。
 用别名必须 `#include "ssd_types.h"`（裸名，H41）。
 
-### H15 位运算与位判断必须走公共宏
+### H15 位运算走 `bit_ops.h` 的 Linux 同名宏
 
-判断要封装：状态机判断 / 值判断一律走宏，不手写 `(x & MASK) != 0U`。
-**两种语义必须由宏名区分**：`(x & m) != 0` 是**任一位置位**；`(x & m) == m` 是**全部位置位**。
-唯一通用掩码构造器 `NAND_FIELD_MASK(width)` 挂在 NAND 层；跨层复用是欠账 RISK-BIT-01，
-新增位运算先找它。
+公共宏在 `include/common/bit_ops.h`，命名对齐 Linux 内核：
 
-### H22 隐式窄化转换必须显式化
+| 用途 | 宏 / 函数 |
+|---|---|
+| 单 bit | `BIT(n)`（32 位）/ `BIT_ULL(n)`（64 位） |
+| 单 bit 谓词 | `bit_mask_any(v, BIT(n))` / `bit_mask_all(v, mask)` |
+| 连续掩码 | `GENMASK(h,l)` / `GENMASK_ULL(h,l)`；低 width 位用 `SSD_FIELD_MASK(width)` |
+| 字节序 | `get_unaligned_le16/be16/le32/be32(p)`、`put_unaligned_le32(v,p)` |
+| 字段抽取 / 拼装 | `FIELD_GET(mask,reg)` / `FIELD_PREP(mask,val)`；mask 必须是**已移位字段掩码**（`*_FIELD`） |
+| 位计数 | `hweight32(v)` |
 
-宽类型赋给窄类型必须写显式转换，让「我知道这里会截断」变成读得出来的事。
+- 加宽移位 / 乘法直接写 `(DWORD)v << n` / `(QWORD)a * b`，不另设宏。
+- 宏只用于纯表达式；每个参数出现且仅出现一次，禁止副作用实参（H42 / H25）。
+- 运行期移位量必须在入口校验（H23）；常量移位也由调用点保证 `< 位宽`。
+- 掩码先找 `SSD_FIELD_MASK` / `GENMASK`；不要手写 `(1U << n) - 1`。
+- `*_FIELD` 是已移位掩码（由 `*_SHIFT` + 位宽派生），只用于 `FIELD_GET/PREP`；宽度截断仍用 `SSD_FIELD_MASK`。
+- `FIELD_*` 与 PAA/PBA 单一漏斗一起用（C9）；地址层改动按 R2 上板。
+- 历史 `NAND_FIELD_MASK` 是 `SSD_FIELD_MASK` 的 NAND 别名；RISK-BIT-01 的归属问题仍按台账。
+
+### H22 窄化分四档；cast 不是边界证明
+
+| 档 | 情形 | 做法 |
+|---|---|---|
+| ① | 字段宽度由协议/常量上界决定，当前路径**已做范围检查** | **直接赋值**；字段/常量旁 `_Static_assert(上界 <= 0xFF/0xFFFF)` 把设计钉在编译期 |
+| ② | 上界是不变量，但当前点**没检查** | debug `ASSERT` + 直接赋值（release 截断），或 cast + 注释；失败 = 不变量被破坏 |
+| ③ | 截断**就是语义**（RNG 模运算、统计宽度存储） | 保留 cast 并注释 |
+| ④ | 值**可能真的超过字段**且不应截断 | **字段设计错误**：加宽字段 / 入口拒绝；cast 只是掩盖 |
+
+- 字面量 / 枚举常量 / `x & MASK` / `x % N`：**不写 cast**（句法已证明有界）。
+- `_Static_assert` 放在字段/常量定义旁：`_Static_assert(USB_MSC_UNMAP_MAX <= UINT8_MAX, ...)`。
+  窄字段装不装得下由编译期断言证明，不靠 `(BYTE)` 说明「我知道在截断」。
+- ⚠ 已做范围检查的路径不要再加恒真的 ASSERT（C7）。
+- 测试数据：目标数组/字段已是 BYTE/WORD 时，字面量 / 枚举常量直接写，不 cast；
+  例外是 `~MASK` 这类取反常量，保留一处 cast 或定义为 BYTE 掩码常量。
+- 本仓**不引入**窄化 helper 库或自动 cast 检查器；判据靠评审（H43）。
+
 反例：`expected_byte` 用 `(block << 8 | page << 4 | plane)` 后截断到 8 位 ⇒ `block`
 参数完全不影响结果，调用处传 102 与写入用的 100 碰巧截断相同 ⇒ 测试碰巧通过。
-H48 是其落地细则。
+这里缺的是**位域契约**，不是 `(BYTE)`。H48 是落地顺序。
 
 ### H23 移位量必须小于类型位宽
 
@@ -193,7 +221,7 @@ allocator 的 free / op / spare / closed_sb_list 四个账本（本仓简称「�
 一个模块只做一件事；模块间只通过接口通信，不碰对方内部数据。
 **耦合过重的信号 = 改 A 模块被迫去改 B 的内部** ⇒ 该给 B 加接口，不是改 B。
 accessor 过三问：① 检查值域 / 边界 / 状态转移？② 隐藏数组 / 位布局？③ 跨模块账本唯一读写点？
-三者皆否 ⇒ 直接写 `s->field`。字段数量不是判据；薄包装（只转发 / 只 `(void)` 返回值）没有封装价值。
+三者皆否 ⇒ 直接写 `s->field`。字段数量不是判据；薄包装（只转发 / 只丢弃返回值）没有封装价值。
 但若它是**跨模块访问的唯一入口**（防止调用者直接碰对方字段 / 数组 / 账本），
 或它是**公共头的实现文件**（`*_interface.c`），则按 H49「模块边界」计。
 accessor 三问之外再加一问：④ 是否阻止了跨模块直接操作？
@@ -206,6 +234,10 @@ accessor 三问之外再加一问：④ 是否阻止了跨模块直接操作？
 
 不用软件位图。**一位两义即缺陷**；正交维度拆独立字段；转移收敛到唯一 setter；
 已有同值域枚举时**不新建第二套**（如 `temp` 保持 `uint8_t` 并注明值域同 `FTL_TEMP_*`）。
+
+**枚举边界**：枚举出 API / 进持久化只在 `*_store()/*_load()` 单漏斗转宽度
+（如 `fc_op_store()`）；同域比较 / 赋值不 cast；持久化窄字段的上界用
+`_Static_assert` 钉住（H22 ①）。
 
 ### H33 布尔与多态返回码
 
@@ -220,7 +252,7 @@ accessor 三问之外再加一问：④ 是否阻止了跨模块直接操作？
 调用者自己持有的指针 / 自己算出的索引 ⇒ 转 `ASSERT`；host 输入 / 介质读回 / 池空 / 表满 ⇒
 保留返回码。`static inline` getter/setter 同样适用。⚠ 「热路径」不是保留 `if` 的理由：
 `if` 在 release 是活分支，`ASSERT` 裁成 `((void)0)` ⇒ release 净收益。
-被 `ASSERT` 守的形参 release 变 unused 时，先判是否废形参；不要用 `(void)param` 糊。
+被 `ASSERT` 守的形参 release 变 unused 时，先判是否废形参；不要用 `SSD_DISCARD(param)` 糊。
 
 ### H35 变量声明就近使用处
 
@@ -234,7 +266,8 @@ accessor 三问之外再加一问：④ 是否阻止了跨模块直接操作？
 
 不承载变更史。删版本号 / 日期 / 计划代号 / 「原先是…」/ 历史复盘；变更史归 git /
 `docs/archive/changelog/`。删叙事时**不得丢信息**：改写成「现在是什么、为什么必须这样」。
-已删除的函数 / 字段**不留墓碑注释**。
+已删除的函数 / 字段**不留墓碑注释**。变更史词表与例外见 S6.2；命中词表不等于自动违规，
+要按「这句话是否在讲过去」逐条判断。
 
 ### H38 返回值与数据分离
 
@@ -292,13 +325,58 @@ accessor 三问之外再加一问：④ 是否阻止了跨模块直接操作？
 - ❌ `#define SLOT(r) ((r) ^ (((r) >> 8) & MASK))` —— `r` 两次；应写成 `static` 函数。
 - ✅ `#define L2P_CMT_SET(lba) ((WORD)((lba) & (L2P_CMT_SETS - 1U)))` —— 参数一次、只碰大写常量、纯表达式。
 
-### H43 显式强转只用于有信息损失的转换
+### H43 强转只表达边界，不表达「我知道不会溢出」
 
-保留：窄化；有符号 / 无符号变化；宽度变化（含 printf 可变参数 ABI）；指针 / 位域 / union
-reinterpret；`(void)` 显式丢弃。删除：同类型转同类型（`(uint32_t)some_uint32`）、
-字面量 / 常量转其固有类型（`(uint32_t)0U`）、纯装饰性强转。
-⚠ 本工具链 `DWORD` ≡ `unsigned long` ⇒ 配 `%lu` 的 `(unsigned long)` 是**同型强转，必须删**；
-`uint64_t` 用 `%llu`（完整 newlib 支持）；不要再配 `%lu` 做窄化。
+判断顺序（H22 / H44 / H48 同一条链）：
+
+1. **丢信息吗？** 同型 / 常量固有类型 / 已有 mask 或范围检查 ⇒ **不写 cast**。
+2. **有界窄化**（H22）⇒ 不写 cast，直接赋值给窄字段。
+3. **无界窄化** ⇒ 在生产者 / 入口做范围检查或拒绝（H29）；检查后直接赋值。
+4. **加宽** ⇒ 通常不写；移位 / 乘法前用目标类型局部变量，不写 `(DWORD)x << n`。
+5. **符号 / 宽度变化** ⇒ 只在端口适配层一次；printf 实参必须已经是格式对应类型：
+   `%hhu / %hu / %lu / %llu / %zu / %d`，**调用点不 cast**。常量按固有类型打印
+   （`%u` / `%lu`）；`%*` 宽度用一次性的 int 局部量/常量；`BOOL`/枚举 `%d` 不写 `(int)`。
+6. **指针↔整数 / 寄存器 / `volatile` / DMA / callback ctx** ⇒ 只在端口 / 适配层一次；
+   用原始指针 + 限定符，**不引入对象指针 typedef**（见下）。
+7. **`SSD_DISCARD(x)`**（本仓写法，`ssd_types.h`，等价 `(void)(x)`）⇒ 丢弃标记，不是强转；用前按 H38 审（见下）。
+
+#### 指针 typedef：禁止（CERT DCL05-C）
+
+CERT C DCL05-C「Use typedefs of non-pointer types only」：`typedef BYTE *byte_ptr_t;`
+之后 `const byte_ptr_t p` 是 `BYTE *const p`，不是 `const BYTE *p`——const 正确性被破坏。
+Linux coding style 同样默认不对指针 / 结构体 typedef。
+
+- 对象指针：写原始声明 `volatile BYTE *data;` / `const volatile void *fmc;` / `void *ctx;`。
+- 函数指针：**豁免**，本仓统一 `_fn_t`。
+- 真正不透明句柄：可在定义处 `typedef struct foo *foo_t;`，且不得再叠加 `const/volatile`。
+- 使用点禁止 `const foo_ptr_t` / `volatile foo_ptr_t`（限定符必须写在原始声明上）。
+
+#### `SSD_DISCARD` 条款（引用 H38）
+
+`SSD_DISCARD(expr);` 是**丢弃标记**，不计入 cast 指标。写之前先过 H38「返回值恒为常量或
+唯一调用点恒丢弃 ⇒ 改 void」：
+
+| 情形 | 做法 |
+|---|---|
+| 被调方返回值**别处有使用**，本调用点刻意忽略（best-effort / cleanup / 诊断注册） | 允许 `SSD_DISCARD`，并注释 why |
+| 返回值**全仓恒被丢弃**，或恒为常量 | **返回类型设计错**：改函数为 `void`，删掉所有 `SSD_DISCARD`（H38） |
+| 第三方 / HAL / libc（munit、TinyUSB、CMSIS、`memset` 等） | 允许，白名单 |
+| `SSD_DISCARD(param);` | 仅 H34 的「ASSERT 守卫后 release 未用形参」；否则删形参 |
+| 压未使用变量 / 死代码告警 | 禁止；删代码或改设计 |
+
+#### printf 与常量
+
+- `BOOL` / 枚举默认提升为 `int`，`%d` 直接传，**不写 `(int)`**。
+- `DWORD` 配 `%lu`，**不写 `(unsigned long)`**（同型）；`uint64_t` 用 `%llu`。
+- `size_t` 用 `%zu`；HAL `uint32_t` 先在局部转 `DWORD` 再 `%lu`，不在 printf 里 cast。
+- 常量 cast（`(WORD)UINT16_MAX`、`(DWORD)0`、`(BYTE)FTL_GROUP_MAX`）一律删；
+  需要宽度就改宏后缀（`50UL`）或格式符。
+- 测试数据：目标数组/字段已是 BYTE/WORD 时，字面量 / 枚举常量直接写，不 cast；
+  例外见 H22（`~MASK` 取反常量）。
+
+#### 自动检查器
+
+本仓**不引入** cast 自动检查器；按 H43 判据人工评审，避免预算/白名单维护成本。
 
 ### H44 强转先查被调方
 
@@ -318,6 +396,27 @@ reinterpret；`(void)` 显式丢弃。删除：同类型转同类型（`(uint32_
 嵌套调用、下标 / 解引用、三元 / 逻辑式。
 是 ⇒ 先在调用点之前建局部变量，再传名字。零运行期收益，只影响可读性。
 
+算术 / 位运算实参的硬上限：**0 个最优，最多 1 个**；≥2 个必须落局部。
+
+| 实参 | 运算符数 | 判定 |
+|---|---|---|
+| `f(a)` | 0 | ✓ |
+| `f(a + 1U)` | 1 | ✓ |
+| `f(a + b * 2U)` | 2 | ✗ 先落局部 |
+| `f(a && b)` | 1（逻辑） | ✗ 逻辑式先落局部 |
+| `f(cond ? a : b)` | 三元 | ✗ |
+| `f(foo(a))` | 嵌套调用 | ✗ |
+| `f(arr[i])` | 下标 | ✗ |
+| `f((BYTE)a)` | cast 不计入 | 按 H43 / H48 判 |
+
+```c
+const DWORD next = page + 1U;
+ftl_note_page(next);                    // ✓
+
+const DWORD end = start + count * 2U;   // 两个运算符：先落局部
+ftl_note_range(end);                    // ✓
+```
+
 ### H46 返回值状态码一律非负
 
 0 = 成功 / 默认，其余为具名非负码；禁止 `-1/-2`。按**具名常量**比较，禁止 `status < 0`。
@@ -336,8 +435,9 @@ BCH `deg(0) = -1` 等局部算术；`third_party/`、CMSIS/HAL、munit 保持上
 优先用「声明宽度 / 有界值 / 赋值转换」消除强转。消除顺序：
 ① **改声明**（局部循环变量 / 偏移量 / 环形索引直接声明 `DWORD` / `WORD`）；
 ② **有界值可隐式截断**（枚举常量、`x % N`、`x & MASK`、已做范围检查的值）；
-③ **外层 cast 冗余则删**。必须保留：指针↔整数；printf ABI；移位 / 乘法**之前**的加宽
-（`(DWORD)id[1] << 24`、`(QWORD)x * 1000`）；API 边界符号转换；不可信输入的窄化（H22 / H29）。
+③ **外层 cast 冗余则删**。移位 / 乘法前用目标类型局部变量加宽（`DWORD v = id[1]; v << 24`），
+不写 `(DWORD)id[1] << 24`；printf 用匹配格式符，不靠 cast。只在端口 / 入口保留：
+指针↔整数、API 边界符号转换、不可信输入的窄化（H22 / H29）。
 
 ### H49 模块优化顺序与命名
 
@@ -592,7 +692,175 @@ FC_DATA_PATH_STEP_LINKAGE fc_status_e fc_data_path_ecc_decode(BYTE *cw, BYTE *ec
 
 形态出处是 Zephyr 的 `ZTESTABLE_STATIC`（`zephyr/sys/util.h`）：*"Define symbol as static unless we are building with ZTEST. Use this for private symbols which need to be accessible from tests."* 本仓按模块拆宏（一个模块一个，不共用一个全局 `STATIC`），因为 C 预处理器宏无命名空间，全局名容易和 HAL / 第三方头冲突。这是**有出处的主流形态 + 本仓命名约束**，不是纯自拟。
 
-## 注释风格补充（S5 / S6）
+## 函数契约与签名（H54~H62）
+
+### H54 只读形参一律 `const`
+
+只读的数组 / 结构体 / 缓冲一律 `const T *`；只读标量按值传。不要用非 const 指针表达“我不会改”——调用者无法从签名判断，review 也无法机检。
+
+```c
+void ftl_note_read(const BYTE *data, DWORD len);   // ✓
+void ftl_note_read(BYTE *data, DWORD len);         // ✗ 只读却给可写指针
+```
+
+- 指针限定符写在原始声明上（H43 / H50），不引入 `const_byte_ptr_t` 之类别名。
+- 回调的 `void *ctx` 是例外：ctx 通常允许回调修改自身状态；只读的 callback 数据仍用 `const T *`。
+- 改到旧函数时顺手补 `const`；新增函数必须一开始就写对。
+
+### H55 形参默认非 NULL；确实可选必须三处标记
+
+默认契约是**非 NULL**：调用者自己持有的指针 / 索引传 NULL 是调用者 bug，入口用 `ASSERT`（H34）。只有“不传也能工作”的形参才允许 NULL，并同时满足三处标记：
+
+1. 名称用 `_opt` 后缀（如 `out_len_opt`）；
+2. `@param` 写明“可为 NULL”；
+3. `@note 前置` 写明 NULL 的语义，函数入口先判 NULL。
+
+```c
+ftl_status_e foo(..., DWORD *out_len_opt);
+
+/**
+ * @param out_len_opt 可为 NULL；非 NULL 时仅在成功返回时写入
+ * @note 前置：out_len_opt 可为 NULL，表示调用者不关心长度
+ */
+```
+
+- NULL **不得**表示错误 / 状态；错误走返回码（H58）。
+- 既有「别修好」清单里的可选参数（`pop_n(ids == NULL)`、`fc_bch_encode(ecc == NULL)`）保持原契约，不按本条重写。
+
+### H56 非 `static inline` 函数形参 ≤5；大结构体只传指针
+
+- 非 `static inline` 函数（含 `.c` 里的 `static`）形参总数 **≤5**，含出参与 `ctx`。
+- `static inline`（H42）与宏不受限：它们会被内联掉，形参只是编译期名字。
+- 超过 5 个：把相关参数收进具名 request / context 结构体，按 `const T *` 传入。主流主控把命令参数放在 SQ 描述符（NVMe SQE）里，而不是长形参列表；本仓对应 `fc_cmd_s` / `nand_uop_s` 这类描述符。
+- **>16 B 的结构体禁止按值传 / 按值返回**；≤16 B 的值类型（句柄、坐标对）可按值。16 B 的由来：Cortex-M AAPCS 前 4 个字走寄存器，超过就落栈。
+- 豁免：
+  1. 由既有 `_fn_t` 固定的回调实现（如 `nand_uop_handler_fn_t` 的 6 参 handler 族）；
+  2. 诊断 / printf / 断言后端（`assertion_fail_i64/u64` 等边界端口）。
+- **新增**回调类型必须 ≤5，否则把参数收进 ctx 结构体。
+- 既有超限函数（`ftl_cache_read_try` / `ftl_cache_write_try` / `nand_fmc_data_step`）在下次触碰时收成 request 结构体，不单独排期。
+- `pba_make` 有 7 个形参，但它是 `static inline`，按本条豁免。
+
+### H57 出参只在成功路径写
+
+```c
+ftl_status_e foo(..., DWORD *out_len);
+```
+
+| 策略 | 行为 | 判定 |
+|---|---|---|
+| **成功才写** | 只有成功返回时写；失败保持调用者原值 | **采用** |
+| 入口清零 | 进入即写 0 | 不采用：多一次 store，且容易掩盖“忘了判状态” |
+| 允许部分写 | 失败也可能写一半 | **禁止**：调用者无法区分有效部分与垃圾 |
+
+- 需要失败时返回部分结果的，改成独立出参结构体，带 `valid_len` / `written` 字段，并在 `@note` 写清。
+- 出参默认非 NULL（H55）；调用者必须先判状态再读。
+- 出参不得与返回值重复表达同一状态（H38）。
+
+### H58 需要区分失败原因 → 返回状态码；只有存在/不存在 → 可返回指针
+
+| 失败形态 | 返回设计 |
+|---|---|
+| 调用者必须区分多种失败原因 | 返回状态码；数据 / 指针走出参（H38） |
+| 唯一失败态是“不存在” | 可返回指针；`NULL` = 不存在，契约写明 |
+| 不会失败（纯查询 / 访问器） | 直接返回值 / 指针 |
+
+- 状态优先占用返回值；只有“不需要状态”时才让返回值承载数据。
+- 禁止用合法值兼作哨兵（H38）；禁止用 `NULL` 表示“参数错 / IO 错 / 不存在”三种不同原因。
+- `*_lookup` / `*_find` 返回 `const T *` 是合规范式；需要修改时另开 API，不返回可写指针。
+
+### H59 查询函数必须无副作用
+
+`*_get` / `*_to_*` / `*_is_*` / `*_has_*` / `*_count` 等查询函数：
+
+- 不得修改全局 / 静态状态；
+- 不得 I/O、日志、分配、提交命令；
+- 只读形参用 `const`（H54）；
+- 需要副作用就改用动词名：`*_note_*` / `*_update_*` / `*_apply_*` / `*_consume_*`。
+
+理由：查询函数会被 `ASSERT`、ISR、调试路径调用；一旦带副作用，日志 / 断言本身就会改状态。
+
+### H60 回调 `_fn_t` 的 ctx 契约
+
+- 新接口的 `void *ctx` 放**最后一个**形参；既有 `_fn_t` 的 ctx 位置保持不变（`nand_data.h` 的 `start(void *ctx, ...)` 是第一个，`ftl_op.h` 的 callback 是最后一个），不为统一而改老接口。
+- ctx 由注册者拥有，回调不得释放；ctx 生命周期必须覆盖整个注册期，注销后才能销毁。
+- `@note 上下文` 必写：仅主循环 / 可 ISR / 可重入；未写默认仅主循环。
+- 回调不得 re-enter 注册者，除非契约写明；可 ISR 的回调同时受 H21 约束（短、不阻塞、不日志 / 断言）。
+- 函数指针类型用 `_fn_t`（H50）；不新增对象指针 typedef。
+
+### H61 栈总量 ≤2 KiB；专用数组不放栈
+
+- 全固件最坏同步链 + ISR 合计 **≤2 KiB**；不设单帧 / 单链 / 单缓冲分项硬阈值。
+- 页 / 缓冲 / 表等专用数组一律 `static` 或全局，不放栈。
+- 验证：`gcc -fstack-usage` 生成的 `.su` 按调用链求和；运行期用 `stack_guard` 高水位交叉验证。
+- `inline` 不必然省栈（已有结论）；递归另按 H19 的深度上界。
+
+### H62 允许多出口；`goto` 只用于共享清理
+
+- 允许多个 `return`；guard clause 提前返回是压嵌套（H11）的主要手段。
+- 不要求单出口。MISRA C:2012 Rule 15.5「函数应只有一个出口」是 **Advisory**，本仓不采纳。
+- `goto` 仅用于“多个出口共享清理”，沿用 H8；没有 cleanup 的 `goto` 不写。
+- 错误出口必须集中且可读；`switch` 的 `default` 仍按 H7。
+
+### H63 `return` 只返回单个变量 / 常量 / 具名调用，不返回算式
+
+`return` 是函数出口。含二元 / 三元 / 位运算的表达式——**即使只有 1 个运算符**——先赋给局部变量再 `return`；出口只写一个名字，读者不需要在最后一行再解析一次。
+
+```c
+const BOOL supported = (lun == USB_MSC_LUN);
+return supported;                   // ✓ 两行、返回单变量
+
+return lun == USB_MSC_LUN;          // ✗ 1 个运算符也是算式
+return a | b | c;                   // ✗
+return cond ? a : b;                // ✗
+return foo(a) + 1U;                 // ✗ 具名调用外再套运算符
+
+return pba_make(...);               // ✓ 具名调用
+return FIELD_GET(...);              // ✓ 具名宏调用（H15 的规范形态）
+return &g_ftl[die];                 // ✓ 单后缀表达式
+```
+
+- 判据 = 出口是否只有一个名字；比较、掩码、单位换算也先落局部（`lba_to_entry` / `usb_msc_ready` 都是这个形态）。
+- **三元表达式用同类型局部变量接结果，再 `return` 变量**；不要为了 H63 把三元改写成 if/else guard。guard clause 只用于“提前退出”的控制流。
+
+```c
+const ftl_cache_write_result_e result = (starting == true) ? FTL_CACHE_WRITE_DECLINED : FTL_CACHE_WRITE_AGAIN;
+return result;                       // ✓ 三元接变量
+
+if (starting == true)                // ✗ 三元被改写成控制流
+{
+    return FTL_CACHE_WRITE_DECLINED;
+}
+return FTL_CACHE_WRITE_AGAIN;
+```
+- 状态码 / 指针返回仍按 H38 / H58；强转按 H43 / H48。
+- 多出口本身允许（H62）；本条约束每个出口的形态。
+- 存量函数在下次触碰时按本条收敛；不做一次性机械改写（H49 顺序：命名 → 布局 → 调用链 → 封装 / 断言）。
+- 存量清单：`docs/design/known_open_items.md` `ISS-ARCH-06`。
+
+### H64 多点累积用多行同复合运算
+
+同一表达式含 ≥3 个二元运算，或需要跨行时，先声明局部结果，再用**同一种**复合赋值逐行累积；不混用 `|=` / `&=` / `+=` 表达同一累积语义。
+
+```c
+DWORD stat = 0U;
+stat |= BIT(PBA_CH_SHIFT);
+stat |= BIT(PBA_CE_SHIFT);
+stat |= BIT(PBA_LUN_SHIFT);
+```
+
+反例（同时违反 H63）：
+
+```c
+return BIT(PBA_CH_SHIFT) | BIT(PBA_CE_SHIFT) | BIT(PBA_LUN_SHIFT);
+```
+
+- 多处出现且形态一致：纯表达式按 H42 提炼为宏（参数仅一次、全括号）；有契约 / 副作用 / 非平凡逻辑提炼为 `static inline` 或 `.c` 函数。相同逻辑第 3 次必须提炼（C2）。
+- 累积运算符必须一致：同一 `mask` 只用 `|=`，同一 `sum` 只用 `+=`；混用会让读者重新判断位 / 算术语义。
+- 两个操作数的简单表达式不受影响：`DWORD page_base = pba & ~PBA_CW_FIELD;` 仍可单行。
+- 存量函数在下次触碰时按本条收敛；不做一次性机械改写（H49）。
+- 存量清单：`docs/design/known_open_items.md` `ISS-ARCH-06`。
+
+## 注释风格补充（S5~S8）
 
 - 函数契约 = `/** ... */` + `@brief` / `@param` / `@return` / `@note`。
 - `@param` / `@return` **只允许出现在 `/** */` 块内**；多返回值一行一值；`@param` 一形参一行。
@@ -622,3 +890,85 @@ FC_DATA_PATH_STEP_LINKAGE fc_status_e fc_data_path_ecc_decode(BYTE *cw, BYTE *ec
 **与命名 / 布局的关系**：N1/N2/N3 命名规则不分档，公共头与内部头一致适用；
 H51 `.h` 原型顺序（查询 / 谓词 / getter 在前，`*_init` / `*_handle` / `*_submit` 等入口在后）
 也不分档。
+
+### S5.2 契约 `@note` 的四类必填信息
+
+适用时写，没有该维度就不写，禁止套话。一行一类，前缀固定，便于 grep：
+
+| 前缀 | 何时写 | 例 |
+|---|---|---|
+| `@note 前置：` | 调用前必须成立 | 已 init / 处于某状态 / 已持锁 / 上一事务已释放 |
+| `@note 归属：` | 有资源进出 | buffer 由调用者分配、本函数不释放；命令由 `fc_command_release` 回收 |
+| `@note 上下文：` | 可 ISR / 需临界区 / 仅主循环 | **未写默认仅主循环**；可 ISR 必须显式写 |
+| `@note 单位：` | 数值带物理单位或有界 | 超时单位 `ms`；通道号范围 `0~15` |
+
+- 名称已带单位且无歧义（`timeout_ms`）可省略单位行；名称只写 `timeout` 则必须写。
+- 范围用闭区间（`0~15`）；长度用 `B`，容量用 `MiB`，时间用 `ms` / `us`。
+- 反例：`@note 注意安全` / `@note 见代码` —— 不承载可验证信息，删。
+
+```c
+/**
+ * @brief 初始化 NAND 数据面 MDMA 通道
+ * @param ch_rx 读通道号，0~15
+ * @param ch_tx 写通道号，0~15
+ * @return FUNC_STATUS_SUCCESS 已就绪；FUNC_STATUS_ERROR 通道配置失败
+ * @note 前置：MDMA 时钟已使能；重复调用幂等，首次通道参数生效
+ * @note 上下文：仅主循环
+ */
+```
+
+### S6.1 `/* */` 的合法用途
+
+普通 `/* */` 只允许三种用途：
+
+1. **文件头**：模块职责 / 关键机制 / 与其他模块联动（H51）。
+2. **分节线**：`/* ── ... ── */`，只做视觉分区，不写契约。
+3. **文件级机制说明 / 大段不变量**：跨多个函数、无法挂到单一函数上的说明。
+
+函数说明一律 `/** */`；函数内实现细节一律 `//`。函数正上方不再叠普通 `/* */` 块，
+普通块注释也不得充当契约。
+
+反例：
+
+```c
+/* 读一页 */                 // ✗ 普通块充当契约
+static nand_result_e read_page(...)
+
+/** @brief 读一页 */         // ✓
+static nand_result_e read_page(...)
+```
+
+### S6.2 变更史词表
+
+review 时用下列词表 grep，命中后逐条判断：
+
+```text
+原先|原来|以前|旧版|老版本|此前版本|历史版本|已废弃|曾被|v[0-9]+\.[0-9]+|阶段[一二三四1-4]|Stage ?[0-9]
+```
+
+- 命中且确实在讲过去 ⇒ 按 H37 改写成「现在是什么、为什么必须这样」；不能只换词绕开。
+- 例外：许可证版本、介质布局版本常量、协议版本（如 ONFI 1.0）、`docs/archive/` 历史文档。
+- `阶段[一二三四1-4]` 只命中**带编号的阶段代号**，不误伤「数据阶段 / 命令阶段」这类机制描述。
+
+### S6.3 待办标记
+
+- 自有代码（`src/`、`include/`、`tests/unit/`）禁止 `TODO` / `FIXME` / `XXX` / `HACK`。
+- 待办按 R11 登记到 `docs/design/known_open_items.md`；注释只描述当前设计。
+- 第三方（`tests/framework/munit.*`、`third_party/`）不适用。
+- 反例：`// TODO: 以后改成异步` —— 描述的是未实现状态，违反 S2 / H37；需要跟踪就进台账。
+
+### S7 注释不写台账编号
+
+- 代码注释（含测试）不写 `RISK-*` / `ISS-*`。
+- 写自包含的 why 与失败后果：读者不看台账也能理解。
+- 风险状态 / 证据 / 映射只在 `docs/design/known_open_items.md` /
+  `docs/design/known_closed_items.md`。
+- 既有引用不专门扫全仓；改到该模块时按 H37 收敛。
+- 例外：规则 / 文档正文可以引用台账编号（它们本来就是台账的消费者）。
+
+### S8 注释行宽
+
+- 软上限 100 显示列；CJK 字符按 2 列计。
+- 超长时拆句、改为上方块注释，或把细节移进函数体。
+- 行尾注释不得把该行代码推过 100 列；长表达式先落局部变量（H45）。
+- 例外：文件头许可证、分节线、对齐表格、生成内容。

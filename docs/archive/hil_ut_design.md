@@ -25,7 +25,7 @@ Host
  ▼
 HIL    ← src/controller/   （协议/请求解析、LBA→实例路由、请求拆分/聚合、完成回执）
 FTL    ← src/ftl/          （L2P / GC / WL / 坏块 / 掉电恢复 / 缓冲调度）
-FCC    ← src/fc/           （通道/CE/LUN/plane 时序、描述符链、ECC、加扰、DMA）
+FC    ← src/fc/           （通道/CE/LUN/plane 时序、描述符链、ECC、加扰、DMA）
 NAND   ← src/nand/         （器件命令/时序）
 ```
 
@@ -36,7 +36,7 @@ NAND   ← src/nand/         （器件命令/时序）
 
 | 层 | 已有 UT | 本文档补的 |
 |---|---|---|
-| FC（FCC） | ✅ `fc_nand_ut.md`（`test_fc_level1/2/3.c`，4782 行） | — |
+| FC（FC） | ✅ `fc_nand_ut.md`（`test_fc_level1/2/3.c`，4782 行） | — |
 | **HIL** | ❌ **无** | **Part A**（L0）+ **Part B~D**（L2 验收） |
 | FTL | 设计在 `ftl_ut_munit.md` | — |
 

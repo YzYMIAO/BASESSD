@@ -266,6 +266,8 @@
 - `usb_msc` 把 BOT 的 SCSI READ(10)/WRITE(10)/SYNCHRONIZE CACHE(10/16)/UNMAP(0x42)
   映射到 controller 的 512B LBA；回调运行在 `usb_device_task()`，提交后返回
   `TUD_MSC_RET_ASYNC`，由 `usb_msc_task()` 后续检查完成，不在回调里自旋。
+- 数据缓冲是两块 16 KiB chunk ring：DWC2 直接 DMA 进 ring；WRITE 由槽接管后交给
+  FTL，READ 按 512 B 段就绪后 partial 交付。USB 侧没有 bounce 拷贝，也不在 `/hil/` UT。
 - `cli` 是 UART 调试前端：行编辑、命令表、`wr/rd/tr/fl/wp` 等；`wp` 的诊断组不占
   host queue，但与 CLI pending 请求共用同一 host gate。
 - `runtime` 的唯一入口 `ssd_runtime_pump()` 固定顺序：FTL/FC → controller → USB → timer；

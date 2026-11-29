@@ -6,7 +6,7 @@
 > 本仓的落地设计以 [`fc_nand_design.md`](fc_nand_design.md)（FC/NAND）与
 > [`ftl_design.md`](ftl_design.md)（FTL）为准；本文是知识参照，不是本仓设计文档。
 >
-> 组织原则：**分层**（HIL / FTL / FCC / DRAM + 队列 + 门铃 + 完成）、
+> 组织原则：**分层**（HIL / FTL / FC / DRAM + 队列 + 门铃 + 完成）、
 > **三条主线**（数据面 / 控制面 / 可靠性面）、**场景轴**（消费 / 企业 / 移动 / 嵌入式 / ZNS）。
 >
 > ⚠ 协议细节以规范原文为准：本文对命令码/时序/字段的描述是导航性质，不替代 ONFI/JEDEC/NVMe 原文。
@@ -17,7 +17,7 @@
 |---|---|
 | 快速总览 | §〇 一页速览 |
 | 查器件 / 协议 | §二 器件、§三 NAND 接口 |
-| 查 FC / FTL / HIL | §四 FCC、§五 FTL、§六 HIL |
+| 查 FC / FTL / HIL | §四 FC、§五 FTL、§六 HIL |
 | 查调度 / 可靠性 | §七 调度与 QoS、§八 可靠性 |
 | 做设计审查 | §十一 取舍 checklist |
 | 找开源项目 / 论文 | [`../reference/README.md`](../reference/README.md)（链接 + 逐份分析） |
@@ -34,7 +34,7 @@
  ├──────────────────────────────────────────────────────────────────────────────┤
  │ FTL  闪存转换层    L2P 映射 · GC · 磨损均衡 · 坏块管理 · 掉电恢复 · 缓冲调度    │  ② 固件
  ├──────────────────────────────────────────────────────────────────────────────┤
- │ FCC  闪存通道控制器 通道/CE/LUN/plane 时序 · 描述符链 · ECC · 加扰 · CRC · DMA │  ③ 硬件（或软 FCC）
+ │ FC  闪存通道控制器 通道/CE/LUN/plane 时序 · 描述符链 · ECC · 加扰 · CRC · DMA │  ③ 硬件（或软 FC）
  ├──────────────────────────────────────────────────────────────────────────────┤
  │ DRAM/SRAM         映射表驻留 · 命令队列 · 数据缓冲（DRAM-less 时 SRAM+NAND 兜底）│
  └───────────────────────────────────────────────┬──────────────────────────────┘
@@ -46,7 +46,7 @@
 |---|---|---|---|
 | 器件 | 存数据、会磨损 | SLC/MLC/TLC/QLC、几何、可靠性 | §二 |
 | NAND 接口 | 主控与 die 之间的语言 | ONFI/Toggle、命令集、时序、并行 | §三 |
-| FCC | 把「一条命令」变成「总线上的时序」 | 拓扑并行、描述符链、ECC/加扰/CRC/DMA | §四 |
+| FC | 把「一条命令」变成「总线上的时序」 | 拓扑并行、描述符链、ECC/加扰/CRC/DMA | §四 |
 | FTL | 把「裸 NAND」变成「逻辑块设备」 | 映射、GC、WL、坏块、掉电恢复 | §五 |
 | HIL | 把「主机请求」变成「设备内部请求」 | 协议、队列、门铃、完成、描述符 | §六 |
 | 调度/QoS | 决定「谁先走、谁等多久」 | 仲裁、读饥饿、尾延迟、后台协同 | §七 |
@@ -103,7 +103,7 @@
 - 并发靠**状态机 + 轮询**，不是线程/锁。
 
 > ⚠ 这决定了很多「往 OS 靠」的做法在主控语境里是**反向**的（例：`request_irq`/运行期注册/`malloc`）。
-> 判据始终是 §6.2 的**硬件 FCC 形态**，不是 Linux 怎么写。
+> 判据始终是 §6.2 的**硬件 FC 形态**，不是 Linux 怎么写。
 
 ---
 
@@ -229,7 +229,7 @@ channel（通道，主控的一组数据总线）
 
 ```mermaid
 sequenceDiagram
-    participant H as 主控 FCC 时序单元
+    participant H as 主控 FC 时序单元
     participant D as NAND die
     H->>D: ① 00h（READ）
     H->>D: ② 5 个地址周期（column 2 + row 3）
@@ -269,16 +269,16 @@ sequenceDiagram
 
 ---
 
-## 四、FC / FCC：闪存通道控制器（主控硬件层）
+## 四、FC / FC：闪存通道控制器（主控硬件层）
 
-> §6.2 里 FCC 是**硬件**：通道时序、描述符链、ECC、加扰、DMA。
-> 本仓用**软 FCC**（`src/fc/` + `src/nand/` 合起来 = 行业的一个硬件 FCC）。
+> §6.2 里 FC 是**硬件**：通道时序、描述符链、ECC、加扰、DMA。
+> 本仓用**软 FC**（`src/fc/` + `src/nand/` 合起来 = 行业的一个硬件 FC）。
 
-### 4.1 FCC 的职责边界（§6.2.3 判据）
+### 4.1 FC 的职责边界（§6.2.3 判据）
 
-**判据**：拿 FC 的每个对外函数去比对**硬件 FCC 的寄存器表**——**有对应项则留，无则剔**。
+**判据**：拿 FC 的每个对外函数去比对**硬件 FC 的寄存器表**——**有对应项则留，无则剔**。
 
-| 硬件 FCC 的对应物 | 本仓保留的接口 |
+| 硬件 FC 的对应物 | 本仓保留的接口 |
 |---|---|
 | 复位/配置寄存器 | `fc_init` |
 | 命令槽取/还 | `fc_command_alloc` / `release` |
@@ -319,7 +319,7 @@ flowchart TB
 ### 4.3 描述符链执行模型
 
 - 一条「逻辑操作」（如 multi-plane 写 4 CW）被拆成**描述符链**：每条描述符 = 一个 CW 的数据缓冲 + 地址。
-- FCC **顺序执行**链：逐条把数据搬到器件、发命令、等完成。
+- FC **顺序执行**链：逐条把数据搬到器件、发命令、等完成。
 - **原子性**：链要么整体提交，要么不提交；失败要能**回滚**（释放已建的链）。
 
 ### 4.4 ECC 编解码（可靠性面的核心）
@@ -356,7 +356,7 @@ flowchart TB
 | **PIO** | CPU 逐字节/字搬 | 简单、可控 | 占 CPU、慢 |
 | **DMA** | DMA 引擎搬 | 释放 CPU、快 | 复杂（一致性/缓存）、调试难 |
 
-> ⚠ 本仓 NAND/FMC 数据面**固定 PIO**（FMC NAND 无专用 DMA 请求线）；DMA 抽象只保留 UART TX。PIO 路径有 `__DMB` 内存屏障约束，顺序敏感处必须显式屏障。
+> ⚠ 本仓 NAND 页数据使用 **mem2mem MDMA**（FMC NAND 无专用 DMA 请求线，但 DMA 可用固定地址访问数据窗口）；小于一个 CW 的 Feature / READ ID / 参数页等短传输仍走 PIO。UART TX 与 host 页 → FC 页缓冲的 2D copy 也使用 DMA。PIO 路径有 `__DMB` 内存屏障约束，顺序敏感处必须显式屏障。
 
 ### 4.8 时序执行单元（微码状态机）
 
@@ -504,14 +504,14 @@ sequenceDiagram
     participant H as 主机
     participant SQ as 提交队列 SQ
     participant DB as Doorbell
-    participant F as 设备固件 FTL/FCC
+    participant F as 设备固件 FTL/FC
     participant N as NAND
     participant CQ as 完成队列 CQ
     participant IRQ as 中断 MSI-X
     H->>SQ: ① 写命令
     H->>DB: ② 写 doorbell
     DB->>F: ③ 设备取命令
-    F->>N: ④ 执行（FTL → FCC → NAND）
+    F->>N: ④ 执行（FTL → FC → NAND）
     N-->>F: 完成
     F->>CQ: ⑤ 写完成
     F->>IRQ: ⑥ 发中断
@@ -679,9 +679,9 @@ NAND die（写入时可能再叠 on-die ECC）
 |---|---|---|---|
 | 器件 | 介质类型选择 | TLC 主流、QLC 冷数据 | 容量 vs 寿命 |
 | NAND 接口 | 时序模式 / 并行机制 | 按器件能力探测 | multi-plane 是器件特性 |
-| FCC | ECC | BCH（低误码）/ LDPC（高误码） | 软判决需多次读 |
-| FCC | 加扰 | LFSR（LBA 作种） | 保证统计独立 |
-| FCC | 数据通路 | DMA（性能）/ PIO（简单） | — |
+| FC | ECC | BCH（低误码）/ LDPC（高误码） | 软判决需多次读 |
+| FC | 加扰 | LFSR（LBA 作种） | 保证统计独立 |
+| FC | 数据通路 | DMA（性能）/ PIO（简单） | — |
 | FTL | 映射 | 页级（主流）/ 混合 / DFTL | 粒度 vs 表大小 |
 | FTL | L2P cache | CLOCK / CLOCK-pro / 自适应 | 抗扫描 + thrashing |
 | FTL | GC victim | 加权评分（有效比+磨损+温度+年龄） | 贪心是最简版 |
@@ -703,7 +703,7 @@ NAND die（写入时可能再叠 on-die ECC）
 - [ ] ONFI 还是 Toggle？时序模式？
 - [ ] 启用哪些加速机制（multi-plane / cache op / copy-back）？
 
-**FCC**
+**FC**
 - [ ] ECC 方案（BCH/LDPC）？软判决支持？
 - [ ] 加扰？（几乎必做）
 - [ ] 端到端 CRC？
@@ -743,7 +743,7 @@ NAND die（写入时可能再叠 on-die ECC）
 |---|---|
 | **HIL** | Host Interface Layer，主机接口层 |
 | **FTL** | Flash Translation Layer，闪存转换层 |
-| **FCC** | Flash Channel Controller，闪存通道控制器（硬件） |
+| **FC** | Flash Channel Controller，闪存通道控制器（硬件） |
 | **L2P / P2L** | Logical-to-Physical / Physical-to-Logical 映射 |
 | **GC** | Garbage Collection，垃圾回收 |
 | **WL** | Wear Leveling，磨损均衡 |
@@ -775,20 +775,20 @@ NAND die（写入时可能再叠 on-die ECC）
 
 | 层 / 主题 | 对照对象（reference ID） | 结论 |
 |---|---|---|
-| 完整分层 | Cosmos+ OpenSSD（A1） | 唯一能对照本仓 HIL+FTL+FCC 全栈的开源固件；看 host 接口 / 地址转换 / 调度 / GC 的边界 |
+| 完整分层 | Cosmos+ OpenSSD（A1） | 唯一能对照本仓 HIL+FTL+FC 全栈的开源固件；看 host 接口 / 地址转换 / 调度 / GC 的边界 |
 | FTL 算法 | Jasmine（A2） | Greedy / FASTer / DAC / Tutorial 四种参考实现；传统 DRAM 型，做取舍对照 |
 | 软件定义固件 | SoftSSD（A3） | 与本仓最接近的原型；看分层与事件驱动模型 |
 | 生产级 FTL | SPDK FTL（A4） | L2P 驻留与 P2L/band 的工业级参照；用其 DRAM 开销反照本仓 DRAM-less |
 | 仿真 / 分层模型 | SimpleSSD / Amber（B3/B4） | HIL / FTL / PAL 分层与资源清单，校验本仓分层完整性 |
 | 队列 / 调度 | MQSim（B2） | 多队列 / 门铃 / 仲裁建模参照 |
-| FCC 硬件 | OpenCores NAND Controller（C1）、NandFlashController（C2）、BlueFlash（C3）、OCOWFC（C4） | 硬 FCC 的寄存器 / FIFO / 队列形态；BlueFlash 把 GC/WL 上移、总线/ECC 留在控制器 |
+| FC 硬件 | OpenCores NAND Controller（C1）、NandFlashController（C2）、BlueFlash（C3）、OCOWFC（C4） | 硬 FC 的寄存器 / FIFO / 队列形态；BlueFlash 把 GC/WL 上移、总线/ECC 留在控制器 |
 | 极简 FTL | SPIFTL / dhara（D2） | 小内存 FTL 的最小机制集；dhara 的完美 WL 与掉电回滚可对照 |
 | 映射缓存 | AppL（D4） | DFTL fine/coarse cache 与 CMT 整页写回的出处 |
 | 规范 / 生态 | ONFI（E1）、Zoned Storage（E2） | 协议 / 时序以原文为准；ZNS 生态对照 HIL 的约束表达 |
 
 ## 设计判断（不在 reference 重复）
 
-- **OpenExpress / BlueFlash**：FCC 硬件化的对照；本仓是 STM32 上的「软 FCC」，
+- **OpenExpress / BlueFlash**：FC 硬件化的对照；本仓是 STM32 上的「软 FC」，
   重点看哪些事硬件替本仓做了、哪些是软件在补。
 - **F2FS**：文件系统层不是 FTL，但分段 + GC + ZNS 感知对 Allocator 有参考价值。
 - **经典与前沿**：DFTL / Greedy FTL 是映射与 GC 的原始参照；LeaFTL、FDP、ZNS+ 属研究

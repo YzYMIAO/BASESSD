@@ -1556,7 +1556,7 @@ sequenceDiagram
     end
 ```
 
-**读图要点**：门控→登记→提交；失败回滚表项；command_id 唯一。
+**读图要点**：失败回滚表项；command_id 唯一。
 
 逐步说明：
 
@@ -1777,7 +1777,7 @@ flowchart TD
  G --> H
 ```
 
-**读图要点**：窗口内攒页；切窗口先 flush；页满尽力 flush。
+**读图要点**：flush 失败保留缓冲；页满只是尽力提交。
 
 **`WBUF_TRIGGER_FLUSH`**（资源获取顺序：先做**不占资源**的余量检查，再取页对；
 命令/desc/buffer 由 `ftl_async_write_pair_cmd` 在页对之后分配，失败由统一出口归还页对）：
@@ -2292,7 +2292,7 @@ flowchart TD
  D --> K
 ```
 
-**读图要点**：命中/未命中/未映射三分支；miss 起加载；加载失败降级。
+**读图要点**：miss 起异步加载；加载失败按未映射降级。
 
 `ftl_l2p_op_callback` 收尾（`ctx = line`）：
 
@@ -2667,7 +2667,7 @@ sequenceDiagram
  J->>J: md_handle 消费 reclaim.bitmap / 压缩 compact_wanted
 ```
 
-**读图要点**：slot 预留→写主/备→commit；失败保持 DIRTY；旧块归零登记回收。
+**读图要点**：写失败保持 DIRTY；旧块归零后登记回收。
 
 **为什么必须“先写后登记”**：
 
@@ -3217,7 +3217,7 @@ stateDiagram-v2
     TERASE --> DONE
 ```
 
-**读图要点**：flush regions→目录检查点→块元数据→磨损→Header→截断；Header 是 commit；失败不写 Header。
+**读图要点**：Header 是 commit；任一阶段失败都不写 Header。
 
 | phase | 动作 | 失败 |
 |---|---|---|
@@ -4122,7 +4122,7 @@ flowchart TD
  FULL_SCAN --> READY
 ```
 
-**读图要点**：fresh / clean / PF 三分支；格式化先于恢复；快照失败由 rebuild 兜底。
+**读图要点**：格式化先于恢复；快照失败由 rebuild 兜底。
 
 #### 3.14.5 流程（恢复）
 
@@ -4400,6 +4400,7 @@ sequenceDiagram
 
 - **做**：顺序流检测（`cache_stream.rd/wr`）、窗口收集/构建、序列状态机、门控旁路、
  `FAIL_CACHE` 逐页确认、**padding END 有序收尾**、Journal 顺序页跨命令续用与页满断点、
+ 页数据异步拷贝流水（host/上游字节缓冲 → FC 页缓冲）、
  `info` 的 `cr=` / `cw=` / `sw=` / `pc=` / `jf=` / `d4=` 计数。
 - **不做**：FC 序列句柄 / tag；IRQ 驱动；多 LUN 交织（序列 per 实例）；器件 opcode 顺序；
  控制器槽管理（在 `usb_msc.c`）。
@@ -4421,6 +4422,7 @@ sequenceDiagram
 | `closing` | padding END 已在飞：门控继续关，新窗口等待 |
 | `owner_gi` / `next_lba` | 最近持有序列的组 / **续序列的唯一判据** |
 | `wr{unconf,head,count}` | 写序列的逐页确认 FIFO（深度 `FTL_CACHE_SEQ_RING`） |
+| `copy{job,head,count,inflight,batch}` | 页拷贝流水：每页一个拷贝 job，最多 `FTL_CACHE_COPY_DEPTH` 个排队；命令侧 `copy_state` 在 READY 前禁止 encode |
 | `stream_{rd,wr}` | 顺序流检测器：`last_end` / `run` / `active` |
 
 已定决策：
@@ -4538,6 +4540,11 @@ sequenceDiagram
  关旧块、开新块后继续同一序列。`alc_super_open_room_seq` 的语义：**新块允许由
  本序列自己打开**，新块 page0 计入本序列；page0 尚未确认时本序列可继续写 page>0——
  有序管线保证 page0 失败会中止其后所有页，rebuild 的 page0 空白捷径不被击穿）
+③b 页数据搬入：每个 cache 页从 host/上游字节缓冲搬到连续 FC 页缓冲 run。优先走
+ 异步 2D mem2mem，拷贝 job 按窗口排队；命令的 copy_state 在 READY 前为 PENDING，
+ FC 不得 encode。连续 run 不可得时回退 FC 自申请 + CPU 拷贝；队列满回退 CPU 拷贝。
+ 拷贝源必须稳定到对应 job 完成；源可缓存时按 32 B 边界 Clean（未对齐覆盖整 cache line）。
+ DMA 错误 / 超时 ⇒ 整批命令置 ERROR，按写失败结算，不能跳过拷贝继续编程。
 ④ 命令：首窗口首条 49（FIRST）/ 中间 44（15h）/ 断点末条 48（10h）
 ⑤ 逐页结论：第 i 页的结论由第 i+1 条命令的 FAIL_CACHE 给出；末页由 END 的 FAIL 给出
  （与 block 无关：跨 block 的下一对同样给出上一页的 FAILC）。结论落在
@@ -4567,6 +4574,41 @@ sequenceDiagram
 ⑪ 读可见性：已编程、尚未确认的页由**读覆盖层**直读刚编程的 PBA（不等 L2P 确认）；
  已判失败、撤销未完成的页读直接 IO_ERROR（绝不返回可疑页内容）
 ```
+
+**页数据拷贝流水（cache 写）**
+
+```mermaid
+flowchart LR
+    H["host / 上游字节缓冲"] --> Q["copy job 环<br/>每页一个 job"]
+    Q --> D["2D mem2mem<br/>32 B 边界 Clean"]
+    D --> B["FC 连续页缓冲 run"]
+    B --> S{"copy_state == READY?"}
+    S -- 否 --> W["命令保持 PENDING<br/>FC 不 encode"]
+    S -- 是 --> E["FC encode / NAND program"]
+    D -- "DMA error / timeout" --> F["整批 ERROR<br/>命令按写失败结算"]
+    Q -- "队列满 / run 不可得" --> C["CPU 拷贝回退"]
+```
+
+读图要点：源缓冲生命周期覆盖 copy job；拷贝流水只搬数据，不改变序列键（`next_lba`）
+或 FAILC 结论顺序。
+
+```mermaid
+sequenceDiagram
+    participant C as cache 写窗口
+    participant Q as copy job 环
+    participant D as 2D mem2mem
+    participant F as FC 命令
+    C->>Q: 入队一页，命令 copy_state=PENDING
+    C->>C: 继续构建/下发后续窗口（≤队列深度）
+    Q->>D: 启动队头拷贝
+    D-->>Q: DMA DONE / ERROR
+    Q->>F: READY（或整批 ERROR）
+    F->>F: encode / NAND program
+    Note over Q,D: 单通道 2D 一次只跑一个 job；重叠的是 CPU 构建与 DMA，不是多个 DMA
+```
+
+读图要点：拷贝完成前 FC 不得 encode；DMA 错误按整批写失败结算；队列只重叠
+CPU 构建与一次 DMA，不并行多个拷贝。
 
 **volatile write cache（早回执）**
 
@@ -4650,6 +4692,7 @@ sequenceDiagram
 | 顺序页预留失败 / 页满 | 本窗口 END（页满断点） | 无 |
 | 空闲 / LBA 不连续 / flush | padding END 有序收尾 | 无（最后一页正常结算） |
 | 盘满：padding 页也分配不到 | 放弃序列（未确认页 IO_ERROR、关 hot SB、deferred error），放开 L2P 让 GC 回收 | 未确认页映射丢失（±1 页） |
+| 页拷贝 DMA 错误 / 超时 | 本窗口命令置 COPY_ERROR，FC 不 encode；按写失败结算，整批中止 | 该窗口数据不编程；host 走 deferred error 路径 |
 | deferred error 被下一条命令取走 | 该命令 CSW 失败一次；主机重试 | 失败写的数据丢失；无 sense 指明 LBA（本仓近似） |
 | 请求不足 2 个 pair（读）/ 不足窗口（写） | 回退普通读 / wbuf 写 | 无 |
 
@@ -4691,6 +4734,8 @@ sequenceDiagram
 | `FTL_STREAM_MIN_LBAS` | 64（32 KiB = 两个 16 KiB 传输段） |
 | `FTL_CACHE_READ_MIN_PAIRS` | 2 |
 | `FTL_CACHE_WRITE_MAX_PAGES` | 4 |
+| `FTL_CACHE_COPY_DEPTH` | 8（页拷贝 job 环深度） |
+| `FTL_CACHE_COPY_TIMEOUT_MS` | 100（单次 2D 拷贝超时） |
 | `JRN_SEG_ENTRIES_PER_PAGE` | 508（`(2048 − 16) / 4`；按整 pair 用到 504 = 63 pair ≈252 KiB） |
 | `FTL_CACHE_SEQ_RING` | 16 |
 | `FTL_CACHE_SEQ_IDLE_MS` | 1000 |
@@ -4911,7 +4956,7 @@ sequenceDiagram
     D-->>H: 组完成 / IO_ERROR
 ```
 
-**读图要点**：wbuf 优先；L2P miss 异步加载；错误位转 RR。
+**读图要点**：L2P miss 异步加载；错误位转 RR。
 
 **状态变化**：
 
@@ -4976,7 +5021,7 @@ sequenceDiagram
  end
 ```
 
-**读图要点**：wbuf→program→confirm；两遍式 ready/apply；失败关 SB、L2P 不动。
+**读图要点**：两遍式 ready/apply；失败关 SB、L2P 不动。
 
 **状态变化**：
 

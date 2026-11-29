@@ -269,7 +269,7 @@ git ls-files -z docs/reference | xargs -0 du -cb | tail -1  # 应只剩 md
 
 **动作**：重写根 `README.md`，至少包含：
 
-1. **一句话定位**：STM32H743 + MT29F4G08 的 DRAM-less 软 SSD 固件，HIL / FTL / FCC 分层。
+1. **一句话定位**：STM32H743 + MT29F4G08 的 DRAM-less 软 SSD 固件，HIL / FTL / FC 分层。
 2. **架构**：一页图或表，指向 `docs/architecture.md` / `docs/design/hil_design.md` /
    `docs/design/ftl_design.md` / `docs/design/fc_nand_design.md`。
 3. **硬件假设**：MCU、NAND、FMC bank、USB、UART、调试器；指向 `docs/hardware_contract.md`。

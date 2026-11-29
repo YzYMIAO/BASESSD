@@ -9,7 +9,7 @@
 > 本文件成文于 v13 之前，其中若干条目已不反映当前接口。**以
 > `include/fc/fc_interface.h` + `docs/design/fc_nand_design.md` §2.9 / §26 为准。**
 >
-> v13 把 FC 的策略层上移 FTL（判据：硬件 FCC 寄存器表）：
+> v13 把 FC 的策略层上移 FTL（判据：硬件 FC 寄存器表）：
 >
 > | 已删除（FC 侧） | 现在的等价物（FTL 侧） |
 > |---|---|

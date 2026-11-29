@@ -109,7 +109,7 @@ flowchart TD
 | 看门狗 | `watchdog.h` / `watchdog.c` | `watchdog_port.c` | 长同步操作、CLI |
 | UART 传输 | `usart.h` / `usart.c` | `usart_port.c` | 日志 sink、CLI |
 | CRC | `crc.h` / `crc.c` | `crc_port.c` | FC 数据面、boot、FTL 元数据、lifecycle |
-| DMA | `dma.h` / `dma.c` | `dma_port.c` | UART TX（NAND 数据面当前 PIO） |
+| DMA | `dma.h` / `dma.c` | `dma_port.c` | UART TX；NAND 页数据 MDMA；短传输 PIO；host 页 2D mem2mem |
 | USB device | `usb.h` / —（入口由 port 实现） | `usb_port.c` | HIL / TinyUSB |
 | 故障捕获 | `fault.h` / `fault.c` | `fault_port.c` | HardFault / 断言现场、崩溃记录 |
 
@@ -126,6 +126,9 @@ flowchart TD
   `src/nand/nand_board.c` 定义 `HAL_NAND_MspInit`（板级 FMC / GPIO 接线）；
   `src/nand/devices/mt29f___g08a.c` 只调用供应商 HAL 的 `HAL_NAND_Init` 并执行 ONFI
   流程，不再自建第二套寄存器访问。
+- NAND 数据面：`nand_data_ops_s` 按传输长度分派；整页/多段 `DATA_IN`/`DATA_OUT`
+  走 MDMA mem2mem（0–14 通道池，按 target 申请），小于一个 CW 的 Feature / READ ID /
+  参数页走 PIO。通道 15 保留给 host 页 → FC 页缓冲的 2D mem2mem 拷贝。
 - CRC 服务：`crc.h` + `crc.c` 提供 ISO-HDLC（软件 fallback + 硬件选择）；FC 的
   `fc_crc_engine.c` 只保留 CW 数据面的 CRC-32/MPEG-2。`PLATFORM_CRC_HW_SUPPORTED=1`
   且硬件初始化成功时 ISO-HDLC 走 `crc_port.c`；否则走共享软件实现。stm32h743 的
@@ -234,6 +237,7 @@ done
   （置标志、递增计数、完成 DMA 握手），**禁止** `LOG*` / `ASSERT` / 阻塞等待 / FTL
   事务。
 - **DMA 与 Cache**：缓冲区按 32 字节对齐；CPU→设备 Clean，设备→CPU Invalidate。
+  Clean 不能以「首地址已对齐」为条件跳过：源未对齐时按整条 cache line 向下/向上扩范围；
   当前 NAND/FC 池在 `.noncacheable_buffer` 段。
 - **静态状态**：每个 `static` 变量只落在一个 TU；HAL 句柄 / 寄存器影子 → port，
   任务表 / 环形缓冲 / 状态机 → 共享源。拆分时同一次改动内完成旧源文件与 port 的增删。
