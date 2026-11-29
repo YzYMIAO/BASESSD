@@ -22,6 +22,7 @@
 #include "nand_device.h"
 #include "nand_protocol.h"
 #include "onfi_1_0.h"
+#include "ssd_types.h"
 
 #include <string.h>
 
@@ -33,8 +34,8 @@
 
 static MunitResult test_dispatch_enqueue_guards(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
 #if !defined(NDEBUG)
     return MUNIT_SKIP; /* debug：ASSERT_REJECT 停机，无法用 munit 断言 */
@@ -42,7 +43,7 @@ static MunitResult test_dispatch_enqueue_guards(const MunitParameter params[], v
     fc_nand_dispatch_req_s req;
 
     memset(&req, 0, sizeof(req));
-    req.operation = (BYTE)OP_COUNT; /* 保留/未实现的 op → req/completion 表项为空 */
+    req.operation = OP_COUNT; /* 保留/未实现的 op → req/completion 表项为空 */
 
     munit_assert_int(fc_nand_dispatch_submit(NULL), ==, NAND_RESULT_INVALID_ARGUMENT);
     munit_assert_int(fc_nand_dispatch_submit_chain(&req, 0U), ==, NAND_RESULT_INVALID_ARGUMENT);
@@ -61,8 +62,8 @@ static MunitResult test_dispatch_enqueue_guards(const MunitParameter params[], v
 
 static MunitResult test_nand_start_unbound_txn(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
 #if !defined(NDEBUG)
     return MUNIT_SKIP;
@@ -73,7 +74,7 @@ static MunitResult test_nand_start_unbound_txn(const MunitParameter params[], vo
     memset(&txn, 0, sizeof(txn));
     memset(&request, 0, sizeof(request));
 
-    munit_assert_int(fc_nand_start(&txn, (BYTE)OP_RESET, &request), ==, NAND_RESULT_INVALID_ARGUMENT);
+    munit_assert_int(fc_nand_start(&txn, OP_RESET, &request), ==, NAND_RESULT_INVALID_ARGUMENT);
 
     return MUNIT_OK;
 #endif
@@ -87,8 +88,8 @@ static MunitResult test_nand_start_unbound_txn(const MunitParameter params[], vo
 
 static MunitResult test_stats_consistency(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     fc_resource_stats_s before;
     fc_resource_stats_s after;
@@ -100,7 +101,7 @@ static MunitResult test_stats_consistency(const MunitParameter params[], void *d
     munit_assert_ptr_not_null(cmd);
 
     fc_resource_stats_get(&after);
-    munit_assert_uint16(after.command_used, ==, (WORD)(before.command_used + 1U));
+    munit_assert_uint16(after.command_used, ==, before.command_used + 1U);
     munit_assert_uint16(after.descriptor_used, ==, before.descriptor_used);
     munit_assert_uint16(after.buffer_used, ==, before.buffer_used);
 
@@ -121,8 +122,8 @@ static MunitResult test_stats_consistency(const MunitParameter params[], void *d
 
 static MunitResult test_batch_arg_guards(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
 #if !defined(NDEBUG)
     return MUNIT_SKIP;
@@ -178,8 +179,8 @@ static MunitResult test_batch_arg_guards(const MunitParameter params[], void *da
 
 static MunitResult test_iface_release_guards(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
 #if !defined(NDEBUG)
     return MUNIT_SKIP;
@@ -199,7 +200,7 @@ static MunitResult test_iface_release_guards(const MunitParameter params[], void
     pba[1] = pba_make(0U, 0U, 0U, 0U, 1U, 0U, 0U);
 
     /* 单 plane cache-op：opcode 按两 plane 定尺，位图只覆盖 plane0 ⇒ 拒绝。 */
-    munit_assert_int(ftl_async_write_pair_cmd(&out, pba, pair_buf, ftl_cw_plane_mask(0U), (BYTE)OP_TWO_PLANE_PROGRAM_CACHE, &cfg), ==, FTL_ERROR);
+    munit_assert_int(ftl_async_write_pair_cmd(&out, pba, pair_buf, ftl_cw_plane_mask(0U), OP_TWO_PLANE_PROGRAM_CACHE, &cfg), ==, FTL_ERROR);
     munit_assert_ptr_null(out);
 
     return MUNIT_OK;
@@ -215,8 +216,8 @@ static MunitResult test_iface_release_guards(const MunitParameter params[], void
 
 static MunitResult test_in_flight_release_guard(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
 #if !defined(NDEBUG)
     return MUNIT_SKIP;
@@ -228,7 +229,7 @@ static MunitResult test_in_flight_release_guard(const MunitParameter params[], v
 
     munit_assert_ptr_not_null(cmd);
 
-    cmd->config.operation = (BYTE)OP_RESET;
+    cmd->config.operation = OP_RESET;
     cmd->config.chain     = FC_CHAIN_END;
 
     fc_resource_stats_get(&before);
@@ -253,8 +254,8 @@ static MunitResult test_in_flight_release_guard(const MunitParameter params[], v
 
 static MunitResult test_data_ptr_single_plane_only(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
 #if !defined(NDEBUG)
     return MUNIT_SKIP;
@@ -264,7 +265,7 @@ static MunitResult test_data_ptr_single_plane_only(const MunitParameter params[]
 
     memset(&addr, 0, sizeof(addr));
     memset(&cfg, 0, sizeof(cfg));
-    cfg.operation = (BYTE)OP_PROGRAM_PAGE_MULTI_PLANE;
+    cfg.operation = OP_PROGRAM_PAGE_MULTI_PLANE;
 
     fc_cmd_s *cmd = test_cmd_build(&addr, test_plane_cw_bitmap(TEST_PLANE_BM_ALL), 0U, &cfg);
 
@@ -286,8 +287,8 @@ static MunitResult test_data_ptr_single_plane_only(const MunitParameter params[]
 
 static MunitResult test_cw_write_plane1_only(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     fc_cmd_s *cmd = fc_command_alloc();
 
@@ -298,7 +299,7 @@ static MunitResult test_cw_write_plane1_only(const MunitParameter params[], void
     memset(pba, 0, sizeof(pba));
     pba[1] = pba_make(0U, 0U, 0U, 0U, 1U, 0U, 0U);
 
-    cmd->config.operation   = (BYTE)OP_NORMAL_PROGRAM_PAGE;
+    cmd->config.operation   = OP_NORMAL_PROGRAM_PAGE;
     cmd->config.multi_plane = 0U;
 
     munit_assert_int(ftl_cmd_build_ppa_pair_cw(cmd, pba, ftl_cw_plane_mask(1U)), ==, FTL_OK);
@@ -311,10 +312,10 @@ static MunitResult test_cw_write_plane1_only(const MunitParameter params[], void
         const fc_desc_s *d = fc_descriptor_lookup(did);
 
         munit_assert_uint8(paa_to_plane(d->paa), ==, 1U);
-        cw_seen |= (BYTE)(1U << paa_to_cw(d->paa));
+        cw_seen |= BIT(paa_to_cw(d->paa));
     }
 
-    munit_assert_uint8(cw_seen, ==, (BYTE)((1U << CW_NUM) - 1U));
+    munit_assert_uint8(cw_seen, ==, GENMASK(CW_NUM - 1U, 0U));
 
     for (BYTE cw = 0U; cw < CW_NUM; cw++)
     {
@@ -335,8 +336,8 @@ static MunitResult test_cw_write_plane1_only(const MunitParameter params[], void
 
 static MunitResult test_nand_timing_bounds(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
 #if !defined(NDEBUG)
     return MUNIT_SKIP;
@@ -344,8 +345,8 @@ static MunitResult test_nand_timing_bounds(const MunitParameter params[], void *
     BYTE mode = 0U;
 
     munit_assert_int(nand_timing_mode_get(0U, 0U, NULL), ==, NAND_RESULT_INVALID_ARGUMENT);
-    munit_assert_int(nand_timing_mode_get((BYTE)CH_NUM, 0U, &mode), ==, NAND_RESULT_INVALID_ARGUMENT);
-    munit_assert_int(nand_timing_mode_get(0U, (BYTE)CE_NUM, &mode), ==, NAND_RESULT_INVALID_ARGUMENT);
+    munit_assert_int(nand_timing_mode_get(CH_NUM, 0U, &mode), ==, NAND_RESULT_INVALID_ARGUMENT);
+    munit_assert_int(nand_timing_mode_get(0U, CE_NUM, &mode), ==, NAND_RESULT_INVALID_ARGUMENT);
 
     return MUNIT_OK;
 #endif
@@ -361,8 +362,8 @@ static MunitResult test_nand_timing_bounds(const MunitParameter params[], void *
 
 static MunitResult test_batch_cross_target_reject(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
 #if !defined(NDEBUG)
     return MUNIT_SKIP;
@@ -374,11 +375,11 @@ static MunitResult test_batch_cross_target_reject(const MunitParameter params[],
     munit_assert_ptr_not_null(a);
     munit_assert_ptr_not_null(b);
 
-    a->config.operation = (BYTE)OP_RESET;
+    a->config.operation = OP_RESET;
     a->config.chain     = FC_CHAIN_END;
-    b->config.operation = (BYTE)OP_RESET;
+    b->config.operation = OP_RESET;
     b->config.chain     = FC_CHAIN_END;
-    b->ch               = (BYTE)CH_NUM; /* 单 target 板：越界值模拟不同 target */
+    b->ch               = CH_NUM; /* 单 target 板：越界值模拟不同 target */
 
     ids[0] = a->cmd_id;
     ids[1] = b->cmd_id;
@@ -400,8 +401,8 @@ static MunitResult test_batch_cross_target_reject(const MunitParameter params[],
 
 static MunitResult test_short_chain_read_short(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     static BYTE  buf[PAGE_MAIN_SIZE];
     nand_addr_s  addr;
@@ -409,9 +410,9 @@ static MunitResult test_short_chain_read_short(const MunitParameter params[], vo
 
     memset(&addr, 0, sizeof(addr));
     memset(&cfg, 0, sizeof(cfg));
-    cfg.operation = (BYTE)OP_NORMAL_READ_PAGE_WITH_DATA_OUT;
+    cfg.operation = OP_NORMAL_READ_PAGE_WITH_DATA_OUT;
 
-    fc_cmd_s *cmd = test_cmd_build(&addr, 1U << 0, FC_META_UNKNOWN, &cfg);
+    fc_cmd_s *cmd = test_cmd_build(&addr, TEST_PLANE_BM(0U), FC_META_UNKNOWN, &cfg);
 
     munit_assert_int(ftl_cmd_read_data(cmd, buf, PAGE_MAIN_SIZE), ==, FTL_ERROR);
 
@@ -431,8 +432,8 @@ static MunitResult test_short_chain_read_short(const MunitParameter params[], vo
 
 static MunitResult test_cache_read_completion_all_cws(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     static const BYTE ops[] = {OP_READ_PAGE_CACHE_SEQ, OP_READ_PAGE_CACHE_RANDOM, OP_READ_PAGE_CACHE_LAST};
 
@@ -446,7 +447,7 @@ static MunitResult test_cache_read_completion_all_cws(const MunitParameter param
 
     test_trace_begin();
 
-    for (BYTE i = 0U; i < (BYTE)(sizeof(ops) / sizeof(ops[0])); i++)
+    for (BYTE i = 0U; i < (sizeof(ops) / sizeof(ops[0])); i++)
     {
         memset(status, 0xEE, sizeof(status));
         fc_nand_dispatch_test_completion(ops[i], bitmap, status);
@@ -477,8 +478,8 @@ static MunitResult test_cache_read_completion_all_cws(const MunitParameter param
 
 static MunitResult test_uop_jump_operand_guard(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
 #if !defined(NDEBUG)
     return MUNIT_SKIP;
@@ -522,8 +523,8 @@ static MunitResult test_uop_jump_operand_guard(const MunitParameter params[], vo
 /* data_path_encode_fail — 编码失败必须让写命令失败，不得提交未编码数据（DP-02）。 */
 static MunitResult test_data_path_encode_fail(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     fc_cmd_cfg_s conf;
     nand_addr_s  addr;
@@ -549,8 +550,8 @@ static MunitResult test_data_path_encode_fail(const MunitParameter params[], voi
 /* data_path_read_fail — 读路径解码失败必须上报错误，不能返回陈旧/未校验数据（DP-01）。 */
 static MunitResult test_data_path_read_fail(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     fc_cmd_cfg_s conf;
     nand_addr_s  addr;
@@ -576,8 +577,8 @@ static MunitResult test_data_path_read_fail(const MunitParameter params[], void 
 /* clock_now_fail — 时基失败 seam 可达（DP-11）。 */
 static MunitResult test_clock_now_fail(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     DWORD       us    = 0U;
     const DWORD hits0 = fi_hits(FI_CLOCK_NOW_FAIL);
@@ -596,8 +597,8 @@ static MunitResult test_clock_now_fail(const MunitParameter params[], void *data
  * 判据：release 返回 `NAND_RESULT_INVALID_ARGUMENT`，不越界读写；debug 下停机 ⇒ SKIP。 */
 static MunitResult test_uop_data_range_guard(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
 #if !defined(NDEBUG)
     return MUNIT_SKIP;
@@ -619,7 +620,7 @@ static MunitResult test_uop_data_range_guard(const MunitParameter params[], void
 
     memset(&request, 0, sizeof(request));
     request.buffer      = buf;
-    request.data_length = (WORD)sizeof(buf);
+    request.data_length = sizeof(buf);
     memset(&completion, 0, sizeof(completion));
     memset(&timing, 0, sizeof(timing));
     timing.busy_timeout_us = UINT16_MAX;
@@ -644,8 +645,8 @@ static MunitResult test_uop_data_range_guard(const MunitParameter params[], void
  * 判据：release 返回 `NAND_RESULT_INVALID_ARGUMENT`，不静默 delay(0)；debug 停机 ⇒ SKIP。 */
 static MunitResult test_uop_zero_timing_guard(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
 #if !defined(NDEBUG)
     return MUNIT_SKIP;
@@ -686,8 +687,8 @@ static MunitResult test_uop_zero_timing_guard(const MunitParameter params[], voi
 /* batch_encode_fail — 批提交中 encode 失败必须整批失败、不留半 ACTIVE（DP-07）。 */
 static MunitResult test_batch_encode_fail(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     fc_cmd_cfg_s conf;
     nand_addr_s  addr;
@@ -719,7 +720,7 @@ static MunitResult test_batch_encode_fail(const MunitParameter params[], void *d
         fc_cmd_status_s c;
         WORD            n = 0U;
 
-        (void)fc_service();
+        SSD_DISCARD(fc_service());
         if (fc_poll_completions(&c, 1U, &n) == FC_STATUS_OK && n != 0U)
         {
             munit_assert_uint32(c.status & FC_CMD_STATUS_ERROR_MASK, !=, 0U);
@@ -740,8 +741,8 @@ static MunitResult test_batch_encode_fail(const MunitParameter params[], void *d
 /* crc_compute_fail_seam — CRC 计算失败 seam 可达（DP-28）。 */
 static MunitResult test_crc_compute_fail_seam(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     BYTE buf[FC_CRC_USER_SIZE];
 
@@ -761,8 +762,8 @@ static MunitResult test_crc_compute_fail_seam(const MunitParameter params[], voi
 /* onfi_read_fail_seam — 参数页读失败 seam 可达（TOP-03）。 */
 static MunitResult test_onfi_read_fail_seam(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     BYTE            page[NAND_ONFI_PARAM_PAGE_SIZE];
     nand_cmd_comp_s completion;
@@ -781,8 +782,8 @@ static MunitResult test_onfi_read_fail_seam(const MunitParameter params[], void 
 /* desc_cycle_release_bounded — 成环 desc 链释放必须有界截断（POOL-03 / DP-04）。 */
 static MunitResult test_desc_cycle_release_bounded(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
 #if !defined(NDEBUG)
     /* 成环检测在 debug 走 ASSERT_MSG 停机；release 才走有界返回。 */
@@ -808,7 +809,7 @@ static MunitResult test_desc_cycle_release_bounded(const MunitParameter params[]
     munit_assert_not_null(b);
 
     /* 成环：d1 -> d0。release 必须有界截断，不能死循环。 */
-    b->next_id = (DWORD)d0;
+    b->next_id = d0;
 
     fc_command_release(cmd->cmd_id);
 
@@ -819,8 +820,8 @@ static MunitResult test_desc_cycle_release_bounded(const MunitParameter params[]
 /* invalid_buffer_rejected — desc 指向 INVALID buffer 必须拒绝（DP-03）。 */
 static MunitResult test_invalid_buffer_rejected(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     fc_cmd_cfg_s conf;
     nand_addr_s  addr;
@@ -851,8 +852,8 @@ static MunitResult test_invalid_buffer_rejected(const MunitParameter params[], v
 /* nonactive_completion_rejected — 非 ACTIVE 命令的完成必须拒绝，不写 CQ（SCH-11）。 */
 static MunitResult test_nonactive_completion_rejected(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
 #if !defined(NDEBUG)
     return MUNIT_SKIP;
@@ -873,29 +874,29 @@ static MunitResult test_nonactive_completion_rejected(const MunitParameter param
 }
 
 MunitTest g_fc_negative_tests[] = {
-    {(char *)"nonactive_completion_rejected", test_nonactive_completion_rejected, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {   (char *)"desc_cycle_release_bounded",    test_desc_cycle_release_bounded, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {      (char *)"invalid_buffer_rejected",       test_invalid_buffer_rejected, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {        (char *)"crc_compute_fail_seam",         test_crc_compute_fail_seam, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {          (char *)"onfi_read_fail_seam",           test_onfi_read_fail_seam, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {            (char *)"batch_encode_fail",             test_batch_encode_fail, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {      (char *)"dispatch_enqueue_guards",       test_dispatch_enqueue_guards, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {       (char *)"nand_start_unbound_txn",        test_nand_start_unbound_txn, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {            (char *)"stats_consistency",             test_stats_consistency, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {             (char *)"batch_arg_guards",              test_batch_arg_guards, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {    (char *)"batch_cross_target_reject",     test_batch_cross_target_reject, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {         (char *)"iface_release_guards",          test_iface_release_guards, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {      (char *)"in_flight_release_guard",       test_in_flight_release_guard, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {   (char *)"data_ptr_single_plane_only",    test_data_ptr_single_plane_only, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {         (char *)"cw_write_plane1_only",          test_cw_write_plane1_only, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {(char *)"cache_read_completion_all_cws", test_cache_read_completion_all_cws, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {       (char *)"uop_jump_operand_guard",        test_uop_jump_operand_guard, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {        (char *)"data_path_encode_fail",         test_data_path_encode_fail, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {          (char *)"data_path_read_fail",           test_data_path_read_fail, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {               (char *)"clock_now_fail",                test_clock_now_fail, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {         (char *)"uop_data_range_guard",          test_uop_data_range_guard, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {        (char *)"uop_zero_timing_guard",         test_uop_zero_timing_guard, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {           (char *)"nand_timing_bounds",            test_nand_timing_bounds, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {       (char *)"short_chain_read_short",        test_short_chain_read_short, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {                                   NULL,                               NULL,       NULL,           NULL,             MUNIT_TEST_OPTION_NONE, NULL},
+    {"nonactive_completion_rejected", test_nonactive_completion_rejected, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {   "desc_cycle_release_bounded",    test_desc_cycle_release_bounded, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {      "invalid_buffer_rejected",       test_invalid_buffer_rejected, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {        "crc_compute_fail_seam",         test_crc_compute_fail_seam, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {          "onfi_read_fail_seam",           test_onfi_read_fail_seam, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {            "batch_encode_fail",             test_batch_encode_fail, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {      "dispatch_enqueue_guards",       test_dispatch_enqueue_guards, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {       "nand_start_unbound_txn",        test_nand_start_unbound_txn, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {            "stats_consistency",             test_stats_consistency, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {             "batch_arg_guards",              test_batch_arg_guards, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {    "batch_cross_target_reject",     test_batch_cross_target_reject, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {         "iface_release_guards",          test_iface_release_guards, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {      "in_flight_release_guard",       test_in_flight_release_guard, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {   "data_ptr_single_plane_only",    test_data_ptr_single_plane_only, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {         "cw_write_plane1_only",          test_cw_write_plane1_only, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {"cache_read_completion_all_cws", test_cache_read_completion_all_cws, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {       "uop_jump_operand_guard",        test_uop_jump_operand_guard, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {        "data_path_encode_fail",         test_data_path_encode_fail, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {          "data_path_read_fail",           test_data_path_read_fail, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {               "clock_now_fail",                test_clock_now_fail, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {         "uop_data_range_guard",          test_uop_data_range_guard, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {        "uop_zero_timing_guard",         test_uop_zero_timing_guard, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {           "nand_timing_bounds",            test_nand_timing_bounds, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {       "short_chain_read_short",        test_short_chain_read_short, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {                           NULL,                               NULL,       NULL,           NULL,             MUNIT_TEST_OPTION_NONE, NULL},
 };

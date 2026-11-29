@@ -60,6 +60,7 @@
 #include "munit.h"
 #include "nand_config.h"
 #include "onfi_1_0.h"
+#include "ssd_types.h"
 
 #if CONFIG_FC_RAID
 #    include "fc_raid_engine.h"
@@ -92,7 +93,7 @@ static DWORD l2_hash(const char *s)
 
     for (; *s != '\0'; s++)
     {
-        h = (h << 5U) + h + (BYTE)*s;
+        h = (h << 5U) + h + *s;
     }
 
     return h;
@@ -384,7 +385,7 @@ static MunitResult test_crc_step_detect(const MunitParameter params[], void *dat
     DWORD                off;
     DWORD                bit;
 
-    (void)data;
+    SSD_DISCARD(data);
 
     test_trace_begin();
 
@@ -405,15 +406,15 @@ static MunitResult test_crc_step_detect(const MunitParameter params[], void *dat
     /* 先自证：未注入时应通过（否则下面的"检出"没有意义） */
     munit_assert_uint8(fc_data_path_crc_check(cw), ==, 1U);
 
-    off = (DWORD)munit_rand_int_range((int)c->lo, (int)c->hi - 1);
-    bit = (DWORD)munit_rand_int_range(0, 7);
+    off = munit_rand_int_range((int)c->lo, (int)c->hi - 1);
+    bit = munit_rand_int_range(0, 7);
     test_trace_summary("case=%s inject cw[%lu] bit %lu", c->name, off, bit);
 
     /* 步骤级没有原地解码，直接翻回来即可——不依赖任何"解码不改 buffer"假设 */
-    cw[off] ^= (1U << bit);
+    cw[off] ^= BIT(bit);
     munit_assert_uint8(fc_data_path_crc_check(cw), ==, c->expect_ok);
 
-    cw[off] ^= (1U << bit);
+    cw[off] ^= BIT(bit);
     munit_assert_uint8(fc_data_path_crc_check(cw), ==, 1U); /* 还原 ⇒ 必通过 */
 
     return MUNIT_OK;
@@ -436,7 +437,7 @@ typedef struct L2_BIT01_S
  * 长度 4096 的游程、PAA 重复的明文有 128 个 >=16 的 0 游程，正是加扰要治的病。 */
 static BYTE l2_run_bucket(DWORD run)
 {
-    return (run >= 16U) ? 15U : (BYTE)(run - 1U);
+    return (run >= 16U) ? 15U : (run - 1U);
 }
 
 /** 一趟流式扫描数游程（0/1 分开入桶）。
@@ -553,8 +554,8 @@ static MunitResult test_scramble_whiten(const MunitParameter params[], void *dat
     static const char *const tag[3] = {"all-0x00", "all-0xFF", "PAA-repeat"};
     BYTE                     kind;
 
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     test_trace_begin();
 
@@ -632,7 +633,7 @@ static MunitResult test_scramble_whiten(const MunitParameter params[], void *dat
  *
  * fc_data_path_ecc_encode / _decode 就是 fc_ldpc_* 的统一入口，默认编译宏走
  * **BCH 分支**（FC_ECC_ALGO_BCH；全仓无 -DFC_ECC_ALGO 覆盖），fc_ldpc_config_t
- * 的三个字段在两边都被 (void)config 忽略。
+ * 的三个字段在两边都被 SSD_DISCARD(config) 忽略。
  * 覆盖区间是 data[0..520) = **META(4) + CRC(4) + USER(512)**，parity 8B 在 [520,528)。
  *
  * 场景走 **munit 参数化**（一个用例 × N 组参数）：每组一次独立的 setup/tear_down
@@ -651,11 +652,11 @@ static MunitResult test_scramble_whiten(const MunitParameter params[], void *dat
  * 本用例**不设** SINGLE_ITERATION ⇒ 可用 `--iterations N` 给每个场景多抽几组注入
  * 位置（默认仍是 1 次：根套件 iterations=1）。 */
 
-#define L2_ECC_DATA_BITS ((DWORD)FC_BUFFER_DATA_SIZE * 8U) /* 4160：ECC 保护的数据区 */
-#define L2_ECC_META_BITS ((DWORD)FC_CRC_META_SIZE * 8U)    /* 32：META cw[0..4) */
-#define L2_ECC_CRC_LO    (L2_ECC_META_BITS)                /* 32：CRC 字段 cw[4..8) */
-#define L2_ECC_CRC_HI    (2U * L2_ECC_META_BITS)           /* 64 */
-#define L2_ECC_USER_LO   (L2_ECC_CRC_HI)                   /* 64：USER cw[8..520) */
+#define L2_ECC_DATA_BITS (FC_BUFFER_DATA_SIZE * 8U) /* 4160：ECC 保护的数据区 */
+#define L2_ECC_META_BITS (FC_CRC_META_SIZE * 8U)    /* 32：META cw[0..4) */
+#define L2_ECC_CRC_LO    (L2_ECC_META_BITS)         /* 32：CRC 字段 cw[4..8) */
+#define L2_ECC_CRC_HI    (2U * L2_ECC_META_BITS)    /* 64 */
+#define L2_ECC_USER_LO   (L2_ECC_CRC_HI)            /* 64：USER cw[8..520) */
 /* parity 区里**确定被校验**的字节数：8B 槽只写了 7B，且被校验的 52 bit 并不连续
  * （parity 首 6 字节 + 第 7 字节高 4 位；第 7 字节低 4 位与第 8 字节编码器从不写、
  * 解码器也不校验）。这里只取前 6 字节，避开这段布局细节。 */
@@ -699,7 +700,7 @@ static void l2_ecc_flip(BYTE *cw, DWORD lo, DWORD hi, DWORD k)
 
         do
         {
-            pos[i] = lo + (DWORD)munit_rand_int_range(0, (int)(hi - lo) - 1);
+            pos[i] = lo + munit_rand_int_range(0, (int)(hi - lo) - 1);
             dup    = 0U;
             for (j = 0U; j < i; j++)
             {
@@ -710,7 +711,7 @@ static void l2_ecc_flip(BYTE *cw, DWORD lo, DWORD hi, DWORD k)
             }
         } while (dup != 0U);
 
-        cw[pos[i] / 8U] ^= (1U << (pos[i] % 8U));
+        cw[pos[i] / 8U] ^= BIT(pos[i] % 8U);
         test_trace_detail("  flip bit %lu (cw[%lu] bit %lu)", pos[i], (pos[i] / 8U), (pos[i] % 8U));
     }
 }
@@ -822,7 +823,7 @@ static MunitResult test_ecc_step(const MunitParameter params[], void *data)
     fc_status_e          status;
     DWORD                total;
 
-    (void)data;
+    SSD_DISCARD(data);
 
     test_trace_begin();
 
@@ -973,7 +974,7 @@ static MunitResult test_encode(const MunitParameter params[], void *data)
     const l2_enc_case_s *c;
     fc_cmd_s            *enc;
 
-    (void)data;
+    SSD_DISCARD(data);
 
     test_trace_begin();
 
@@ -1007,8 +1008,8 @@ static MunitResult test_encode(const MunitParameter params[], void *data)
 /** CRC 关闭分支：encode 不写 CRC 字段（哨兵原样保留）→ 读侧 Pass 3 整个跳过 → 无 CRC_ERROR */
 static MunitResult test_encode_crc_disabled(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     test_trace_begin();
 
@@ -1142,17 +1143,17 @@ static MunitResult test_bch_parity_kat(const MunitParameter params[], void *data
         (L2_BCH_KAT_DATA_BITS * 3U) / 4U,
     };
 
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     test_trace_begin();
 
     for (DWORD i = 0U; i < sizeof(kat_data); i++)
     {
-        kat_data[i] = (BYTE)((i * L2_BCH_KAT_STEP + L2_BCH_KAT_BASE) & 0xFFU);
+        kat_data[i] = ((i * L2_BCH_KAT_STEP + L2_BCH_KAT_BASE) & 0xFFU);
     }
 
-    fc_bch_control_s *bch = fc_bch_init((int)L2_BCH_KAT_M, (int)L2_BCH_KAT_T, 0U, 0U);
+    fc_bch_control_s *bch = fc_bch_init(L2_BCH_KAT_M, L2_BCH_KAT_T, 0U, 0U);
 
     munit_assert_not_null(bch);
 
@@ -1172,7 +1173,7 @@ static MunitResult test_bch_parity_kat(const MunitParameter params[], void *data
     memcpy(kat_work, kat_data, sizeof(kat_work));
     for (BYTE i = 0U; i < L2_BCH_KAT_T; i++)
     {
-        kat_work[err_pos[i] / L2_BITS_PER_BYTE] ^= 1U << (err_pos[i] % L2_BITS_PER_BYTE);
+        kat_work[err_pos[i] / L2_BITS_PER_BYTE] ^= BIT(err_pos[i] % L2_BITS_PER_BYTE);
     }
 
     unsigned int errloc[L2_BCH_KAT_T];
@@ -1182,7 +1183,7 @@ static MunitResult test_bch_parity_kat(const MunitParameter params[], void *data
     munit_assert_uint32(nerr, ==, L2_BCH_KAT_T);
     for (BYTE i = 0U; i < nerr; i++)
     {
-        kat_work[errloc[i] / L2_BITS_PER_BYTE] ^= 1U << (errloc[i] % L2_BITS_PER_BYTE);
+        kat_work[errloc[i] / L2_BITS_PER_BYTE] ^= BIT(errloc[i] % L2_BITS_PER_BYTE);
     }
     munit_assert_memory_equal(sizeof(kat_work), kat_work, kat_data);
 
@@ -1206,8 +1207,8 @@ static MunitResult test_scramble_kat(const MunitParameter params[], void *data)
     static const BYTE prefix[L2_SCRAMBLE_KAT_PREFIX_LEN] = {0xF0U, 0x79U, 0xBFU, 0x4BU, 0x0FU, 0x2CU, 0x1DU, 0xE1U, 0xDFU, 0x98U, 0xCDU, 0x6BU, 0x01U, 0xECU, 0xE7U, 0x5BU};
     BYTE             *buf                                = (BYTE *)words;
 
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     test_trace_begin();
 
@@ -1256,8 +1257,8 @@ static MunitResult test_crc_kat(const MunitParameter params[], void *data)
     static DWORD      user_words[FC_CRC_USER_SIZE / sizeof(DWORD)]; /* DWORD 数组保证 4B 对齐 */
     BYTE             *user = (BYTE *)user_words;
 
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     test_trace_begin();
 
@@ -1364,7 +1365,7 @@ static MunitResult test_process_read_ok(const MunitParameter params[], void *dat
     const l2_rt_case_s *c = l2_rt_case_find(munit_parameters_get(params, "case"));
     BYTE                cw_count;
 
-    (void)data;
+    SSD_DISCARD(data);
 
     test_trace_begin();
 
@@ -1389,8 +1390,8 @@ static MunitResult test_process_read_ok(const MunitParameter params[], void *dat
  *   按 8 字节步长翻转整个 520B 数据区（65 处、最多 520 bit）——8B parity 纠不了。 */
 static MunitResult test_process_read_unc(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     test_trace_begin();
 
@@ -1453,8 +1454,8 @@ static MunitResult test_process_read_unc(const MunitParameter params[], void *da
 
 static MunitResult test_process_read_ecc_max(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     test_trace_begin();
 
@@ -1546,8 +1547,8 @@ static MunitResult test_process_read_ecc_max(const MunitParameter params[], void
  *   生产侧同样受守卫。 */
 static MunitResult test_process_read_masked_chain(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     test_trace_begin();
 
@@ -1589,8 +1590,8 @@ static MunitResult test_process_read_masked_chain(const MunitParameter params[],
  * 但本命令声明的 LBA 与页内 META 不符 ⇒ 每个 CW 置 META_ERROR。返回值仍为 OK。 */
 static MunitResult test_process_read_meta_error(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     test_trace_begin();
 
@@ -1640,8 +1641,8 @@ static MunitResult test_process_read_meta_error(const MunitParameter params[], v
  *   中间翻 CRC 开关即可，不需要另发一条读命令。 */
 static MunitResult test_process_read_crc_error(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     static const DWORD sentinel = 0xDEADBEEFU;
 
@@ -1679,8 +1680,8 @@ static MunitResult test_process_read_crc_error(const MunitParameter params[], vo
  * process_read Pass 1 跳过解码直接标 READY → 数据原样往返。 */
 static MunitResult test_process_read_ldpc_raw(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     test_trace_begin();
 
@@ -1788,8 +1789,8 @@ static void do_raid_recover_test(const nand_addr_s *addr, BYTE random_mode, BYTE
  * 不是链首 / 链尾）。断言在 do_raid_recover_test 里。 */
 static MunitResult test_raid_recover_no_random(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     test_trace_begin();
 
@@ -1814,8 +1815,8 @@ static MunitResult test_raid_recover_no_random(const MunitParameter params[], vo
 
 static MunitResult test_generate_stripe_parity(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     test_trace_begin();
 
@@ -2016,7 +2017,7 @@ static MunitResult test_cw_bitmap(const MunitParameter params[], void *data)
     BYTE                n;
     BYTE                i;
 
-    (void)data;
+    SSD_DISCARD(data);
 
     test_trace_begin();
 

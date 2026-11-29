@@ -15,10 +15,12 @@
  *   **buffer 非空 ≠ 写。**
  */
 
-#include "assertion.h"    /* ASSERT（inline 组计数 fast path / 超时谓词） */
+#include "assertion.h" /* ASSERT（inline 组计数 fast path / 超时谓词） */
+#include "bit_ops.h"
 #include "fc_interface.h" /* FC_COMMAND_POOL_DEPTH（cmd_id 直接索引） */
 #include "ftl_config.h"   /* DWORD, NAND_PBA_INVALID */
 #include "ftl_type.h"     /* DWORD, ftl_status_e, pending_cb_fn_t, ssd_status_e */
+#include "ssd_types.h"
 
 #include <stdint.h>
 
@@ -155,6 +157,9 @@ typedef struct PENDING_COMPLETION_S
     volatile ssd_status_e *status_out;      /* 全部子操作完成后写入 agg_status */
     pending_cb_fn_t        on_complete;     /* 全部子操作完成后调用一次 */
     void                  *on_complete_ctx; /* 回调上下文 */
+    /* 读页就绪（可选）：读 subop 数据已拷进 buffer 后逐页回调（HIL 流式读用）。 */
+    void (*read_ready)(void *ctx, QWORD lba, DWORD count);
+    void *read_ready_ctx;
 } pend_comp_s;
 
 typedef struct PENDING_GROUP_S
@@ -210,7 +215,7 @@ _Static_assert(sizeof(pend_req_s) == 40, "pend_req_s 布局漂移（期望 40B�
  * 不能靠 `pba[0]/pba[1]` 静默漏掉新增 plane（H39）。 */
 _Static_assert(PLANE_NUM == 2U, "pend_req_s 固定两 plane 字段；PLANE_NUM>2 需扩展结构");
 
-_Static_assert(sizeof(pend_group_s) == 48, "pend_group_s 布局漂移（期望 48B）");
+_Static_assert(sizeof(pend_group_s) == 56, "pend_group_s 布局漂移（期望 56B）");
 
 /**
  * @brief 组 gi 在 owners 位掩码里的位（pend_req_s.owners / pend_group_s 的约定）。
@@ -223,7 +228,7 @@ _Static_assert(sizeof(pend_group_s) == 48, "pend_group_s 布局漂移（期望 4
  */
 static inline DWORD ftl_group_bit(WORD gi)
 {
-    return 1U << gi;
+    return BIT(gi);
 }
 
 /* ── op 谓词（判别一律走这里，调用点不裸比枚举值）──
@@ -295,7 +300,7 @@ static inline BOOL pend_op_is_write_cache(BYTE op)
  */
 static inline void pend_validate(const pend_req_s *req)
 {
-    (void)req; /* release（NDEBUG）下 ASSERT 被裁空 ⇒ 形参无引用 */
+    SSD_DISCARD(req); /* release（NDEBUG）下 ASSERT 被裁空 ⇒ 形参无引用 */
     ASSERT(req->owners != 0U);
     ASSERT((req->n_cw > 0U) && (req->n_cw <= FTL_LBA_PER_PAIR));
 }

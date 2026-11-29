@@ -1,6 +1,7 @@
 #ifndef PLATFORM_WATCHDOG_H
 #define PLATFORM_WATCHDOG_H
 
+#include "bit_ops.h"
 #include "ssd_types.h" /* BYTE/WORD/DWORD/QWORD */
 
 #include <stdbool.h>
@@ -31,7 +32,7 @@ typedef enum WATCHDOG_DOMAIN_E
 } wdg_domain_e;
 
 /* 将某个域转换成 required_domains 使用的位图，例如 HOST | NAND | FTL。 */
-#define STORAGE_WDG_DOMAIN_MASK(domain) (1UL << (domain))
+#define STORAGE_WDG_DOMAIN_MASK(domain) BIT(domain)
 
 typedef enum WATCHDOG_FAULT_E
 {

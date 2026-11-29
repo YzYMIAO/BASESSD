@@ -1,6 +1,7 @@
 #ifndef PLATFORM_USART_H
 #define PLATFORM_USART_H
 
+#include "bit_ops.h"
 #include "ssd_types.h" /* BYTE/WORD/DWORD/QWORD */
 
 #include <stdbool.h>
@@ -52,10 +53,10 @@ typedef struct USART_STATISTICS_S
 } usart_stats_s;
 
 /* 接收错误种类位掩码（中性命名，port 侧把 USART 硬件标志翻译成这些位）。 */
-#define USART_RX_ERROR_PARITY  (1U << 0)
-#define USART_RX_ERROR_FRAMING (1U << 1)
-#define USART_RX_ERROR_NOISE   (1U << 2)
-#define USART_RX_ERROR_OVERRUN (1U << 3)
+#define USART_RX_ERROR_PARITY  BIT(0U)
+#define USART_RX_ERROR_FRAMING BIT(1U)
+#define USART_RX_ERROR_NOISE   BIT(2U)
+#define USART_RX_ERROR_OVERRUN BIT(3U)
 
 /*
  * ---- 公开传输接口 ----

@@ -254,7 +254,7 @@ func_status_e usart_init(DWORD baudrate)
     s_tx_dma_ready = dma_ready;
     s_usart_ready  = 1U;
 #if SSD_STATS_ENABLE
-    (void)stats_register("uart", STATS_INST_NONE, &s_usart_stats, s_stats_usart_names, STATS_ENTRY_COUNT(s_stats_usart_names));
+    stats_register("uart", STATS_INST_NONE, &s_usart_stats, s_stats_usart_names, STATS_ENTRY_COUNT(s_stats_usart_names));
 #endif
     return FUNC_STATUS_SUCCESS;
 }
@@ -273,7 +273,7 @@ func_status_e usart_init(DWORD baudrate)
  */
 int _write(int file, char *buffer, int length)
 {
-    (void)file;
+    SSD_DISCARD(file);
 
     if ((buffer == NULL) || (length <= 0))
     {

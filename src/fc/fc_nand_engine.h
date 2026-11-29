@@ -1,6 +1,7 @@
 #ifndef FC_NAND_ENGINE_H
 #define FC_NAND_ENGINE_H
 
+#include "nand_data.h"
 #include "nand_interface.h"
 #include "ssd_types.h"
 
@@ -51,6 +52,7 @@ typedef struct FC_UOP_ENGINE_STATE_S
     WORD                      pre_jump_index;
     fc_uop_engine_wait_s      wait;
     fc_uop_engine_wait_s      jump;
+    nand_data_xfer_s          data_xfer; /* 当前 DATA_IN/OUT 的事务控制块；跨 poll 存活 */
 } fc_uop_engine_state_s;
 
 /* 一条 NAND 命令的异步事务：UOP 引擎状态 + 命令/完成存储体。 */

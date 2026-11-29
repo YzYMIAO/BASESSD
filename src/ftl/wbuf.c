@@ -19,13 +19,15 @@
 #include "wbuf.h"
 
 #include "assertion.h"
+#include "bit_ops.h"
 #include "fc_interface.h"     /* fc_command_alloc / fc_command_release / FC_* 配置常量 */
 #include "ftl_fc_interface.h" /* ftl_cmd_* / ftl_plane_* */
 #include "ftl_op.h"           /* ftl_op_submit / FTL_OP_HOST_IO */
 #include "log.h"
 #include "migrate.h"      /* mig_handle_s / mig_gc_request_urgent */
 #include "ssd_compiler.h" /* DTCM_DATA */
-#include "timer.h"        /* platform_now_ms（取不到页对的兜底计时） */
+#include "ssd_types.h"
+#include "timer.h" /* platform_now_ms（取不到页对的兜底计时） */
 
 #include <string.h>
 
@@ -51,9 +53,29 @@ void wb_init(wb_handle_s *h, alc_s *alloc, pend_ctx_s *pending, struct MIGRATE_H
     // 前置条件：ftl_init 调本函数前已由 contract_check_handles 证明各容器非空
     // （alloc / pending 为实例内嵌对象的地址，migrate 由同一审计保证）⇒ 不重复检查。
     memset(h, 0, sizeof(*h));
+
+    for (BYTE slot = 0U; slot < FTL_LBA_PER_PAIR; slot++)
+    {
+        h->buf[slot] = FC_BUF_ID_INVALID;
+    }
+
     h->alloc   = alloc;
     h->pending = pending;
     h->migrate = migrate;
+}
+
+/**
+ * @brief 从 FC buffer 池申请一个 CW buffer（CRIT 额度）
+ *
+ * @return buffer ID；池空返回 FC_BUF_ID_INVALID（调用者按 FTL_AGAIN 处理）
+ */
+static fc_buf_id_t wb_buf_alloc(void)
+{
+    const fc_cmd_class_e saved = ftl_cmd_class_set(FC_CMD_CLASS_CRIT);
+    const fc_buf_id_t    id    = fc_buffer_alloc();
+
+    SSD_DISCARD(ftl_cmd_class_set(saved));
+    return id;
 }
 
 /* ── lba ── */
@@ -129,9 +151,11 @@ BOOL wb_read(const wb_handle_s *h, DWORD lba, void *out)
         return false;
     }
 
-    const BYTE slot = ftl_lba_pair_slot(lba);
+    const BYTE  slot = ftl_lba_pair_slot(lba);
+    const BYTE *src  = fc_buffer_get_user_data(h->buf[slot]);
 
-    memcpy(out, &h->data[slot * FTL_IU_BYTES], FTL_IU_BYTES);
+    ASSERT(src != NULL);
+    memcpy(out, src, FTL_IU_BYTES);
     return true;
 }
 
@@ -154,17 +178,16 @@ static ftl_status_e wb_flush(wb_handle_s *h)
         return FTL_OK; /* 空：nothing to do */
     }
 
+    // 资源次序：先查预算与 pending 余量（不占资源），再取页对；命令 / desc 由
+    // helper 分配，buffer 已在 APPEND 时持有。页对之后的任何失败都由统一错误出口
+    // alc_super_open_rewind_pair 归还（否则页对凭空蒸发，表现为容量无声流失）。
     // host 写给后台留资源：池接近满时先背压，别把 CP/GC/journal 的命令槽吃光。
-    // 页留在 wbuf 里不丢，下一轮继续（FTL_AGAIN 由组重试）。见 ftl_fc_interface.h。
-    if (ftl_fc_host_budget_ok() == false)
+    // 这里 buffer 只按 page0 padding 额外算；wbuf 已持有的 buffer 已在 buffer_used。
+    if (ftl_fc_host_budget_ok_write(0U) == false)
     {
         return FTL_AGAIN;
     }
 
-    // 资源次序：先查 pending 表余量（不占资源），再取页对；命令/desc/buffer 由
-    // ftl_async_write_pair_cmd() 在页对之后分配。取不到页对时无资源占用；页对之后的
-    // 任何失败都由统一错误出口 alc_super_open_rewind_pair 归还（否则页对凭空蒸发，
-    // 表现为容量无声流失，见 CLAUDE.md §3.1）。
     if (pend_slot_count(h->pending) >= FTL_PENDING_MAX)
     {
         return FTL_AGAIN;
@@ -172,31 +195,23 @@ static ftl_status_e wb_flush(wb_handle_s *h)
 
     // 分配新页（**逐 plane 独立选块**——Policy B）。Free Pool 耗尽 → **背压**：
     // 登记紧急 GC 后返回 FTL_AGAIN，缓冲原样保留，由 ftl_drain_group 下轮重试。
-    //
     // ⚠ 搬移是异步 job：在完成回调/写路径里同步等它会把 superloop 卡死。
-    // 这里**只登记请求**，由 must-run 的 mig_handle 下一轮启动。
     DWORD pba[PLANE_NUM];
 
     const ftl_status_e alc_st = alc_super_open_alloc_pair(h->alloc, ALC_SUPER_ALLOC_HOT, pba);
 
     if (alc_st != FTL_OK)
     {
-        // H38：永久失败（如 Closed 列表满）原样上报，不能伪装成瞬态重试。
         if (alc_st != FTL_AGAIN)
         {
             return alc_st;
         }
 
-        // migrate 是本模块的**可选端口**：纯 RAM 单测用 wb_init(..., NULL) 隔离
-        // 后台迁移器，此时只做背压，不登记紧急 GC（见 wbuf.h wb_init 契约）。
         if (h->migrate != NULL)
         {
             mig_gc_request_urgent(h->migrate);
         }
 
-        // 兜底：连续取不到页对超过上限 ⇒ 判真无块，按 FTL_ERROR 结算 host 写。
-        // 没有它时 `wb_busy` 会被 drain 当成“有进展”，组无限重试 ⇒ host 命令永不
-        // 完成 ⇒ USB BOT 超时/设备消失（无界挂起）。
         const DWORD now_ms = platform_now_ms();
 
         if (now_ms != 0U)
@@ -208,7 +223,7 @@ static ftl_status_e wb_flush(wb_handle_s *h)
             else if ((now_ms - h->alloc_fail_ms) > WBUF_ALLOC_STALL_TIMEOUT_MS)
             {
                 h->alloc_fail_ms = 0U;
-                LOGE(LOG_TAG_FTL "wbuf: no block for %lums — fail host write (free=%hu)\r\n", (unsigned long)WBUF_ALLOC_STALL_TIMEOUT_MS, h->alloc->free_count);
+                LOGE(LOG_TAG_FTL "wbuf: no block for %lums — fail host write (free=%hu)\r\n", WBUF_ALLOC_STALL_TIMEOUT_MS, h->alloc->free_count);
                 return FTL_ERROR;
             }
         }
@@ -227,42 +242,87 @@ static ftl_status_e wb_flush(wb_handle_s *h)
         }
     }
 
-    // 本页覆盖的 plane 数（决定 operation 码与 plane 段）与实际 CW 数。
     const BYTE nplanes = ftl_cw_bitmap_plane_count(h->occupied);
     const BYTE n_cw    = ftl_cw_bitmap_popcount(h->occupied);
     const BOOL page0   = (pba_to_page(pba[0]) == 0U);
 
-    // page0 补全：缺失 plane 补零，命令按 full pair 写，保证两个 plane 的 page0
-    // 都非空白（page0 异步写屏障 / full rebuild 的 page0 捷径前提）。
-    // 映射仍只按原 occupied 位图确认，补出的 CW 不指向任何 LBA。
     DWORD write_bitmap = h->occupied;
     BYTE  write_planes = nplanes;
+    BYTE  pad_slots[FTL_LBA_PER_PAIR];
+    BYTE  pad_count = 0U;
 
     if (page0)
     {
-        for (BYTE p = 0U; p < PLANE_NUM; p++)
+        // page0 补全：**缺失的 CW 全部补零**（不只是缺失的 plane——半满 plane 的
+        // 其余 CW 同样在 full-pair 位图里），命令按 full pair 写，保证两个 plane 的
+        // page0 都非空白（page0 异步写屏障 / full rebuild 的 page0 捷径前提）。
+        // 映射仍只按原 occupied 位图确认，补出的 CW 不指向任何 LBA。
+        // padding 的 CW 也要有自己的 FC buffer（desc 不能共享 buffer），flush 时现场申请。
+        for (BYTE slot = 0U; slot < CW_TOTAL_MAX; slot++)
         {
-            if (bit_mask_any(h->occupied, ftl_cw_plane_mask(p)) == false)
+            if (bit_mask_any(h->occupied, BIT(slot)) == false)
             {
-                memset(&h->data[p * CW_NUM * FTL_IU_BYTES], 0, CW_NUM * FTL_IU_BYTES);
+                pad_slots[pad_count++] = slot;
             }
         }
         write_bitmap = FTL_CACHE_FULL_CW;
         write_planes = PLANE_NUM;
     }
 
+    if (ftl_fc_host_budget_ok_write(pad_count) == false)
+    {
+        alc_super_open_rewind_pair(h->alloc, FTL_TEMP_HOT);
+        return FTL_AGAIN;
+    }
+
+    fc_buf_id_t pad_ids[FTL_LBA_PER_PAIR];
+    BYTE        pad_allocated = 0U;
+
+    for (BYTE i = 0U; i < pad_count; i++)
+    {
+        const fc_buf_id_t id = wb_buf_alloc();
+
+        if (id == FC_BUF_ID_INVALID)
+        {
+            for (BYTE j = 0U; j < pad_allocated; j++)
+            {
+                fc_buffer_release(pad_ids[j]);
+            }
+            alc_super_open_rewind_pair(h->alloc, FTL_TEMP_HOT);
+            return FTL_AGAIN;
+        }
+
+        memset(fc_buffer_get_user_data(id), 0, FTL_IU_BYTES);
+        pad_ids[pad_allocated++] = id;
+    }
+
+    fc_buf_id_t write_buf[CW_TOTAL_MAX];
+
+    for (BYTE slot = 0U; slot < CW_TOTAL_MAX; slot++)
+    {
+        write_buf[slot] = FC_BUF_ID_INVALID;
+        if (bit_mask_any(h->occupied, BIT(slot)))
+        {
+            write_buf[slot] = h->buf[slot];
+        }
+    }
+    for (BYTE i = 0U; i < pad_allocated; i++)
+    {
+        write_buf[pad_slots[i]] = pad_ids[i];
+    }
+
     const ftl_page_cfg_s *cfg = FTL_PAGE_CFG_DATA(ftl_lba_page(h->base));
     fc_cmd_s             *cmd = NULL;
 
-    ftl_status_e ret = ftl_async_write_pair_cmd(&cmd, pba, h->data, write_bitmap, ftl_plane_write_op(write_planes), cfg);
+    ftl_status_e ret = ftl_async_write_pair_cmd_with_buffers(&cmd, pba, write_buf, write_bitmap, ftl_plane_write_op(write_planes), cfg);
 
     if (ret != FTL_OK)
     {
-        goto wbuf_flush_fail;
+        goto wbuf_flush_fail; /* helper 已 keep-buffers 回滚；wbuf 持有的 buffer 不变 */
     }
 
-    // 注册 pending（owners = 贡献本页的组位掩码；lba = 窗口基址；buffer 传 NULL）。
-    // 认领槽位后就地逐字段填——字段名即文档（见 pend_req_s 注释）。
+    // 注册 pending（owners = 贡献本页的组位掩码；lba = 窗口基址；buffer 传 NULL：
+    // 数据已由命令的 desc 链持有，pending 不再引用页镜像）。
     pend_req_s *pending = pend_alloc(h->pending, ftl_cmd_id(cmd));
 
     if (pending == NULL)
@@ -283,7 +343,7 @@ static ftl_status_e wb_flush(wb_handle_s *h)
     pend_validate(pending);
 
     // 提交（tag = HOST_IO ⇒ 完成时由 g_op_callbacks[FTL_OP_HOST_IO] 收尾）。
-    // ctx 传 NULL：host I/O 的私有状态在 pending 表里（比request 表 更全）。
+    // ctx 传 NULL：host I/O 的私有状态在 pending 表里（比 request 表更全）。
     if (ftl_op_submit(cmd, FTL_OP_HOST_IO, NULL) != FTL_OK)
     {
         const WORD cmd_id = ftl_cmd_id(cmd);
@@ -302,7 +362,11 @@ static ftl_status_e wb_flush(wb_handle_s *h)
     LOGT(LOG_TAG_FTL "wbuf flush lba=%lu n_cw=%hhu planes=%hhu pba0=%08lx pba1=%08lx owners=0x%08lx\r\n", h->base, n_cw, write_planes, pba[0], pba1, h->owners);
 #endif
 
-    // 提交成功才清缓冲
+    // 提交成功：buffer 归命令，wbuf 清 ID；FC 在完成时释放。
+    for (BYTE slot = 0U; slot < FTL_LBA_PER_PAIR; slot++)
+    {
+        h->buf[slot] = FC_BUF_ID_INVALID;
+    }
     h->open     = false;
     h->occupied = 0U;
     h->owners   = 0U;
@@ -311,12 +375,17 @@ static ftl_status_e wb_flush(wb_handle_s *h)
 
     return FTL_OK;
 
-// 统一错误出口（H8 允许的唯一 goto）：释放命令 + **归还页对**。缓冲原样保留 ⇒ 下轮重试；
-// 页对尚未编程（命令从未提交）⇒ 归还是安全的。
+// 统一错误出口（H8 允许的唯一 goto）：回滚命令槽但**保留 wbuf 已持有的 buffer**，
+// 归还 padding buffer 与页对。页对尚未编程（命令从未提交）⇒ 归还是安全的；
+// 缓冲原样保留 ⇒ 下轮重试。
 wbuf_flush_fail:
     if (cmd != NULL)
     {
-        fc_command_release(cmd->cmd_id);
+        fc_command_release_keep_buffers(cmd->cmd_id);
+    }
+    for (BYTE i = 0U; i < pad_allocated; i++)
+    {
+        fc_buffer_release(pad_ids[i]);
     }
     alc_super_open_rewind_pair(h->alloc, FTL_TEMP_HOT);
     return ret;
@@ -350,25 +419,74 @@ static ftl_status_e wb_append(wb_handle_s *h, WORD gi, DWORD lba, const void *bu
         }
     }
 
+    // 新窗口先记窗口基址，**不置 open**：buffer 申请失败时本子操作未消费，
+    // 必须保持「无打开窗口」，否则 open && occupied==0 会让 idle flush 永远无事可做。
     if (h->open == false)
     {
-        h->open     = true;
         h->base     = window;
         h->occupied = 0U;
         h->owners   = 0U;
     }
 
+    ASSERT((n > 0U) && (n <= FTL_LBA_PER_PAIR));
+
+    /* 先把本批需要的新 buffer 全部申请好：任何一次失败都不改 h 状态，
+     * 新申请的 ID 直接归还；本批未消费，host 组下轮重试。 */
+    BYTE        new_slots[FTL_LBA_PER_PAIR];
+    fc_buf_id_t new_ids[FTL_LBA_PER_PAIR];
+    BYTE        new_count = 0U;
+
+    for (BYTE k = 0U; k < n; k++)
+    {
+        const BYTE slot = ftl_lba_pair_slot(lba + k);
+        BOOL       seen = false;
+
+        for (BYTE j = 0U; j < new_count; j++)
+        {
+            if (new_slots[j] == slot)
+            {
+                seen = true;
+                break;
+            }
+        }
+        if ((seen == true) || (h->buf[slot] != FC_BUF_ID_INVALID))
+        {
+            continue;
+        }
+
+        const fc_buf_id_t id = wb_buf_alloc();
+
+        if (id == FC_BUF_ID_INVALID)
+        {
+            for (BYTE j = 0U; j < new_count; j++)
+            {
+                fc_buffer_release(new_ids[j]);
+            }
+            return FTL_AGAIN;
+        }
+
+        new_slots[new_count] = slot;
+        new_ids[new_count]   = id;
+        new_count++;
+    }
+
+    for (BYTE j = 0U; j < new_count; j++)
+    {
+        h->buf[new_slots[j]] = new_ids[j];
+    }
+
+    h->open = true;
+
     const BYTE *src = (const BYTE *)buffer;
 
     for (BYTE k = 0U; k < n; k++)
     {
-        const DWORD  l          = (lba + k);
-        const BYTE   slot       = ftl_lba_pair_slot(l);
-        const size_t dst_offset = slot * FTL_IU_BYTES;
-        const size_t src_offset = k * FTL_IU_BYTES;
+        const BYTE slot = ftl_lba_pair_slot(lba + k);
+        BYTE      *dst  = fc_buffer_get_user_data(h->buf[slot]);
 
-        memcpy(&h->data[dst_offset], src + src_offset, FTL_IU_BYTES);
-        h->occupied |= wb_lba_bit(l);
+        ASSERT(dst != NULL);
+        memcpy(dst, src + (k * FTL_IU_BYTES), FTL_IU_BYTES);
+        h->occupied |= wb_lba_bit(lba + k);
     }
     h->owners |= ftl_group_bit(gi);
     pend_group_add_subop(h->pending, gi);
@@ -377,7 +495,7 @@ static ftl_status_e wb_append(wb_handle_s *h, WORD gi, DWORD lba, const void *bu
     // 否则调用者会重发同一子操作 ⇒ 重复计数）。
     if (h->occupied == FTL_CACHE_FULL_CW)
     {
-        (void)wb_flush(h);
+        SSD_DISCARD(wb_flush(h));
     }
 
     return FTL_OK;
@@ -398,6 +516,14 @@ static BOOL wb_drop(wb_handle_s *h, DWORD lba)
     if (wb_has_lba(h, lba) == false)
     {
         return false;
+    }
+
+    const BYTE slot = ftl_lba_pair_slot(lba);
+
+    if (h->buf[slot] != FC_BUF_ID_INVALID)
+    {
+        fc_buffer_release(h->buf[slot]);
+        h->buf[slot] = FC_BUF_ID_INVALID;
     }
 
     h->occupied &= ~wb_lba_bit(lba);
@@ -427,6 +553,15 @@ static BOOL wb_drop(wb_handle_s *h, DWORD lba)
  */
 static void wb_reset(wb_handle_s *h)
 {
+    for (BYTE slot = 0U; slot < FTL_LBA_PER_PAIR; slot++)
+    {
+        if (h->buf[slot] != FC_BUF_ID_INVALID)
+        {
+            fc_buffer_release(h->buf[slot]);
+            h->buf[slot] = FC_BUF_ID_INVALID;
+        }
+    }
+
     if (h->owners != 0U)
     {
         // 缓冲里的写被整体丢弃（介质已擦净）⇒ 按**写失败**收尾。不能只清零 owners：
@@ -530,7 +665,7 @@ ftl_status_e wb_handle(wb_handle_s *h, const wb_trigger_s *trigger, wb_status_s 
             break;
 
         case WBUF_TRIGGER_DROP:
-            (void)wb_drop(h, trigger->lba);
+            SSD_DISCARD(wb_drop(h, trigger->lba));
             break;
 
         case WBUF_TRIGGER_RESET:

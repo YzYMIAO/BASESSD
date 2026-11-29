@@ -24,6 +24,7 @@
 #include "log.h"
 #include "metadata_job.h"
 #include "ssd_compiler.h"
+#include "ssd_types.h"
 #include "stats.h"
 
 #include <string.h>
@@ -42,6 +43,13 @@ static const stats_name_s s_stats_ftl_names[] = {
 #    define FTL_STATS_CHECK(field, width, kind) STATS_CHECK_FIELD(ftl_stats_s, field, width);
 FTL_STATS_LIST(FTL_STATS_CHECK)
 #    undef FTL_STATS_CHECK
+
+#    define FTL_STATS_HIST_LIST(X)     X(rd_copy_us)
+#    define FTL_STATS_HIST_NAME(field) {STATS_NAME_STR(field), STATS_OFFSET(ftl_stats_s, field)},
+static const stats_hist_name_s s_stats_ftl_hist_names[] = {
+    FTL_STATS_HIST_LIST(FTL_STATS_HIST_NAME)};
+#    undef FTL_STATS_HIST_NAME
+STATS_CHECK_HIST_FIELD(ftl_stats_s, rd_copy_us);
 
 #    define FTL_ALLOC_STATS_LIST(X)           \
         X(free_count, STATS_U16, STATS_GAUGE) \
@@ -309,7 +317,7 @@ static SSD_CODE_FAST void contract_check_jobs_idle(const ftl_ctx_s *ftl)
 SSD_CODE_FAST void ftl_contract_verify(const ftl_ctx_s *ftl)
 {
 #if defined(NDEBUG)
-    (void)ftl; /* release：审计不存在，行为与今天一致 */
+    SSD_DISCARD(ftl); /* release：审计不存在，行为与今天一致 */
 #else
     ASSERT(ftl != NULL);
     ASSERT(pba_fields_layout_matches());
@@ -412,7 +420,7 @@ BOOL ftl_debug_dump(const char *module)
             continue;
         }
 
-        LOGI_IF(flt.all || flt.alloc, LOG_TAG_FTL "DBG d=%hhu alloc free=%hu bad=%hu closed=%hu op=%hu/%hu spare=%hu/%hu hot=%d/%hhu/%hhu cold=%d/%hhu\r\n", die, f->alloc.free_count, f->alloc.bad_count, f->alloc.closed_sb_count, alc_op_get_count(&f->alloc, 0U), alc_op_get_count(&f->alloc, 1U), alc_spare_get_count(&f->alloc, 0U), alc_spare_get_count(&f->alloc, 1U), (int)f->alloc.hot_sb.is_open, f->alloc.hot_sb.next_page, f->alloc.hot_sb.page0_programmed, (int)f->alloc.cold_sb.is_open, f->alloc.cold_sb.next_page);
+        LOGI_IF(flt.all || flt.alloc, LOG_TAG_FTL "DBG d=%hhu alloc free=%hu bad=%hu closed=%hu op=%hu/%hu spare=%hu/%hu hot=%d/%hhu/%hhu cold=%d/%hhu\r\n", die, f->alloc.free_count, f->alloc.bad_count, f->alloc.closed_sb_count, alc_op_get_count(&f->alloc, 0U), alc_op_get_count(&f->alloc, 1U), alc_spare_get_count(&f->alloc, 0U), alc_spare_get_count(&f->alloc, 1U), f->alloc.hot_sb.is_open, f->alloc.hot_sb.next_page, f->alloc.hot_sb.page0_programmed, f->alloc.cold_sb.is_open, f->alloc.cold_sb.next_page);
         if (flt.all || flt.pend)
         {
             LOGI(LOG_TAG_FTL "DBG d=%hhu pend slot=%hu group=%hu req=%hu\r\n",
@@ -421,7 +429,7 @@ BOOL ftl_debug_dump(const char *module)
                  pend_group_count(&f->pending),
                  ftl_op_req_count());
 
-            for (BYTE gi = 0U; gi < (BYTE)FTL_GROUP_MAX; gi++)
+            for (BYTE gi = 0U; gi < FTL_GROUP_MAX; gi++)
             {
                 const pend_group_s *g = &f->pending.groups[gi];
 
@@ -432,29 +440,29 @@ BOOL ftl_debug_dump(const char *module)
                 LOGI(LOG_TAG_FTL "DBG d=%hhu g=%hhu op=%d lba=%lu next=%lu/%lu out=%hu stalls=%hhu agg=%d\r\n",
                      die,
                      gi,
-                     (int)g->op,
+                     g->op,
                      (DWORD)g->lba,
                      g->next,
                      g->total,
                      g->outstanding,
                      g->stalls,
-                     (int)g->agg_status);
+                     g->agg_status);
             }
         }
         if (flt.all || flt.seq)
         {
             LOGI(LOG_TAG_FTL "DBG d=%hhu seq kind=%d act=%d drain=%d own=%hu next=%lu wr=%hhu/%hhu head=%hhu close=%d/%d\r\n",
                  die,
-                 (int)f->cache_stream.seq.kind,
-                 (int)f->cache_stream.seq.active,
-                 (int)f->cache_stream.seq.draining,
+                 f->cache_stream.seq.kind,
+                 f->cache_stream.seq.active,
+                 f->cache_stream.seq.draining,
                  f->cache_stream.seq.owner_gi,
                  f->cache_stream.seq.next_lba,
                  f->cache_stream.seq.write.count,
                  f->cache_stream.seq.write_inflight,
                  f->cache_stream.seq.write.head,
-                 (int)f->cache_stream.seq.close_requested,
-                 (int)f->cache_stream.seq.closing);
+                 f->cache_stream.seq.close_requested,
+                 f->cache_stream.seq.closing);
             if (f->cache_stream.seq.write.count > 0U)
             {
                 const ftl_cache_page_s *hp = &f->cache_stream.seq.write.page[f->cache_stream.seq.write.head];
@@ -462,16 +470,16 @@ BOOL ftl_debug_dump(const char *module)
                      die,
                      hp->lba,
                      hp->state,
-                     (int)hp->proven,
+                     hp->proven,
                      hp->cw_bitmap);
             }
         }
-        LOGI_IF(flt.all || flt.cache, LOG_TAG_FTL "DBG d=%hhu cache load=%hhu flush=%hhu cmt=%lu flags def=%d bg=%d l2p=%d md=%d\r\n", die, f->cache->inflight.load, f->cache->inflight.flush, f->cache->stats.cmt_dirty, (int)f->flags.deferred_error, (int)f->flags.bg_suspend, (int)f->flags.l2p_defer, (int)f->flags.md_load_failed);
-        LOGI_IF(flt.all || flt.jrn, LOG_TAG_FTL "DBG d=%hhu jrn seq=%lu water=%hhu idle=%d pend=%d emerg=%d\r\n", die, jrn_sequence_get(f->journal), jrn_watermark_get(f->journal), (int)jrn_is_idle(f->journal), (int)jrn_has_pending_entries(f->journal), (int)jrn_is_emergency(f->journal));
-        LOGI_IF(flt.all || flt.cp, LOG_TAG_FTL "DBG d=%hhu cp act=%d/%d ph=%d\r\n", die, (int)f->cp_handle->active, (int)f->cp_handle->waiting, (int)f->cp_handle->phase);
-        LOGI_IF(flt.all || flt.mig, LOG_TAG_FTL "DBG d=%hhu mig act=%d/%d ph=%d\r\n", die, (int)f->mig_handle->job.active, (int)f->mig_handle->job.waiting, (int)f->mig_handle->job.phase);
-        LOGI_IF(flt.all || flt.md, LOG_TAG_FTL "DBG d=%hhu md idle=%d ph=%d\r\n", die, (int)md_handle_is_idle(f->metadata_dir), (int)f->metadata_dir->handle.phase);
-        LOGI_IF(flt.all || flt.wb, LOG_TAG_FTL "DBG d=%hhu wb open=%d base=%lu occ=0x%02hhX own=0x%08lX err=%d\r\n", die, (int)f->wbuf->open, f->wbuf->base, f->wbuf->occupied, f->wbuf->owners, (int)f->wbuf->error);
+        LOGI_IF(flt.all || flt.cache, LOG_TAG_FTL "DBG d=%hhu cache load=%hhu flush=%hhu cmt=%lu flags def=%d bg=%d l2p=%d md=%d\r\n", die, f->cache->inflight.load, f->cache->inflight.flush, f->cache->stats.cmt_dirty, f->flags.deferred_error, f->flags.bg_suspend, f->flags.l2p_defer, f->flags.md_load_failed);
+        LOGI_IF(flt.all || flt.jrn, LOG_TAG_FTL "DBG d=%hhu jrn seq=%lu water=%hhu idle=%d pend=%d emerg=%d\r\n", die, jrn_sequence_get(f->journal), jrn_watermark_get(f->journal), jrn_is_idle(f->journal), jrn_has_pending_entries(f->journal), jrn_is_emergency(f->journal));
+        LOGI_IF(flt.all || flt.cp, LOG_TAG_FTL "DBG d=%hhu cp act=%d/%d ph=%d\r\n", die, f->cp_handle->active, f->cp_handle->waiting, f->cp_handle->phase);
+        LOGI_IF(flt.all || flt.mig, LOG_TAG_FTL "DBG d=%hhu mig act=%d/%d ph=%d\r\n", die, f->mig_handle->job.active, f->mig_handle->job.waiting, f->mig_handle->job.phase);
+        LOGI_IF(flt.all || flt.md, LOG_TAG_FTL "DBG d=%hhu md idle=%d ph=%d\r\n", die, md_handle_is_idle(f->metadata_dir), f->metadata_dir->handle.phase);
+        LOGI_IF(flt.all || flt.wb, LOG_TAG_FTL "DBG d=%hhu wb open=%d base=%lu occ=0x%02hhX own=0x%08lX err=%d\r\n", die, f->wbuf->open, f->wbuf->base, f->wbuf->occupied, f->wbuf->owners, (int)f->wbuf->error);
 
         if ((flt.all || flt.sched) && (f->sched.items != NULL))
         {
@@ -504,16 +512,17 @@ void ftl_stats_register_modules(ftl_ctx_s *ftl)
         else
         {
             mig_stats_register(ftl->mig_handle, inst);
-            (void)stats_register("ftl.stats", inst, &ftl->stats, s_stats_ftl_names, STATS_ENTRY_COUNT(s_stats_ftl_names));
-            (void)stats_register("ftl.alloc", inst, &ftl->alloc, s_stats_alloc_names, STATS_ENTRY_COUNT(s_stats_alloc_names));
-            (void)stats_register("ftl.stream", inst, &ftl->cache_stream, s_stats_stream_names, STATS_ENTRY_COUNT(s_stats_stream_names));
-            (void)stats_register("ftl.jrn", inst, &ftl->journal->handle.state, s_stats_jrn_names, STATS_ENTRY_COUNT(s_stats_jrn_names));
-            (void)stats_register("ftl.gc.state", inst, &ftl->mig_handle->state, s_stats_gc_state_names, STATS_ENTRY_COUNT(s_stats_gc_state_names));
-            (void)stats_register("ftl.rr", inst, &ftl->read_recovery_handle, s_stats_rr_names, STATS_ENTRY_COUNT(s_stats_rr_names));
+            stats_register("ftl.stats", inst, &ftl->stats, s_stats_ftl_names, STATS_ENTRY_COUNT(s_stats_ftl_names));
+            stats_register_hist("ftl.stats", inst, &ftl->stats, s_stats_ftl_hist_names, STATS_ENTRY_COUNT(s_stats_ftl_hist_names));
+            stats_register("ftl.alloc", inst, &ftl->alloc, s_stats_alloc_names, STATS_ENTRY_COUNT(s_stats_alloc_names));
+            stats_register("ftl.stream", inst, &ftl->cache_stream, s_stats_stream_names, STATS_ENTRY_COUNT(s_stats_stream_names));
+            stats_register("ftl.jrn", inst, &ftl->journal->handle.state, s_stats_jrn_names, STATS_ENTRY_COUNT(s_stats_jrn_names));
+            stats_register("ftl.gc.state", inst, &ftl->mig_handle->state, s_stats_gc_state_names, STATS_ENTRY_COUNT(s_stats_gc_state_names));
+            stats_register("ftl.rr", inst, &ftl->read_recovery_handle, s_stats_rr_names, STATS_ENTRY_COUNT(s_stats_rr_names));
         }
     }
 #else
-    (void)ftl;
+    SSD_DISCARD(ftl);
 #endif
 }
 
@@ -530,7 +539,7 @@ void ftl_stats_register_sched(ftl_ctx_s *ftl)
         ftl_sched_stats_register(&ftl->sched, topo_2_die(ftl->topo));
     }
 #else
-    (void)ftl;
+    SSD_DISCARD(ftl);
 #endif
 }
 
@@ -552,5 +561,5 @@ void ftl_assert_context_dump(void)
         log_set_level(LOG_INFO);
     }
 
-    (void)ftl_debug_dump(NULL);
+    SSD_DISCARD(ftl_debug_dump(NULL));
 }

@@ -12,6 +12,7 @@
  */
 
 #include "fault.h"
+#include "ssd_types.h"
 #include "stm32h7xx_hal.h"
 
 #define FAULT_CONSOLE USART1
@@ -98,7 +99,7 @@ void fault_port_putc(char character)
     for (guard = 0U; (guard < FAULT_TX_GUARD) && ((FAULT_CONSOLE->ISR & USART_ISR_TXE_TXFNF) == 0U); guard++)
     {
     }
-    FAULT_CONSOLE->TDR = (DWORD)(BYTE)character;
+    FAULT_CONSOLE->TDR = (BYTE)character;
 }
 
 /* 等最后一个字节离开 TX 引脚（TC），否则停机后尾部字符会丢。 */
@@ -172,7 +173,7 @@ void fault_port_reset_reason_text(DWORD flags, char *buffer, DWORD capacity)
     {
         length = fault_append_text(buffer, capacity, length, " none");
     }
-    (void)length;
+    SSD_DISCARD(length);
 }
 
 void fault_port_entry_c(DWORD *frame, DWORD exc_return, DWORD fault_r7)

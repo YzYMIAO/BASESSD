@@ -141,10 +141,9 @@ typedef enum STATS_FORMAT_E
  * @param base   宿主对象地址（稳定地址，不得是栈上临时对象）
  * @param names  标量名字表（静态数组）
  * @param count  条目数（>0）
- * @return true  注册/更新成功
- *         false 参数非法 / 组表或条目表满 / 同组条目数不一致
+ * @note 失败只记日志、无返回码（H38：所有调用点都丢弃返回值）。
  */
-BOOL stats_register(const char *module, BYTE inst, void *base, const stats_name_s *names, BYTE count);
+void stats_register(const char *module, BYTE inst, void *base, const stats_name_s *names, BYTE count);
 
 /**
  * @brief 给已注册的组附加直方图表（必须在 stats_register 之后调用）
@@ -154,10 +153,9 @@ BOOL stats_register(const char *module, BYTE inst, void *base, const stats_name_
  * @param base   同一宿主对象地址
  * @param hists  直方图表（静态数组）
  * @param count  条目数（>0）
- * @return true  注册成功
- *         false 组未注册 / 参数非法 / 直方图总数超限
+ * @note 失败只记日志、无返回码（H38：所有调用点都丢弃返回值）。
  */
-BOOL stats_register_hist(const char *module, BYTE inst, void *base, const stats_hist_name_s *hists, BYTE count);
+void stats_register_hist(const char *module, BYTE inst, void *base, const stats_hist_name_s *hists, BYTE count);
 
 /**
  * @brief 观测一次延迟（µs），更新桶 / over / count / max_us

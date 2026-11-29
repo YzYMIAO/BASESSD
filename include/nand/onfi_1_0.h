@@ -1,6 +1,7 @@
 #ifndef NAND_ONFI_1_0_H
 #define NAND_ONFI_1_0_H
 
+#include "bit_ops.h"
 #include "nand_protocol.h"
 
 #include <stdint.h>
@@ -535,8 +536,8 @@
 /* ═══ 7. 操作表结构 + 多 LUN 相位机 辅助宏 ═══ */
 
 /* 操作分类标志：数据路径按此决定是否做 ECC 编解码/加扰。 */
-#define NAND_OP_FLAG_PAGE_READ  (1U << 0)
-#define NAND_OP_FLAG_PAGE_WRITE (1U << 1)
+#define NAND_OP_FLAG_PAGE_READ  BIT(0U)
+#define NAND_OP_FLAG_PAGE_WRITE BIT(1U)
 
 typedef struct NAND_OPERATION_MAP_S
 {
@@ -625,15 +626,15 @@ extern const nand_op_map_s g_nand_operation_map[OP_COUNT];
 #define NAND_ONFI_PARAM_OFF_TR_MAX               137U /* 137–138 小端 */
 #define NAND_ONFI_PARAM_OFF_TCCS_MIN             139U /* 139–140 小端 */
 
-/* 小端读取（参数页多字节字段一律小端；全仓无现成 LE helper）。 */
+/* 小端读取（参数页多字节字段一律小端；统一走 bit_ops.h 的字节装配宏）。 */
 static inline WORD nand_onfi_le16(const BYTE *p)
 {
-    return (p[0] | (p[1] << 8U));
+    return get_unaligned_le16(p);
 }
 
 static inline DWORD nand_onfi_le32(const BYTE *p)
 {
-    return (DWORD)p[0] | ((DWORD)p[1] << 8U) | ((DWORD)p[2] << 16U) | ((DWORD)p[3] << 24U);
+    return get_unaligned_le32(p);
 }
 
 /* ONFI 参数页解码结果（只含校验 / 打印用得到的字段）。 */

@@ -9,6 +9,7 @@
  * implements watchdog.h（端口适配：本文件实现抽象头的 port 接口）。
  */
 
+#include "ssd_types.h"
 #include "stm32h7xx_hal.h"
 #include "watchdog.h"
 
@@ -73,7 +74,7 @@ DWORD watchdog_port_now_ms(void)
  */
 void HAL_WWDG_MspInit(WWDG_HandleTypeDef *hwwdg)
 {
-    (void)hwwdg;
+    SSD_DISCARD(hwwdg);
     __HAL_RCC_WWDG_CLK_ENABLE();
     HAL_NVIC_SetPriority(WWDG_IRQn, 0, 0);
     HAL_NVIC_EnableIRQ(WWDG_IRQn);

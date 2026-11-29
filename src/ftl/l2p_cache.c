@@ -22,10 +22,12 @@
 #include "l2p_cache.h"
 
 #include "assertion.h"
+#include "bit_ops.h"
 #include "bst.h"          /* ftl_block_state / ftl_block_state_name（降级现场诊断） */
 #include "delay.h"        /* delay_time_now_us（加载延迟直方图） */
 #include "fc_interface.h" /* fc_resource_stats_get（写回前的资源预检） */
-#include "ftl.h"          /* ftl_ctx_s / ftl_service_pump（同步逃生口用） */
+#include "field_mask.h"
+#include "ftl.h" /* ftl_ctx_s / ftl_service_pump（同步逃生口用） */
 #include "ftl_fc_interface.h"
 #include "ftl_op.h"   /* ftl_op_submit / ftl_op_is_in_dispatch */
 #include "ftl_type.h" /* BG_LEVEL_* / BG_LEVEL_NUM（档位 → max_kick 表） */
@@ -34,6 +36,7 @@
 #include "metadata_job.h" /* md_handle（整理 job 入口） */
 #include "onfi_1_0.h"
 #include "ssd_compiler.h"
+#include "ssd_types.h"
 #include "stats.h"
 
 #include <string.h>
@@ -45,7 +48,8 @@
 
 /* LBA → CMT set。用宏：无契约、参数仅出现一次；宏体只引用参数与 L2P_CMT_SETS。
  * 偏离 CERT C PRE00-C / MISRA C:2012 Dir 4.9，护栏见 H42（docs/guides/coding_rules.md）。 */
-#define L2P_CMT_SET(lba) ((WORD)((lba) & (L2P_CMT_SETS - 1U)))
+#define L2P_CMT_SET_MASK ((DWORD)(L2P_CMT_SETS - 1U))
+#define L2P_CMT_SET(lba) ((lba)&L2P_CMT_SET_MASK)
 
 // 页内批量 API 的几何前提：一个 pair（FTL_LBA_PER_PAIR 个 LBA）必须完整落在同一
 // L2P region 内（base 对齐 ⇒ base..base+7 同 region），否则批量读写会跨 region。
@@ -217,7 +221,10 @@ static const l2p_owner_s *l2p_owner_get(const l2p_cache_s *cache, DWORD global_r
  */
 static WORD l2p_hint_slot(DWORD region_id)
 {
-    return (WORD)((region_id ^ (region_id >> 8U)) & (L2P_LINE_HINT_SLOTS - 1U));
+    const DWORD folded = region_id ^ (region_id >> 8U);
+    const WORD  slot   = folded & (L2P_LINE_HINT_SLOTS - 1U);
+
+    return slot;
 }
 
 /* ── access ── */
@@ -376,7 +383,12 @@ static BOOL l2p_fc_demand_headroom_is_sufficient(void)
 
     fc_resource_stats_get(&st);
 
-    return (st.command_used + 1U + FTL_FC_CP_CMD_HEADROOM <= FC_COMMAND_POOL_DEPTH) && (st.descriptor_used + CW_NUM + FTL_FC_CP_DESC_HEADROOM <= FC_DESCRIPTOR_POOL_DEPTH) && (st.buffer_used + CW_NUM + FTL_FC_CP_BUFS_HEADROOM <= FC_BUFFER_POOL_DEPTH);
+    const BOOL cmd_ok  = (st.command_used + 1U + FTL_FC_CP_CMD_HEADROOM) <= FC_COMMAND_POOL_DEPTH;
+    const BOOL desc_ok = (st.descriptor_used + CW_NUM + FTL_FC_CP_DESC_HEADROOM) <= FC_DESCRIPTOR_POOL_DEPTH;
+    const BOOL buf_ok  = (st.buffer_used + CW_NUM + FTL_FC_CP_BUFS_HEADROOM) <= FC_BUFFER_POOL_DEPTH;
+    const BOOL room    = cmd_ok && desc_ok && buf_ok;
+
+    return room;
 }
 
 /* ── sync ── */
@@ -410,9 +422,9 @@ static void l2p_sync_pump(l2p_cache_s *cache, const l2p_owner_s *owner)
  */
 static void l2p_stats_register(l2p_cache_s *cache, BYTE inst)
 {
-    (void)stats_register("ftl.l2p", inst, &cache->stats, s_stats_l2p_names, STATS_ENTRY_COUNT(s_stats_l2p_names));
-    (void)stats_register_hist("ftl.l2p", inst, &cache->stats, s_stats_l2p_hist_names, STATS_ENTRY_COUNT(s_stats_l2p_hist_names));
-    (void)stats_register("ftl.l2p.prefetch", inst, &cache->prefetch, s_stats_l2p_prefetch_names, STATS_ENTRY_COUNT(s_stats_l2p_prefetch_names));
+    stats_register("ftl.l2p", inst, &cache->stats, s_stats_l2p_names, STATS_ENTRY_COUNT(s_stats_l2p_names));
+    stats_register_hist("ftl.l2p", inst, &cache->stats, s_stats_l2p_hist_names, STATS_ENTRY_COUNT(s_stats_l2p_hist_names));
+    stats_register("ftl.l2p.prefetch", inst, &cache->prefetch, s_stats_l2p_prefetch_names, STATS_ENTRY_COUNT(s_stats_l2p_prefetch_names));
 }
 #endif /* SSD_STATS_ENABLE */
 
@@ -679,7 +691,7 @@ static SSD_CODE_FAST BOOL l2p_cmt_room_reserve(l2p_cache_s *cache, DWORD lba)
     if (victim != NULL)
     {
         cache->stats.cmt_evict_dirty++;
-        (void)l2p_region_flush_kick(cache, victim_region);
+        SSD_DISCARD(l2p_region_flush_kick(cache, victim_region));
     }
     else
     {
@@ -840,7 +852,7 @@ static SSD_CODE_FAST void l2p_cmt_invalidate_region(l2p_cache_s *cache, DWORD re
             {
                 const DWORD off = e->lba - lba;
 
-                if ((off < FTL_LBA_PER_PAIR) && ((cw_bitmap & (1UL << off)) != 0U))
+                if ((off < FTL_LBA_PER_PAIR) && (bit_mask_any(cw_bitmap, BIT(off))))
                 {
                     l2p_cmt_drop(cache, e);
                     continue;
@@ -992,7 +1004,9 @@ static DWORD l2p_dirty_seq(l2p_cache_s *cache, DWORD region_id)
 {
     const l2p_owner_s *owner = l2p_owner_get(cache, region_id);
 
-    return ((owner != NULL) && (owner->journal != NULL)) ? jrn_sequence_get(owner->journal) : 0U;
+    const DWORD seq = ((owner != NULL) && (owner->journal != NULL)) ? jrn_sequence_get(owner->journal) : 0U;
+
+    return seq;
 }
 
 /**
@@ -1154,7 +1168,7 @@ static l2p_cache_line_s *l2p_line_evict(l2p_cache_s *cache, BOOL flush_dirty)
             // 继续找别的候选；kick 失败（背压/无依赖）⇒ 行仍 DIRTY，同样跳过。
             if (flush_dirty)
             {
-                (void)l2p_flush_kick(cache, idx);
+                SSD_DISCARD(l2p_flush_kick(cache, idx));
             }
             continue;
         }
@@ -1207,7 +1221,9 @@ DWORD l2p_line_progress(l2p_cache_s *cache, DWORD lba)
 
     const l2p_cache_line_s *line = l2p_line_find(cache, lba_to_global_region(lba));
 
-    return (line != NULL) ? line->line_generation : 0U;
+    const DWORD generation = (line != NULL) ? line->line_generation : 0U;
+
+    return generation;
 }
 
 /**
@@ -1232,7 +1248,7 @@ SSD_CODE_FAST void l2p_line_invalidate(l2p_cache_s *cache, WORD idx)
     }
 
     l2p_line_hint_clear(cache, idx);
-    cache->tags[idx].state      = (BYTE)L2P_CACHE_INVALID;
+    cache->tags[idx].state      = L2P_CACHE_INVALID;
     cache->lines[idx].degraded  = false;
     cache->lines[idx].prefetch  = false;
     cache->lines[idx].dirty_seq = 0U; /* 行内容作废：不再有 Journal 依赖 */
@@ -1275,8 +1291,13 @@ static const l2p_owner_s *l2p_owner_get(const l2p_cache_s *cache, DWORD global_r
  */
 static BOOL l2p_owner_flush_is_ready(const l2p_cache_s *cache, BYTE owner_die, BOOL force_cmt)
 {
-    return ((cache->cmt_enabled != false) && (cache->cmt_dirty_owner[owner_die] > 0U) && (cache->inflight.flush < L2P_FLUSH_MAX_INFLIGHT) &&
-            (force_cmt || (cache->stats.cmt_dirty >= L2P_CMT_WB_WATERMARK)));
+    const BOOL cmt_on      = cache->cmt_enabled;
+    const BOOL owner_dirty = cache->cmt_dirty_owner[owner_die] > 0U;
+    const BOOL below_limit = cache->inflight.flush < L2P_FLUSH_MAX_INFLIGHT;
+    const BOOL watermark   = force_cmt || (cache->stats.cmt_dirty >= L2P_CMT_WB_WATERMARK);
+    const BOOL ready       = cmt_on && owner_dirty && below_limit && watermark;
+
+    return ready;
 }
 
 /**
@@ -1288,11 +1309,11 @@ static BOOL l2p_owner_flush_is_ready(const l2p_cache_s *cache, BYTE owner_die, B
  */
 static const l2p_owner_s *s_owner_of_region(void *ctx, DWORD global_region)
 {
-    (void)ctx;
+    SSD_DISCARD(ctx);
 
     ASSERT(DIE_MAX != 0U);
 
-    const BYTE die = (BYTE)(global_region % DIE_MAX);
+    const BYTE die = (global_region % DIE_MAX);
 
     ASSERT(die < FTL_DIE_MAX);
     ASSERT(s_l2p_owner[die].metadata_dir != NULL);
@@ -1631,7 +1652,7 @@ static BOOL l2p_load_submit(l2p_cache_s *cache, l2p_cache_line_s *line, DWORD pb
         }
     }
 
-    (void)ftl_cmd_class_set(saved);
+    SSD_DISCARD(ftl_cmd_class_set(saved));
 
     if (st != FTL_OK)
     {
@@ -2049,7 +2070,10 @@ SSD_CODE_FAST ftl_status_e l2p_region_flush_kick(l2p_cache_s *cache, DWORD regio
             if (cmt_dirty == false)
             {
                 l2p_bitmap_clear(cache->cmt_dirty_region_bitmap, region); /* 索引位自愈 */
-                return (live_dirty != false) ? FTL_ERROR : FTL_AGAIN;
+
+                const ftl_status_e status = (live_dirty != false) ? FTL_ERROR : FTL_AGAIN;
+
+                return status;
             }
             return FTL_AGAIN;
         }
@@ -2057,15 +2081,22 @@ SSD_CODE_FAST ftl_status_e l2p_region_flush_kick(l2p_cache_s *cache, DWORD regio
         {
             l2p_bitmap_clear(cache->cmt_dirty_region_bitmap, region); /* 索引位自愈 */
             // 已 commit（实时位已清）⇒ OK；实时位未清但无数据可写 ⇒ 孤儿位。
-            return (live_dirty != false) ? FTL_ERROR : FTL_OK;
+            const ftl_status_e status = (live_dirty != false) ? FTL_ERROR : FTL_OK;
+
+            return status;
         }
-        return l2p_flush_kick(cache, (int)(line - cache->lines));
+        const int line_idx = (int)(line - cache->lines);
+
+        return l2p_flush_kick(cache, line_idx);
     }
 
     if (cmt_dirty == false)
     {
         l2p_bitmap_clear(cache->cmt_dirty_region_bitmap, region); /* 索引位自愈 */
-        return (live_dirty != false) ? FTL_ERROR : FTL_OK;
+
+        const ftl_status_e status = (live_dirty != false) ? FTL_ERROR : FTL_OK;
+
+        return status;
     }
 
     // CMT 脏但 line 不在：这是一次**正确性依赖**的加载（要拿到旧页合并 CMT），
@@ -2109,7 +2140,9 @@ SSD_CODE_FAST ftl_status_e l2p_region_flush_kick(l2p_cache_s *cache, DWORD regio
     // Directory 无页时 load_begin 直接合成 CLEAN：当场合并并提交写回。
     if (L2P_TAG(cache, line)->state == L2P_CACHE_CLEAN)
     {
-        return l2p_flush_kick(cache, (int)(line - cache->lines));
+        const int line_idx = (int)(line - cache->lines);
+
+        return l2p_flush_kick(cache, line_idx);
     }
     return FTL_OK; /* LOADING：完成后下一轮再合并写回 */
 }
@@ -2193,7 +2226,7 @@ SSD_CODE_FAST void l2p_note_region_lost(l2p_cache_s *cache, DWORD global_region,
 
     // CLEAN 条目全部失效；DIRTY 只清失败页 LBA 范围（它们指向失败页），
     // 同 region 其他 dirty 是更早的成功写，保留。
-    l2p_cmt_invalidate_region(cache, global_region, lba, cw_bitmap & ((1U << FTL_LBA_PER_PAIR) - 1U), true);
+    l2p_cmt_invalidate_region(cache, global_region, lba, cw_bitmap & SSD_FIELD_MASK(FTL_LBA_PER_PAIR), true);
 
     // 失败页的 dirty 若已是该 region 最后一批未落盘数据，清掉实时脏位，
     // 避免 Checkpoint 把「无 dirty」的 region 当成未覆盖的孤儿。
@@ -2224,7 +2257,7 @@ SSD_CODE_FAST void l2p_note_region_lost(l2p_cache_s *cache, DWORD global_region,
  */
 ftl_status_e l2p_entries_read(l2p_cache_s *cache, DWORD lba, DWORD mask, DWORD out[])
 {
-    mask &= ((1U << FTL_LBA_PER_PAIR) - 1U);
+    mask &= SSD_FIELD_MASK(FTL_LBA_PER_PAIR);
 
     if (mask == 0U)
     {
@@ -2242,7 +2275,7 @@ ftl_status_e l2p_entries_read(l2p_cache_s *cache, DWORD lba, DWORD mask, DWORD o
 
     for (BYTE bit = 0U; bit < FTL_LBA_PER_PAIR; bit++)
     {
-        if ((mask & (1U << bit)) == 0U)
+        if (bit_mask_any(mask, BIT(bit)) == false)
         {
             continue;
         }
@@ -2266,7 +2299,7 @@ ftl_status_e l2p_entries_read(l2p_cache_s *cache, DWORD lba, DWORD mask, DWORD o
             {
                 cache->stats.miss_count++;
                 l2p_access_note(cache, true);
-                (void)l2p_load_start(cache, region_id);
+                SSD_DISCARD(l2p_load_start(cache, region_id));
             }
             return FTL_AGAIN;
         }
@@ -2291,7 +2324,7 @@ ftl_status_e l2p_entries_read(l2p_cache_s *cache, DWORD lba, DWORD mask, DWORD o
  */
 ftl_status_e l2p_entries_write(l2p_cache_s *cache, DWORD lba, DWORD mask, const DWORD pba[])
 {
-    mask &= ((1U << FTL_LBA_PER_PAIR) - 1U);
+    mask &= SSD_FIELD_MASK(FTL_LBA_PER_PAIR);
 
     if (mask == 0U)
     {
@@ -2323,7 +2356,7 @@ ftl_status_e l2p_entries_write(l2p_cache_s *cache, DWORD lba, DWORD mask, const 
 
         for (BYTE bit = 0U; bit < FTL_LBA_PER_PAIR; bit++)
         {
-            if ((mask & (1U << bit)) == 0U)
+            if (bit_mask_any(mask, BIT(bit)) == false)
             {
                 continue;
             }
@@ -2342,7 +2375,7 @@ ftl_status_e l2p_entries_write(l2p_cache_s *cache, DWORD lba, DWORD mask, const 
 
     for (BYTE bit = 0U; bit < FTL_LBA_PER_PAIR; bit++)
     {
-        if ((mask & (1U << bit)) == 0U)
+        if (bit_mask_any(mask, BIT(bit)) == false)
         {
             continue;
         }
@@ -2357,7 +2390,7 @@ ftl_status_e l2p_entries_write(l2p_cache_s *cache, DWORD lba, DWORD mask, const 
         {
             cache->stats.miss_count++;
             l2p_access_note(cache, true);
-            (void)l2p_load_start(cache, region_id);
+            SSD_DISCARD(l2p_load_start(cache, region_id));
             return FTL_AGAIN;
         }
         if (L2P_TAG(cache, line)->state == L2P_CACHE_DIRTY)
@@ -2377,7 +2410,7 @@ ftl_status_e l2p_entries_write(l2p_cache_s *cache, DWORD lba, DWORD mask, const 
         // 只同步值（flush merge 以 CMT dirty 为准，不能让它覆盖新值）。
         for (BYTE bit = 0U; bit < FTL_LBA_PER_PAIR; bit++)
         {
-            if ((mask & (1U << bit)) == 0U)
+            if (bit_mask_any(mask, BIT(bit)) == false)
             {
                 continue;
             }
@@ -2413,7 +2446,7 @@ ftl_status_e l2p_entries_write(l2p_cache_s *cache, DWORD lba, DWORD mask, const 
         L2P_TAG(cache, line)->state = L2P_CACHE_DIRTY;
         l2p_bitmap_set(cache->region_dirty_bitmap, region_id);
         l2p_note_dirty_seq(cache, line, region_id);
-        (void)l2p_cmt_room_reserve(cache, lba);
+        SSD_DISCARD(l2p_cmt_room_reserve(cache, lba));
         return FTL_OK;
     }
 
@@ -2422,7 +2455,7 @@ ftl_status_e l2p_entries_write(l2p_cache_s *cache, DWORD lba, DWORD mask, const 
 
     for (BYTE bit = 0U; bit < FTL_LBA_PER_PAIR; bit++)
     {
-        if ((mask & (1U << bit)) == 0U)
+        if (bit_mask_any(mask, BIT(bit)) == false)
         {
             continue;
         }
@@ -2487,7 +2520,7 @@ ftl_status_e l2p_entries_write(l2p_cache_s *cache, DWORD lba, DWORD mask, const 
  */
 BOOL l2p_entries_is_ready(l2p_cache_s *cache, DWORD lba, DWORD mask)
 {
-    mask &= ((1U << FTL_LBA_PER_PAIR) - 1U);
+    mask &= SSD_FIELD_MASK(FTL_LBA_PER_PAIR);
 
     if (mask == 0U)
     {
@@ -2513,13 +2546,13 @@ BOOL l2p_entries_is_ready(l2p_cache_s *cache, DWORD lba, DWORD mask)
         }
         cache->stats.miss_count++;
         l2p_access_note(cache, true);
-        (void)l2p_load_start(cache, region);
+        SSD_DISCARD(l2p_load_start(cache, region));
         return false;
     }
 
     for (BYTE bit = 0U; bit < FTL_LBA_PER_PAIR; bit++)
     {
-        if ((mask & (1U << bit)) == 0U)
+        if (bit_mask_any(mask, BIT(bit)) == false)
         {
             continue;
         }
@@ -2534,7 +2567,7 @@ BOOL l2p_entries_is_ready(l2p_cache_s *cache, DWORD lba, DWORD mask)
         {
             cache->stats.miss_count++;
             l2p_access_note(cache, true);
-            (void)l2p_load_start(cache, region);
+            SSD_DISCARD(l2p_load_start(cache, region));
             return false;
         }
         if (L2P_TAG(cache, line)->state == L2P_CACHE_DIRTY)
@@ -2569,7 +2602,14 @@ static BOOL l2p_flush_resources_is_available(void)
 
     fc_resource_stats_get(&stats);
 
-    return ((stats.command_used + L2P_REGION_COPIES + FTL_FC_CP_CMD_HEADROOM) <= FC_COMMAND_POOL_DEPTH) && (stats.descriptor_used + CW_NUM + FTL_FC_CP_DESC_HEADROOM <= FC_DESCRIPTOR_POOL_DEPTH) && (stats.buffer_used + CW_NUM + FTL_FC_CP_BUFS_HEADROOM <= FC_BUFFER_POOL_DEPTH) && (stats.sq_used < FC_SQ_DEPTH) && (stats.hsq_used < FC_HSQ_DEPTH);
+    const BOOL cmd_ok  = (stats.command_used + L2P_REGION_COPIES + FTL_FC_CP_CMD_HEADROOM) <= FC_COMMAND_POOL_DEPTH;
+    const BOOL desc_ok = (stats.descriptor_used + CW_NUM + FTL_FC_CP_DESC_HEADROOM) <= FC_DESCRIPTOR_POOL_DEPTH;
+    const BOOL buf_ok  = (stats.buffer_used + CW_NUM + FTL_FC_CP_BUFS_HEADROOM) <= FC_BUFFER_POOL_DEPTH;
+    const BOOL sq_ok   = (stats.sq_used < FC_SQ_DEPTH);
+    const BOOL hsq_ok  = (stats.hsq_used < FC_HSQ_DEPTH);
+    const BOOL avail   = cmd_ok && desc_ok && buf_ok && sq_ok && hsq_ok;
+
+    return avail;
 }
 
 /**
@@ -2909,7 +2949,7 @@ BOOL l2p_is_ready(l2p_cache_s *cache, DWORD lba)
     // 随后的重试命中会被 fresh 吃掉、不计 hit ⇒ 一次访问总账 = 1 miss。
     cache->stats.miss_count++;
     l2p_access_note(cache, true);
-    (void)l2p_load_start(cache, region);
+    SSD_DISCARD(l2p_load_start(cache, region));
     return false;
 }
 
@@ -2939,7 +2979,10 @@ BOOL l2p_is_resident(l2p_cache_s *cache, DWORD lba)
     }
 
     /* FLUSHING 的 entries 仍是有效快照（l2p_read 也允许读）⇒ 算驻留。 */
-    return (L2P_TAG(cache, line)->state == L2P_CACHE_CLEAN) || (L2P_TAG(cache, line)->state == L2P_CACHE_DIRTY) || (L2P_TAG(cache, line)->state == L2P_CACHE_FLUSHING);
+    const BYTE state    = L2P_TAG(cache, line)->state;
+    const BOOL resident = (state == L2P_CACHE_CLEAN) || (state == L2P_CACHE_DIRTY) || (state == L2P_CACHE_FLUSHING);
+
+    return resident;
 }
 
 /**
@@ -3047,7 +3090,7 @@ ftl_status_e l2p_read(l2p_cache_s *cache, DWORD lba, DWORD *out)
     // miss：起异步加载，本轮给不出值
     cache->stats.miss_count++;
     l2p_access_note(cache, true);
-    (void)l2p_load_start(cache, region_id);
+    SSD_DISCARD(l2p_load_start(cache, region_id));
     return FTL_AGAIN;
 }
 
@@ -3123,7 +3166,7 @@ ftl_status_e l2p_write(l2p_cache_s *cache, DWORD lba, DWORD pba)
         if (l2p_cmt_find(cache, lba, false) != NULL)
         {
             cache->stats.cmt_wr_hits++;
-            (void)l2p_cmt_install_dirty(cache, lba, pba, seq);
+            SSD_DISCARD(l2p_cmt_install_dirty(cache, lba, pba, seq));
             if (line != NULL)
             {
                 l2p_hit_note(cache, line);
@@ -3139,7 +3182,7 @@ ftl_status_e l2p_write(l2p_cache_s *cache, DWORD lba, DWORD pba)
         if (line == NULL)
         {
             // 冷写：先读 region 页拿 old PBA；调用者下轮重试。
-            (void)l2p_load_start(cache, region_id);
+            SSD_DISCARD(l2p_load_start(cache, region_id));
             return FTL_AGAIN;
         }
 
@@ -3168,14 +3211,14 @@ ftl_status_e l2p_write(l2p_cache_s *cache, DWORD lba, DWORD pba)
         l2p_note_dirty_seq(cache, line, region_id);
         l2p_bitmap_set(cache->region_dirty_bitmap, region_id);
 
-        (void)l2p_cmt_room_reserve(cache, lba);
+        SSD_DISCARD(l2p_cmt_room_reserve(cache, lba));
         return FTL_OK;
     }
 
     // CMT 禁用（boot replay）：保持原 line 写路径。
     if (line == NULL)
     {
-        (void)l2p_load_start(cache, region_id);
+        SSD_DISCARD(l2p_load_start(cache, region_id));
         return FTL_AGAIN;
     }
 

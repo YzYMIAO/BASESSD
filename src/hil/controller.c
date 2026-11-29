@@ -7,6 +7,7 @@
 #include "controller.h"
 
 #include "assertion.h"
+#include "bit_ops.h"
 #include "delay.h"    /* delay_now_ms：请求级 deadline */
 #include "lifetime.h" /* 终身计数：FLUSH / TRIM 成功计数 */
 #include "log.h"
@@ -37,10 +38,7 @@
  */
 static void mbr_put32(BYTE *p, DWORD v)
 {
-    p[0] = (BYTE)(v & 0xFFU);
-    p[1] = (BYTE)((v >> 8U) & 0xFFU);
-    p[2] = (BYTE)((v >> 16U) & 0xFFU);
-    p[3] = (BYTE)((v >> 24U) & 0xFFU);
+    put_unaligned_le32(v, p);
 }
 
 /**
@@ -76,7 +74,10 @@ static BOOL ssd_lba0_zero(const BYTE sector[SSD_MBR_SECTOR_BYTES])
     {
         zeros += (sector[i] == 0x00U) ? 1U : 0U;
     }
-    return zeros == SSD_MBR_SECTOR_BYTES;
+
+    const BOOL blank = (zeros == SSD_MBR_SECTOR_BYTES);
+
+    return blank;
 }
 
 /**
@@ -376,7 +377,14 @@ BOOL ssd_controller_host_write_admit(const ssd_ctl_s *controller, QWORD lba)
 
     ftl_ctx_s *ftl = ssd_controller_route(controller, lba);
 
-    return (ftl != NULL) && (ftl_host_write_is_admitted(ftl) != false);
+    if (ftl == NULL)
+    {
+        return false;
+    }
+
+    const BOOL admitted = (ftl_host_write_is_admitted(ftl) != false);
+
+    return admitted;
 }
 
 /**
@@ -595,7 +603,10 @@ BOOL ssd_controller_is_complete(const ssd_req_s *request)
     {
         return true;
     }
-    return (request->complete_flag != 0U) ? true : false;
+
+    const BOOL complete = (request->complete_flag != 0U);
+
+    return complete;
 }
 
 /**
@@ -610,17 +621,21 @@ BOOL ssd_controller_request_reclaimable(const ssd_ctl_s *controller, const ssd_r
     ASSERT(controller != NULL);
     ASSERT(request != NULL);
 
+    const BOOL sub_done   = (request->sub_remaining == 0U);
+    const BOOL flush_done = (controller->flush_req != request);
+    const BOOL trim_done  = (controller->trim_req != request);
+
     switch (request->opcode)
     {
         case SSD_REQUEST_READ:
         case SSD_REQUEST_WRITE:
-            return request->sub_remaining == 0U;
+            return sub_done;
 
         case SSD_REQUEST_FLUSH:
-            return controller->flush_req != request;
+            return flush_done;
 
         case SSD_REQUEST_TRIM:
-            return controller->trim_req != request;
+            return trim_done;
 
         default:
             return true;
@@ -648,7 +663,10 @@ BOOL ssd_controller_lba_range_ok(const ssd_ctl_s *controller, QWORD lba, DWORD c
         return false;
     }
 
-    return (lba + count) <= max;
+    const DWORD remain   = max - lba;
+    const BOOL  in_range = (count <= remain);
+
+    return in_range;
 }
 
 /**
@@ -679,7 +697,7 @@ ssd_status_e ssd_controller_submit(ssd_ctl_s *controller, ssd_req_s *request)
 
     if (controller->state != SSD_CONTROLLER_READY)
     {
-        LOGW(LOG_TAG_CTRL "submit rejected: state=%d\r\n", (int)controller->state);
+        LOGW(LOG_TAG_CTRL "submit rejected: state=%d\r\n", controller->state);
 
         /* 同步拒绝也要把请求标成完成：轮询型调用者不会因为返回码而跳过 poll。 */
         request->completion_status = SSD_STATUS_INVALID_ARGUMENT;
@@ -859,7 +877,7 @@ void ssd_controller_service(ssd_ctl_s *controller)
     {
         if ((controller->flush_req->timed_out == false) && (ssd_request_expired(controller->flush_req->start_ms, now_ms) != false))
         {
-            LOGW(LOG_TAG_CTRL "FLUSH timeout %lums\r\n", (DWORD)(now_ms - controller->flush_req->start_ms));
+            LOGW(LOG_TAG_CTRL "FLUSH timeout %lums\r\n", (now_ms - controller->flush_req->start_ms));
             ssd_request_mark_timeout(controller->flush_req);
         }
 
@@ -873,7 +891,7 @@ void ssd_controller_service(ssd_ctl_s *controller)
     {
         if ((controller->trim_req->timed_out == false) && (ssd_request_expired(controller->trim_req->start_ms, now_ms) != false))
         {
-            LOGW(LOG_TAG_CTRL "TRIM timeout %lums\r\n", (DWORD)(now_ms - controller->trim_req->start_ms));
+            LOGW(LOG_TAG_CTRL "TRIM timeout %lums\r\n", (now_ms - controller->trim_req->start_ms));
             ssd_request_mark_timeout(controller->trim_req);
         }
 

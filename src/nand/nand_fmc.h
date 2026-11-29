@@ -1,6 +1,7 @@
 #ifndef PLATFORM_STM32H743_NAND_FMC_H
 #define PLATFORM_STM32H743_NAND_FMC_H
 
+#include "nand_data.h"
 #include "nand_protocol.h"
 #include "sys_port.h"
 
@@ -22,6 +23,9 @@
 #define NAND_RB_GPIO_PORT GPIOD
 #define NAND_RB_GPIO_PIN  GPIO_PIN_6
 
+/* FMC bank 数上界：与板级 bank 归属表同源；同 bank 数据窗口必须串行。 */
+#define NAND_FMC_BUS_MAX (16U)
+
 /*
  * FMC 后端配置：
  *   data/command/address 是 volatile 指针，指向 FMC NAND Bank3 内存
@@ -35,6 +39,15 @@ typedef struct NAND_FMC_CONFIG_S
     volatile BYTE *address;
     GPIO_TypeDef  *rb_port; /* 本 target 的 R/B# GPIO 端口 */
     WORD           rb_pin;  /* 本 target 的 R/B# 引脚 */
+    BYTE           bus;     /* FMC bank 索引，0~NAND_FMC_BUS_MAX-1；同 bus 数据阶段串行 */
+
+    /* 数据阶段固定走 MDMA；通道从平台池按传输动态申请。
+     * < CW_SIZE 的小传输（Feature / READ ID / 参数页）内部仍走 PIO。 */
+    DWORD page_size;   /* 物理页字节数，= cw_size * CW_NUM */
+    DWORD cw_size;     /* 单 CW 字节数（528） */
+    BYTE  plane_count; /* 数据面 plane 数，1~PLANE_NUM */
+    DWORD dma_timeout_ms;
+    void *data_ctx; /* 数据后端 target 上下文（MDMA 通道上下文） */
 } nand_fmc_cfg_s;
 
 /* ── 后端访问器（同步路径 + dispatch 按 (ch,ce) 取） ── */

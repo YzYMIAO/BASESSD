@@ -1,6 +1,7 @@
 #ifndef NAND_CONFIG_H
 #define NAND_CONFIG_H
 
+#include "bit_ops.h"
 #include "ssd_types.h" /* BYTE/WORD/DWORD/QWORD */
 
 #include <stdint.h>
@@ -149,10 +150,21 @@ _Static_assert(NAND_BOARD_TARGET_MAX <= (CH_NUM * CE_NUM), "target 上界不得�
 
 /* NAND 层保留既有名字；唯一定义已下沉 common/field_mask.h（BIT-01）。 */
 #define NAND_FIELD_MASK(width) SSD_FIELD_MASK(width)
-#define PAA_PAGE_MASK          NAND_FIELD_MASK(PAGE_ADDR_WIDTH)
-#define PAA_PLANE_MASK         NAND_FIELD_MASK(PLANE_ADDR_WIDTH)
-#define PAA_BLOCK_MASK         NAND_FIELD_MASK(BLOCK_ADDR_WIDTH)
-#define PAA_LUN_MASK           NAND_FIELD_MASK(LUN_ADDR_WIDTH)
+
+/* PAA 字段掩码（已移位；FIELD_GET / FIELD_PREP 的唯一掩码来源）。
+ * 与宽度掩码 NAND_FIELD_MASK 不是同一坐标：后者只用于值截断。 */
+#define PAA_CW_FIELD    GENMASK(CW_WIDTH_SHIFT + CW_WIDTH - 1U, CW_WIDTH_SHIFT)
+#define PAA_PAGE_FIELD  GENMASK(PAA_PAGE_SHIFT + PAGE_ADDR_WIDTH - 1U, PAA_PAGE_SHIFT)
+#define PAA_PLANE_FIELD GENMASK(PAA_PLANE_SHIFT + PLANE_ADDR_WIDTH - 1U, PAA_PLANE_SHIFT)
+#define PAA_BLOCK_FIELD GENMASK(PAA_BLOCK_SHIFT + BLOCK_ADDR_WIDTH - 1U, PAA_BLOCK_SHIFT)
+#define PAA_LUN_FIELD   ((LUN_ADDR_WIDTH) == 0U ? 0UL : GENMASK(PAA_LUN_SHIFT + LUN_ADDR_WIDTH - 1U, PAA_LUN_SHIFT))
+
+/* 表示链等价证明：已移位字段掩码 == 宽度掩码左移。 */
+_Static_assert(PAA_CW_FIELD == (NAND_FIELD_MASK(CW_WIDTH) << CW_WIDTH_SHIFT), "PAA_CW_FIELD 与宽度掩码不同源");
+_Static_assert(PAA_PAGE_FIELD == (NAND_FIELD_MASK(PAGE_ADDR_WIDTH) << PAA_PAGE_SHIFT), "PAA_PAGE_FIELD 与宽度掩码不同源");
+_Static_assert(PAA_PLANE_FIELD == (NAND_FIELD_MASK(PLANE_ADDR_WIDTH) << PAA_PLANE_SHIFT), "PAA_PLANE_FIELD 与宽度掩码不同源");
+_Static_assert(PAA_BLOCK_FIELD == (NAND_FIELD_MASK(BLOCK_ADDR_WIDTH) << PAA_BLOCK_SHIFT), "PAA_BLOCK_FIELD 与宽度掩码不同源");
+_Static_assert(PAA_LUN_FIELD == (NAND_FIELD_MASK(LUN_ADDR_WIDTH) << PAA_LUN_SHIFT), "PAA_LUN_FIELD 与宽度掩码不同源");
 
 /* ── 编译期自检（器件事实 ↔ 软件布局）── */
 _Static_assert((1U << LUN_ADDR_WIDTH) >= LUN_NUM, "LUN_ADDR_WIDTH 覆盖不了 LUN_NUM");
@@ -208,7 +220,7 @@ typedef struct NAND_ADDRESS_S
  */
 static inline BYTE paa_to_page(DWORD paa)
 {
-    return (paa >> PAA_PAGE_SHIFT) & PAA_PAGE_MASK;
+    return FIELD_GET(PAA_PAGE_FIELD, paa);
 }
 
 /**
@@ -219,7 +231,7 @@ static inline BYTE paa_to_page(DWORD paa)
  */
 static inline BYTE paa_to_plane(DWORD paa)
 {
-    return (paa >> PAA_PLANE_SHIFT) & PAA_PLANE_MASK;
+    return FIELD_GET(PAA_PLANE_FIELD, paa);
 }
 
 /**
@@ -230,7 +242,7 @@ static inline BYTE paa_to_plane(DWORD paa)
  */
 static inline WORD paa_to_block(DWORD paa)
 {
-    return (paa >> PAA_BLOCK_SHIFT) & PAA_BLOCK_MASK;
+    return FIELD_GET(PAA_BLOCK_FIELD, paa);
 }
 
 /**
@@ -241,7 +253,7 @@ static inline WORD paa_to_block(DWORD paa)
  */
 static inline BYTE paa_to_lun(DWORD paa)
 {
-    return (paa >> PAA_LUN_SHIFT) & PAA_LUN_MASK;
+    return FIELD_GET(PAA_LUN_FIELD, paa);
 }
 
 /**
@@ -253,7 +265,13 @@ static inline BYTE paa_to_lun(DWORD paa)
  */
 static inline DWORD paa_from_addr(const nand_addr_s *addr)
 {
-    return ((DWORD)(addr->cw & NAND_FIELD_MASK(CW_WIDTH)) << CW_WIDTH_SHIFT) | ((DWORD)(addr->page & PAA_PAGE_MASK) << PAA_PAGE_SHIFT) | ((DWORD)(addr->plane & PAA_PLANE_MASK) << PAA_PLANE_SHIFT) | ((DWORD)(addr->block & PAA_BLOCK_MASK) << PAA_BLOCK_SHIFT) | ((DWORD)(addr->lun & PAA_LUN_MASK) << PAA_LUN_SHIFT);
+    DWORD paa = FIELD_PREP(PAA_CW_FIELD, addr->cw);
+    paa |= FIELD_PREP(PAA_PAGE_FIELD, addr->page);
+    paa |= FIELD_PREP(PAA_PLANE_FIELD, addr->plane);
+    paa |= FIELD_PREP(PAA_BLOCK_FIELD, addr->block);
+    paa |= FIELD_PREP(PAA_LUN_FIELD, addr->lun);
+
+    return paa;
 }
 
 /**
@@ -264,7 +282,14 @@ static inline DWORD paa_from_addr(const nand_addr_s *addr)
  */
 static inline BYTE paa_is_valid_addr(const nand_addr_s *addr)
 {
-    return ((addr->page < PAGES_PER_BLOCK) && (addr->plane < PLANE_NUM) && (addr->block < BLOCKS_PER_PLANE) && (addr->lun < LUN_NUM) && (addr->cw < CW_NUM));
+    const BOOL page_ok  = (addr->page < PAGES_PER_BLOCK);
+    const BOOL plane_ok = (addr->plane < PLANE_NUM);
+    const BOOL block_ok = (addr->block < BLOCKS_PER_PLANE);
+    const BOOL lun_ok   = (addr->lun < LUN_NUM);
+    const BOOL cw_ok    = (addr->cw < CW_NUM);
+    const BOOL valid    = page_ok && plane_ok && block_ok && lun_ok && cw_ok;
+
+    return valid;
 }
 
 /**
@@ -285,7 +310,7 @@ static inline DWORD paa_to_nand_row(DWORD paa)
  */
 static inline BYTE paa_to_cw(DWORD paa)
 {
-    return ((paa >> CW_WIDTH_SHIFT) & NAND_FIELD_MASK(CW_WIDTH));
+    return FIELD_GET(PAA_CW_FIELD, paa);
 }
 
 /* ── PAA 便利函数 ── */
@@ -297,7 +322,9 @@ static inline BYTE paa_to_cw(DWORD paa)
  */
 static inline DWORD paa_page_base(DWORD paa)
 {
-    return paa & ~NAND_FIELD_MASK(CW_WIDTH);
+    const DWORD base = paa & ~PAA_CW_FIELD;
+
+    return base;
 }
 
 /**
@@ -308,8 +335,9 @@ static inline DWORD paa_page_base(DWORD paa)
  */
 static inline DWORD paa_with_cw(DWORD paa, DWORD cw)
 {
-    const DWORD cw_mask = NAND_FIELD_MASK(CW_WIDTH);
-    return (paa & ~cw_mask) | ((cw & cw_mask) << CW_WIDTH_SHIFT);
+    const DWORD updated = (paa & ~PAA_CW_FIELD) | FIELD_PREP(PAA_CW_FIELD, cw);
+
+    return updated;
 }
 
 /**
@@ -320,7 +348,9 @@ static inline DWORD paa_with_cw(DWORD paa, DWORD cw)
  */
 static inline BYTE paa_same_page(DWORD a, DWORD b)
 {
-    return ((paa_page_base(a)) == (paa_page_base(b)));
+    const BOOL same = (paa_page_base(a) == paa_page_base(b));
+
+    return same;
 }
 
 /**
@@ -330,7 +360,14 @@ static inline BYTE paa_same_page(DWORD a, DWORD b)
  */
 static inline BYTE paa_is_valid_paa(DWORD paa)
 {
-    return ((paa_to_page(paa) < PAGES_PER_BLOCK) && (paa_to_plane(paa) < PLANE_NUM) && (paa_to_block(paa) < BLOCKS_PER_PLANE) && (paa_to_lun(paa) < LUN_NUM) && (paa_to_cw(paa) < CW_NUM));
+    const BOOL page_ok  = (paa_to_page(paa) < PAGES_PER_BLOCK);
+    const BOOL plane_ok = (paa_to_plane(paa) < PLANE_NUM);
+    const BOOL block_ok = (paa_to_block(paa) < BLOCKS_PER_PLANE);
+    const BOOL lun_ok   = (paa_to_lun(paa) < LUN_NUM);
+    const BOOL cw_ok    = (paa_to_cw(paa) < CW_NUM);
+    const BOOL valid    = page_ok && plane_ok && block_ok && lun_ok && cw_ok;
+
+    return valid;
 }
 
 /* ── PAA 替换字段 ── */
@@ -343,7 +380,9 @@ static inline BYTE paa_is_valid_paa(DWORD paa)
  */
 static inline DWORD paa_with_page(DWORD paa, DWORD page)
 {
-    return ((paa & ~(PAA_PAGE_MASK << PAA_PAGE_SHIFT)) | ((page & PAA_PAGE_MASK) << PAA_PAGE_SHIFT));
+    const DWORD updated = (paa & ~PAA_PAGE_FIELD) | FIELD_PREP(PAA_PAGE_FIELD, page);
+
+    return updated;
 }
 
 /**
@@ -354,7 +393,9 @@ static inline DWORD paa_with_page(DWORD paa, DWORD page)
  */
 static inline DWORD paa_with_plane(DWORD paa, DWORD plane)
 {
-    return ((paa & ~(PAA_PLANE_MASK << PAA_PLANE_SHIFT)) | ((plane & PAA_PLANE_MASK) << PAA_PLANE_SHIFT));
+    const DWORD updated = (paa & ~PAA_PLANE_FIELD) | FIELD_PREP(PAA_PLANE_FIELD, plane);
+
+    return updated;
 }
 
 /**
@@ -365,7 +406,9 @@ static inline DWORD paa_with_plane(DWORD paa, DWORD plane)
  */
 static inline DWORD paa_with_block(DWORD paa, DWORD block)
 {
-    return ((paa & ~(PAA_BLOCK_MASK << PAA_BLOCK_SHIFT)) | ((block & PAA_BLOCK_MASK) << PAA_BLOCK_SHIFT));
+    const DWORD updated = (paa & ~PAA_BLOCK_FIELD) | FIELD_PREP(PAA_BLOCK_FIELD, block);
+
+    return updated;
 }
 
 /**
@@ -376,7 +419,9 @@ static inline DWORD paa_with_block(DWORD paa, DWORD block)
  */
 static inline DWORD paa_with_lun(DWORD paa, DWORD lun)
 {
-    return ((paa & ~(PAA_LUN_MASK << PAA_LUN_SHIFT)) | ((lun & PAA_LUN_MASK) << PAA_LUN_SHIFT));
+    const DWORD updated = (paa & ~PAA_LUN_FIELD) | FIELD_PREP(PAA_LUN_FIELD, lun);
+
+    return updated;
 }
 
 /* ══════════════════════════════════════════════════════════════
@@ -399,7 +444,7 @@ static inline DWORD paa_with_lun(DWORD paa, DWORD lun)
  *   desc->meta =            (command->meta & ~PLANE_CW_MASK) | plane_cw;
  *
  * —— 同一个 plane_cw 造出两个值，基值不同（物理 PBA vs 逻辑 LBA）。 */
-#define PLANE_CW_MASK ((DWORD)((NAND_FIELD_MASK(PLANE_ADDR_WIDTH) << PLANE_CW_SHIFT) | NAND_FIELD_MASK(CW_WIDTH)))
+#define PLANE_CW_MASK GENMASK(PLANE_ADDR_WIDTH + CW_WIDTH - 1U, 0U)
 
 /* plane 位必须紧邻 cw 位之上，中间不留空档 */
 _Static_assert(PLANE_CW_MASK == NAND_FIELD_MASK(CW_WIDTH + PLANE_ADDR_WIDTH), "PLANE_CW_MASK 必须是连续的 [plane:1][cw:2]");
@@ -415,7 +460,14 @@ _Static_assert(PLANE_CW_MASK == NAND_FIELD_MASK(CW_WIDTH + PLANE_ADDR_WIDTH), "P
  * 故 desc->meta 与 desc->paa 可用同一个 plane_cw 造出。 */
 static inline DWORD lba_to_meta(DWORD lba, DWORD plane, DWORD cw)
 {
-    return (lba & ~PLANE_CW_MASK) | ((plane & NAND_FIELD_MASK(PLANE_ADDR_WIDTH)) << PLANE_CW_SHIFT) | (cw & NAND_FIELD_MASK(CW_WIDTH));
+    /* meta 用的是 LBA/PBA 低 3 位坐标 [plane:1][cw:2]，不是 PAA 布局：
+     * plane 必须在 PLANE_CW_SHIFT（bit 2），不能改用 PAA_PLANE_FIELD（bit 8）。 */
+    const DWORD plane_bits = (DWORD)plane << PLANE_CW_SHIFT;
+    const DWORD cw_bits    = cw & NAND_FIELD_MASK(CW_WIDTH);
+    const DWORD plane_cw   = plane_bits | cw_bits;
+    DWORD       meta       = (lba & ~PLANE_CW_MASK) | plane_cw;
+
+    return meta;
 }
 
 /* ══════════════════════════════════════════════════════════════

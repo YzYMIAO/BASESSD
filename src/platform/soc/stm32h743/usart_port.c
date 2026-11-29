@@ -11,6 +11,7 @@
 
 #include "dma.h"
 #include "dma_port.h" /* g_dma_handle */
+#include "ssd_types.h"
 #include "usart.h"
 
 #include <stdint.h>
@@ -30,13 +31,13 @@ static void usart_tx_dma_error_cb(DMA_HandleTypeDef *dma_handle);
 
 static void usart_tx_dma_complete_cb(DMA_HandleTypeDef *dma_handle)
 {
-    (void)dma_handle;
+    SSD_DISCARD(dma_handle);
     usart_tx_dma_complete_handler();
 }
 
 static void usart_tx_dma_error_cb(DMA_HandleTypeDef *dma_handle)
 {
-    (void)dma_handle;
+    SSD_DISCARD(dma_handle);
     usart_tx_dma_error_handler();
 }
 

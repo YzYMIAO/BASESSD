@@ -70,13 +70,45 @@ typedef struct {
   uint8_t add_sense_qualifier;
 
   bool pending_io; // pending async IO
+
+  // 【本仓补丁】当前数据 chunk 的应用缓冲（READ10/WRITE10 用）。
+  // READ10：get 后由协议栈持有，IN 传输完成后 put；
+  // WRITE10：应用回调接受后所有权转给应用，协议栈清空。
+  void* io_buf;
+  bool  io_buf_class_owned; // true = io_buf 归协议栈；reset 时必须 put
+  bool  io_buf_app_ref;     // true = 应用槽持有该缓冲（READ ASYNC / WRITE ASYNC 之后）
+  bool  wait_buf;           // true = 因无空闲 chunk buffer 暂停，等应用归还后重试
 }mscd_interface_t;
 
 static mscd_interface_t _mscd_itf;
 
+// 【本仓补丁】内部控制缓冲：CBW/CSW、标准 SCSI 响应、UNMAP 参数表。
+// 应用提供 chunk 缓冲（CFG_TUD_MSC_APP_XFER_BUF）时它可以远小于 chunk 尺寸；
+// 否则仍是 chunk 尺寸（上游单缓冲行为）。
+#if defined(CFG_TUD_MSC_APP_XFER_BUF)
+  #define MSC_EPBUF_SIZE CFG_TUD_MSC_CTRL_BUFSIZE
+#else
+  #define MSC_EPBUF_SIZE CFG_TUD_MSC_EP_BUFSIZE
+#endif
+
 CFG_TUD_MEM_SECTION static struct {
-  TUD_EPBUF_DEF(buf, CFG_TUD_MSC_EP_BUFSIZE);
+  TUD_EPBUF_DEF(buf, MSC_EPBUF_SIZE);
 } _mscd_epbuf;
+
+// 【本仓补丁】默认实现：应用提供 chunk 缓冲时必须实现；否则用内部 epbuf。
+TU_ATTR_WEAK void* tud_msc_xfer_buf_get_cb(uint32_t size) {
+#if defined(CFG_TUD_MSC_APP_XFER_BUF)
+  (void) size;
+  return NULL; // 应用必须提供 ≥size 的 chunk 缓冲
+#else
+  (void) size;
+  return _mscd_epbuf.buf;
+#endif
+}
+
+TU_ATTR_WEAK void tud_msc_xfer_buf_put_cb(void* buf) {
+  (void) buf;
+}
 
 TU_VERIFY_STATIC(CFG_TUD_MSC_EP_BUFSIZE >= 64, "CFG_TUD_MSC_EP_BUFSIZE must be at least 64");
 
@@ -372,6 +404,11 @@ bool mscd_deinit(void) {
 
 void mscd_reset(uint8_t rhport) {
   (void) rhport;
+  // 【本仓补丁】会话结束：协议栈仍持有的 chunk buffer 必须归还，否则应用侧 ring 泄漏。
+  // 已转给应用（OUT ASYNC 之后）的 buffer 由槽在 FTL 完成后归还，这里不碰。
+  if ((_mscd_itf.io_buf != NULL) && _mscd_itf.io_buf_class_owned && !_mscd_itf.io_buf_app_ref) {
+    tud_msc_xfer_buf_put_cb(_mscd_itf.io_buf);
+  }
   tu_memclr(&_mscd_itf, sizeof(mscd_interface_t));
 }
 
@@ -538,7 +575,7 @@ bool mscd_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t event, uint32_t
         // 1. OUT : queue transfer (invoke app callback after done)
         // 2. IN & Zero: Process if is built-in, else Invoke app callback. Skip DATA if zero length
         if ((p_cbw->total_bytes > 0) && !is_data_in(p_cbw->dir)) {
-          if (p_cbw->total_bytes > CFG_TUD_MSC_EP_BUFSIZE) {
+          if (p_cbw->total_bytes > MSC_EPBUF_SIZE) {
             TU_LOG_DRV("  SCSI reject non READ10/WRITE10 with large data\r\n");
             fail_scsi_op(p_msc, MSC_CSW_STATUS_FAILED);
           } else {
@@ -548,12 +585,12 @@ bool mscd_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t event, uint32_t
           }
         } else {
           // First process if it is a built-in commands
-          int32_t resplen = proc_builtin_scsi(p_cbw->lun, p_cbw->command, _mscd_epbuf.buf, CFG_TUD_MSC_EP_BUFSIZE);
+          int32_t resplen = proc_builtin_scsi(p_cbw->lun, p_cbw->command, _mscd_epbuf.buf, MSC_EPBUF_SIZE);
 
           // Invoke user callback if not built-in
           if ((resplen < 0) && (p_msc->sense_key == 0)) {
             resplen = tud_msc_scsi_cb(p_cbw->lun, p_cbw->command, _mscd_epbuf.buf,
-                                      (uint16_t) tu_min32(p_msc->total_len, CFG_TUD_MSC_EP_BUFSIZE));
+                                      (uint16_t) tu_min32(p_msc->total_len, MSC_EPBUF_SIZE));
           }
 
           // 【本仓补丁】无数据 SCSI 命令（SYNCHRONIZE CACHE）的异步完成：
@@ -600,6 +637,15 @@ bool mscd_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t event, uint32_t
 
       if (SCSI_CMD_READ_10 == p_cbw->command[0]) {
         p_msc->xferred_len += xferred_bytes;
+
+        // 【本仓补丁】IN 传输完成，缓冲归还给应用 ring。
+        // xferred_bytes == 0 是 BUSY 伪完成（应用还没填数据），缓冲要留着重试。
+        if (xferred_bytes > 0U) {
+          tud_msc_xfer_buf_put_cb(p_msc->io_buf);
+          p_msc->io_buf = NULL;
+          p_msc->io_buf_class_owned = false;
+          p_msc->io_buf_app_ref = false;
+        }
 
         if ( p_msc->xferred_len >= p_msc->total_len ) {
           // Data Stage is complete
@@ -878,6 +924,31 @@ static int32_t proc_builtin_scsi(uint8_t lun, uint8_t const scsi_cmd[16], uint8_
   return resplen;
 }
 
+// 【本仓补丁】应用归还 chunk buffer 后的单次重试：只恢复被暂停的那一个 chunk。
+// 不在 get 失败处自行重排事件——tud_task 会把同一轮事件抽干，重排会饿死主循环。
+static void proc_io_retry(void* arg) {
+  mscd_interface_t* p_msc = (mscd_interface_t*) arg;
+  if (!p_msc->wait_buf || p_msc->stage != MSC_STAGE_DATA) {
+    return;
+  }
+  p_msc->wait_buf = false;
+  if (p_msc->io_buf != NULL) {
+    return; // 已由正常路径取到缓冲并开始传输
+  }
+  if (p_msc->cbw.command[0] == SCSI_CMD_READ_10) {
+    proc_read10_cmd(p_msc);
+  } else if (p_msc->cbw.command[0] == SCSI_CMD_WRITE_10) {
+    proc_write10_cmd(p_msc);
+  }
+}
+
+// 【本仓补丁】应用侧归还 chunk buffer 后通知协议栈：恢复被暂停的 chunk。
+void tud_msc_xfer_buf_available(void) {
+  if (_mscd_itf.wait_buf) {
+    usbd_defer_func(proc_io_retry, &_mscd_itf, false);
+  }
+}
+
 static void proc_read10_cmd(mscd_interface_t* p_msc) {
   msc_cbw_t const* p_cbw = &p_msc->cbw;
   uint16_t const block_sz = rdwr10_get_blocksize(p_cbw); // already verified non-zero
@@ -894,18 +965,33 @@ static void proc_read10_cmd(mscd_interface_t* p_msc) {
   // remaining bytes capped at class buffer
   int32_t nbytes = (int32_t)tu_min32(CFG_TUD_MSC_EP_BUFSIZE, p_cbw->total_bytes - p_msc->xferred_len);
 
+  // 【本仓补丁】取应用缓冲；BUSY 重试时沿用同一块（io_buf 非空）。
+  if (p_msc->io_buf == NULL) {
+    p_msc->io_buf = tud_msc_xfer_buf_get_cb((uint32_t) nbytes);
+    if (p_msc->io_buf == NULL) {
+      p_msc->wait_buf = true;
+      return;
+    }
+    p_msc->wait_buf = false;
+    p_msc->io_buf_class_owned = true;
+    p_msc->io_buf_app_ref     = false;
+  }
+
   p_msc->pending_io = true;
-  nbytes = tud_msc_read10_cb(p_cbw->lun, lba, offset, _mscd_epbuf.buf, (uint32_t)nbytes);
+  nbytes = tud_msc_read10_cb(p_cbw->lun, lba, offset, p_msc->io_buf, (uint32_t)nbytes);
   if (nbytes != TUD_MSC_RET_ASYNC) {
     p_msc->pending_io = false;
+    p_msc->io_buf_app_ref = false;
     proc_read_io_data(p_msc, nbytes);
+  } else {
+    p_msc->io_buf_app_ref = true; // 应用槽持有（FTL 可能正在写）
   }
 }
 
 static void proc_read_io_data(mscd_interface_t* p_msc, int32_t nbytes) {
   const uint8_t rhport = p_msc->rhport;
   if (nbytes > 0) {
-    TU_ASSERT(usbd_edpt_xfer(rhport, p_msc->ep_in, _mscd_epbuf.buf, (uint16_t) nbytes, false),);
+    TU_ASSERT(usbd_edpt_xfer(rhport, p_msc->ep_in, p_msc->io_buf, (uint16_t) nbytes, false),);
   } else {
     // nbytes is status
     switch (nbytes) {
@@ -915,6 +1001,13 @@ static void proc_read_io_data(mscd_interface_t* p_msc, int32_t nbytes) {
         // 【本仓补丁】应用已设置 sense 时不覆盖（deferred write error）。
         if (p_msc->sense_key == 0) {
           set_sense_medium_not_present(p_msc->cbw.lun);
+        }
+        // 【本仓补丁】应用没有接管缓冲：归还给应用侧 ring。
+        if (p_msc->io_buf != NULL) {
+          tud_msc_xfer_buf_put_cb(p_msc->io_buf);
+          p_msc->io_buf = NULL;
+          p_msc->io_buf_class_owned = false;
+          p_msc->io_buf_app_ref = false;
         }
         fail_scsi_op(p_msc, MSC_CSW_STATUS_FAILED);
         break;
@@ -948,8 +1041,21 @@ static void proc_write10_cmd(mscd_interface_t* p_msc) {
 
   // remaining bytes capped at class buffer
   uint16_t nbytes = (uint16_t)tu_min32(CFG_TUD_MSC_EP_BUFSIZE, p_cbw->total_bytes - p_msc->xferred_len);
+
+  // 【本仓补丁】取应用缓冲；没有空闲 buffer 就延后重试（主机端表现为 NAK）。
+  if (p_msc->io_buf == NULL) {
+    p_msc->io_buf = tud_msc_xfer_buf_get_cb(nbytes);
+    if (p_msc->io_buf == NULL) {
+      p_msc->wait_buf = true;
+      return;
+    }
+    p_msc->wait_buf = false;
+    p_msc->io_buf_class_owned = true;
+    p_msc->io_buf_app_ref     = false;
+  }
+
   // Write10 callback will be called later when usb transfer complete
-  TU_ASSERT(usbd_edpt_xfer(p_msc->rhport, p_msc->ep_out, _mscd_epbuf.buf, nbytes, false),);
+  TU_ASSERT(usbd_edpt_xfer(p_msc->rhport, p_msc->ep_out, p_msc->io_buf, nbytes, false),);
 }
 
 // process new data arrived from WRITE10
@@ -963,10 +1069,15 @@ static void proc_write10_host_data(mscd_interface_t* p_msc, uint32_t xferred_byt
   uint32_t const offset = p_msc->xferred_len % block_sz;
 
   p_msc->pending_io = true;
-  int32_t nbytes =  tud_msc_write10_cb(p_cbw->lun, lba, offset, _mscd_epbuf.buf, xferred_bytes);
+  int32_t nbytes =  tud_msc_write10_cb(p_cbw->lun, lba, offset, (uint8_t*) p_msc->io_buf, xferred_bytes);
   if (nbytes != TUD_MSC_RET_ASYNC) {
     p_msc->pending_io = false;
     proc_write_io_data(p_msc, xferred_bytes, nbytes);
+  } else {
+    // 【本仓补丁】应用已接管该 chunk 的缓冲（ASYNC），协议栈不再持有；
+    // 完成时由应用槽归还。io_buf 保留到 accepted 分支统一清空。
+    p_msc->io_buf_class_owned = false;
+    p_msc->io_buf_app_ref     = true;
   }
 }
 
@@ -981,6 +1092,14 @@ static void proc_write_io_data(mscd_interface_t* p_msc, uint32_t xferred_bytes, 
         if (p_msc->sense_key == 0) {
           set_sense_medium_not_present(p_msc->cbw.lun);
         }
+        // 【本仓补丁】应用没有接管缓冲：归还给应用侧 ring。
+        // 已经被应用接管（ASYNC）的 buffer 由槽在完成后归还，这里不能重复归还。
+        if ((p_msc->io_buf != NULL) && (p_msc->io_buf_class_owned)) {
+          tud_msc_xfer_buf_put_cb(p_msc->io_buf);
+        }
+        p_msc->io_buf = NULL;
+        p_msc->io_buf_class_owned = false;
+        p_msc->io_buf_app_ref     = false;
         fail_scsi_op(p_msc, MSC_CSW_STATUS_FAILED);
         break;
 
@@ -991,7 +1110,7 @@ static void proc_write_io_data(mscd_interface_t* p_msc, uint32_t xferred_bytes, 
       // Application consume less than what we got including TUD_MSC_RET_BUSY (0)
       const uint32_t left_over = xferred_bytes - (uint32_t)nbytes;
       if (nbytes > 0) {
-        memmove(_mscd_epbuf.buf, _mscd_epbuf.buf + nbytes, left_over);
+        memmove(p_msc->io_buf, (uint8_t*) p_msc->io_buf + nbytes, left_over);
       }
 
       // fake a transfer complete with adjusted parameters --> callback will be invoked with adjusted parameters
@@ -999,6 +1118,15 @@ static void proc_write_io_data(mscd_interface_t* p_msc, uint32_t xferred_bytes, 
     } else {
       // Application consume all bytes in our buffer
       p_msc->xferred_len += xferred_bytes;
+
+      // 【本仓补丁】chunk 被应用接受：同步全消费（应用没接管）时协议栈归还；
+      // ASYNC 路径的 buffer 已归应用，由槽自行归还。
+      if ((p_msc->io_buf != NULL) && (p_msc->io_buf_class_owned)) {
+        tud_msc_xfer_buf_put_cb(p_msc->io_buf);
+      }
+      p_msc->io_buf = NULL;
+      p_msc->io_buf_class_owned = false;
+      p_msc->io_buf_app_ref     = false;
 
       if (p_msc->xferred_len >= p_msc->total_len) {
         // Data Stage is complete

@@ -2,6 +2,7 @@
 
 #include "assertion.h"
 #include "ssd_compiler.h"
+#include "ssd_types.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -76,7 +77,10 @@ _Static_assert(sizeof(fc_bch_control_s) <= (50U * 1024U), "BCH static storage ex
 static inline uint16_t fc_bch_gf_inv(const fc_bch_control_s *bch, uint16_t a)
 {
     ASSERT(a != 0U);
-    return (bch->log[a] == 0U) ? 1U : bch->exp[BCH_N - bch->log[a]];
+
+    const uint16_t inv = (bch->log[a] == 0U) ? 1U : bch->exp[BCH_N - bch->log[a]];
+
+    return inv;
 }
 
 /**
@@ -87,7 +91,9 @@ static inline uint16_t fc_bch_gf_inv(const fc_bch_control_s *bch, uint16_t a)
  */
 static inline uint16_t fc_bch_gf_alpha(const fc_bch_control_s *bch, uint32_t exponent)
 {
-    return bch->exp[exponent % BCH_N];
+    const uint32_t idx = exponent % BCH_N;
+
+    return bch->exp[idx];
 }
 
 /**
@@ -156,7 +162,9 @@ static inline uint16_t fc_bch_gf_sqrt(const fc_bch_control_s *bch, uint16_t a)
     {
         exponent += BCH_N;
     }
-    return bch->exp[exponent >> 1U];
+    const uint32_t idx = exponent >> 1U;
+
+    return bch->exp[idx];
 }
 
 /**
@@ -206,9 +214,9 @@ static uint16_t fc_bch_gf_half_trace(const fc_bch_control_s *bch, uint16_t a)
  */
 static inline BYTE fc_bch_byte_reverse(BYTE value)
 {
-    value = (BYTE)((value & 0xF0U) >> 4U) | (BYTE)((value & 0x0FU) << 4U);
-    value = (BYTE)((value & 0xCCU) >> 2U) | (BYTE)((value & 0x33U) << 2U);
-    value = (BYTE)((value & 0xAAU) >> 1U) | (BYTE)((value & 0x55U) << 1U);
+    value = ((value & 0xF0U) >> 4U) | ((value & 0x0FU) << 4U);
+    value = ((value & 0xCCU) >> 2U) | ((value & 0x33U) << 2U);
+    value = ((value & 0xAAU) >> 1U) | ((value & 0x55U) << 1U);
     return value;
 }
 
@@ -220,7 +228,9 @@ static inline BYTE fc_bch_byte_reverse(BYTE value)
  */
 static inline BYTE fc_bch_input_byte(const fc_bch_control_s *bch, BYTE value)
 {
-    return (bch->swap_bits != 0U) ? fc_bch_byte_reverse(value) : value;
+    const BYTE byte = (bch->swap_bits != 0U) ? fc_bch_byte_reverse(value) : value;
+
+    return byte;
 }
 
 /* ── 初始化：域表 + 生成多项式 ─────────────────────────────────────── */
@@ -260,7 +270,10 @@ static BOOL fc_bch_field_table_build(fc_bch_control_s *bch, uint32_t prim_poly)
         }
     }
     bch->log[0] = 0U;
-    return (x == 1U);
+
+    const BOOL valid = (x == 1U);
+
+    return valid;
 }
 
 /**
@@ -366,7 +379,7 @@ static void fc_bch_lookup_table_build(fc_bch_control_s *bch)
 
             for (uint32_t j = 0U; j < BCH_ENC_WORD_BYTES; j++)
             {
-                rem = fc_bch_byte_encode_raw(bch, rem, (BYTE)(word >> (((BCH_ENC_WORD_BYTES - 1U) - j) * 8U)));
+                rem = fc_bch_byte_encode_raw(bch, rem, word >> (((BCH_ENC_WORD_BYTES - 1U) - j) * 8U));
             }
             bch->enc_word[k][b] = rem;
         }
@@ -407,7 +420,7 @@ static void fc_bch_remainder_store(const fc_bch_control_s *bch, BYTE *ecc, uint6
     for (uint32_t i = 0U; i < BCH_ECC_BITS; i++)
     {
         const uint32_t bit = (uint32_t)((rem >> (BCH_ECC_BITS - 1U - i)) & 1U);
-        ecc[i >> 3U] |= (BYTE)(bit << (7U - (i & 7U)));
+        ecc[i >> 3U] |= bit << (7U - (i & 7U));
     }
     for (uint32_t i = 0U; i < BCH_ECC_BYTES; i++)
     {
@@ -711,7 +724,7 @@ static BOOL fc_bch_solve_cubic(const fc_bch_control_s *bch, const uint16_t *sigm
         {
             if (roots[i] != a2)
             {
-                (void)fc_bch_root_locate(bch, roots[i], nbits, errloc, count);
+                SSD_DISCARD(fc_bch_root_locate(bch, roots[i], nbits, errloc, count));
             }
         }
     }
@@ -753,7 +766,7 @@ static BOOL fc_bch_solve_quartic(const fc_bch_control_s *bch, const uint16_t *si
 
         for (int i = 0; i < n; i++)
         {
-            (void)fc_bch_root_locate(bch, roots[i], nbits, errloc, count);
+            SSD_DISCARD(fc_bch_root_locate(bch, roots[i], nbits, errloc, count));
         }
         return true;
     }
@@ -794,7 +807,7 @@ static BOOL fc_bch_solve_quartic(const fc_bch_control_s *bch, const uint16_t *si
                     {
                         const uint16_t z = fc_bch_gf_inv(bch, roots[i]);
 
-                        (void)fc_bch_root_locate(bch, (uint16_t)(e ^ z), nbits, errloc, count);
+                        SSD_DISCARD(fc_bch_root_locate(bch, (uint16_t)(e ^ z), nbits, errloc, count));
                     }
                 }
             }
@@ -839,8 +852,8 @@ static BOOL fc_bch_solve_quadratic(const fc_bch_control_s *bch, const uint16_t *
     y  = fc_bch_gf_half_trace(bch, c);
     r0 = fc_bch_gf_mul(bch, a, y);
     r1 = fc_bch_gf_mul(bch, a, (uint16_t)(y ^ 1U));
-    (void)fc_bch_root_locate(bch, r0, nbits, errloc, count);
-    (void)fc_bch_root_locate(bch, r1, nbits, errloc, count);
+    SSD_DISCARD(fc_bch_root_locate(bch, r0, nbits, errloc, count));
+    SSD_DISCARD(fc_bch_root_locate(bch, r1, nbits, errloc, count));
     return true;
 }
 
@@ -873,7 +886,7 @@ static int fc_bch_roots_find(const fc_bch_control_s *bch, const uint16_t sigma[B
         {
             const uint16_t a = fc_bch_gf_mul(bch, sigma[0], fc_bch_gf_inv(bch, sigma[1]));
 
-            (void)fc_bch_root_locate(bch, a, nbits, errloc, &count);
+            SSD_DISCARD(fc_bch_root_locate(bch, a, nbits, errloc, &count));
         }
         return (int)count;
     }
@@ -952,7 +965,7 @@ SSD_CODE_FAST fc_bch_control_s *fc_bch_init(int m, int t, unsigned int prim_poly
  */
 void fc_bch_free(fc_bch_control_s *bch)
 {
-    (void)bch;
+    SSD_DISCARD(bch);
 }
 
 /**
@@ -1046,7 +1059,7 @@ SSD_CODE_FAST BOOL fc_bch_decode(fc_bch_control_s *bch, const BYTE *data, unsign
         fc_bch_encode(bch, data, len, expected);
         for (uint32_t i = 0U; i < BCH_ECC_BYTES; i++)
         {
-            diff[i] = (BYTE)(expected[i] ^ recv_ecc[i]);
+            diff[i] = expected[i] ^ recv_ecc[i];
         }
         fc_bch_syndrome_compute_diff(bch, diff, s);
     }

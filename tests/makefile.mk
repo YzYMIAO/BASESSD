@@ -38,6 +38,7 @@ LDFLAGS += -Wl,--wrap=fc_poll_completion -Wl,--wrap=fc_poll_completions
 LDFLAGS += -Wl,--wrap=ftl_op_submit -Wl,--wrap=ftl_op_submit_batch
 LDFLAGS += -Wl,--wrap=ftl_async_read_page -Wl,--wrap=ftl_async_read_page_leased -Wl,--wrap=ftl_async_write_page
 LDFLAGS += -Wl,--wrap=ftl_async_write_page_cw -Wl,--wrap=ftl_async_write_pair_cmd
+LDFLAGS += -Wl,--wrap=ftl_async_write_pair_cmd_with_buffers
 LDFLAGS += -Wl,--wrap=ftl_async_erase_block
 LDFLAGS += -Wl,--wrap=ftl_async_erase_block_multi_plane
 LDFLAGS += -Wl,--wrap=ftl_sync_erase_block_multi_plane
@@ -85,6 +86,16 @@ ifeq ($(UT_HIL_ENABLE),1)
 # HIL 板端（真 NAND/FTL，无 mock）；见 docs/design/hil_ut_design.md。
 TEST_C_SRCS += $(PROJECT_ROOT)/tests/unit/test_hil.c
 CFLAGS += -DUT_HIL_ENABLE
+endif
+
+ifeq ($(UT_PLATFORM_ENABLE),1)
+# 平台层页数据 MDMA 验证（真 NAND，破坏性）。复用 FC 裸页夹具；
+# UT=PLATFORM 不打开 UT_FC_ENABLE 时需自己编 fc_test_common.c。
+ifneq ($(UT_FC_ENABLE),1)
+TEST_C_SRCS += $(PROJECT_ROOT)/tests/unit/fc_test_common.c
+endif
+TEST_C_SRCS += $(PROJECT_ROOT)/tests/unit/test_platform.c
+CFLAGS += -DUT_PLATFORM_ENABLE
 endif
 
 endif # FC_NAND_TEST_ENABLE

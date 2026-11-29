@@ -30,6 +30,7 @@
 #include "migrate.h"
 #include "pending.h"
 #include "ssd_compiler.h"
+#include "ssd_types.h"
 #include "timer.h"
 #if defined(FC_NAND_TEST_ENABLE)
 #    include "fault_inject.h" /* 测试镜像专属注入点；生产构建整段裁掉（宏隔离） */
@@ -81,7 +82,7 @@ static void ftl_cache_write_close_sb_if_open(ftl_ctx_s *ftl, DWORD pba0, DWORD p
 
     if (in_sb == true)
     {
-        (void)alc_super_close(&ftl->alloc, FTL_TEMP_HOT);
+        SSD_DISCARD(alc_super_close(&ftl->alloc, FTL_TEMP_HOT));
     }
 }
 
@@ -103,12 +104,12 @@ static void ftl_cache_write_verdict_store(ftl_ctx_s *ftl, DWORD lba, BOOL ok)
     {
         for (BYTE i = 0U; i < FTL_CACHE_SEQ_RING; i++)
         {
-            const BYTE idx = (BYTE)((write->verdict_next + i) % FTL_CACHE_SEQ_RING);
+            const BYTE idx = ((write->verdict_next + i) % FTL_CACHE_SEQ_RING);
 
             if (write->verdict[idx].valid == false)
             {
                 slot                = &write->verdict[idx];
-                write->verdict_next = (BYTE)((idx + 1U) % FTL_CACHE_SEQ_RING);
+                write->verdict_next = ((idx + 1U) % FTL_CACHE_SEQ_RING);
                 break;
             }
         }
@@ -118,7 +119,7 @@ static void ftl_cache_write_verdict_store(ftl_ctx_s *ftl, DWORD lba, BOOL ok)
     {
         /* 表满不应发生（在飞页 ≤ 环深）：覆盖轮转位。 */
         slot                = &write->verdict[write->verdict_next];
-        write->verdict_next = (BYTE)((write->verdict_next + 1U) % FTL_CACHE_SEQ_RING);
+        write->verdict_next = ((write->verdict_next + 1U) % FTL_CACHE_SEQ_RING);
     }
 
     slot->lba   = lba;
@@ -160,7 +161,7 @@ static void ftl_cache_write_ring_pop(ftl_ctx_s *ftl)
         return;
     }
 
-    write->head = (BYTE)((write->head + 1U) % FTL_CACHE_SEQ_RING);
+    write->head = ((write->head + 1U) % FTL_CACHE_SEQ_RING);
     write->count--;
 }
 
@@ -177,7 +178,7 @@ static BOOL ftl_cache_write_has_unproven(const ftl_ctx_s *ftl)
 
     for (BYTE k = 0U; k < write->count; k++)
     {
-        const ftl_cache_page_s *pg = &write->page[(BYTE)((write->head + k) % FTL_CACHE_SEQ_RING)];
+        const ftl_cache_page_s *pg = &write->page[((write->head + k) % FTL_CACHE_SEQ_RING)];
 
         if ((pg->proven == false) && (pg->state != FTL_CACHE_PAGE_FAILED))
         {
@@ -209,7 +210,7 @@ static const ftl_cache_page_s *ftl_cache_write_find(const ftl_ctx_s *ftl, DWORD 
     // 第一个覆盖该 LBA 的环项就定论（后写必须盖住先写，绝不回退到更早的项）。
     for (BYTE k = write->count; k > 0U; k--)
     {
-        const ftl_cache_page_s *pg = &write->page[(BYTE)((write->head + k - 1U) % FTL_CACHE_SEQ_RING)];
+        const ftl_cache_page_s *pg = &write->page[((write->head + k - 1U) % FTL_CACHE_SEQ_RING)];
 
         if ((lba < pg->lba) || (lba >= (pg->lba + FTL_LBA_PER_PAIR)))
         {
@@ -270,7 +271,7 @@ static BOOL ftl_cache_write_ring_push(ftl_ctx_s *ftl, const ftl_cache_page_s *pg
         return false;
     }
 
-    const BYTE idx = (BYTE)((write->head + write->count) % FTL_CACHE_SEQ_RING);
+    const BYTE idx = ((write->head + write->count) % FTL_CACHE_SEQ_RING);
 
     write->page[idx] = *pg;
     write->count++;
@@ -299,7 +300,7 @@ static BOOL ftl_cache_write_verdict_apply(ftl_ctx_s *ftl, DWORD lba, BOOL ok)
 
     for (BYTE k = write->count; k > 0U; k--)
     {
-        ftl_cache_page_s *pg = &write->page[(BYTE)((write->head + k - 1U) % FTL_CACHE_SEQ_RING)];
+        ftl_cache_page_s *pg = &write->page[((write->head + k - 1U) % FTL_CACHE_SEQ_RING)];
 
         if ((lba < pg->lba) || (lba >= (pg->lba + FTL_LBA_PER_PAIR)))
         {
@@ -379,12 +380,12 @@ static ftl_status_e ftl_cache_write_invalidate_page(ftl_ctx_s *ftl, const ftl_ca
             continue; /* 本来就未映射 */
         }
 
-        (void)jrn_append(ftl->journal, l, old, NAND_PBA_INVALID);
+        SSD_DISCARD(jrn_append(ftl->journal, l, old, NAND_PBA_INVALID));
 
         const ftl_status_e wst = l2p_write(ftl->cache, l, NAND_PBA_INVALID);
 
         ASSERT(wst == FTL_OK);
-        (void)wst;
+        SSD_DISCARD(wst);
 
         // 解除映射也要过守卫：count 已为 0 时运行期静默夹住，但 journal 已记账
         // ⇒ 下次开机回放 `pfr_valid_remove` 判下溢、整份块元数据快照作废。
@@ -411,7 +412,7 @@ static void ftl_cache_write_abort(ftl_ctx_s *ftl)
 
     for (BYTE k = 0U; k < write->count; k++)
     {
-        ftl_cache_page_s *pg = &write->page[(BYTE)((write->head + k) % FTL_CACHE_SEQ_RING)];
+        ftl_cache_page_s *pg = &write->page[((write->head + k) % FTL_CACHE_SEQ_RING)];
 
         if (pg->proven == true)
         {
@@ -629,7 +630,7 @@ void ftl_cache_write_member_finish(ftl_ctx_s *ftl, pend_req_s *pending, const fc
     if ((own_fail == true) || (verdict_failed == true))
     {
         char stbuf[48];
-        (void)fc_cmd_status_str(status, stbuf, sizeof(stbuf));
+        SSD_DISCARD(fc_cmd_status_str(status, stbuf, sizeof(stbuf)));
         ftl->cache_stream.wb_aborts++;
 
         LOGE_RL(&s_cache_wb_fail_log, LOG_TAG_FTL "cache-write cmd failed lba=%lu st=%s", page_lba, stbuf);
@@ -792,7 +793,7 @@ static SSD_CODE_FAST ftl_status_e ftl_cache_pad_submit(ftl_ctx_s *ftl)
 void SSD_CODE_FAST ftl_cache_pad_op_callback(ftl_ctx_s *ftl, const fc_cmd_status_s *completion, void *ctx)
 {
     // ctx 恒 NULL（见 ftl_op.h 契约）；序列状态在 ftl->cache_stream.seq。
-    (void)ctx;
+    SSD_DISCARD(ctx);
 
     ftl_cache_seq_s *seq = &ftl->cache_stream.seq;
 
@@ -834,13 +835,13 @@ void SSD_CODE_FAST ftl_cache_pad_op_callback(ftl_ctx_s *ftl, const fc_cmd_status
     }
     else
     {
-        (void)alc_super_close(&ftl->alloc, FTL_TEMP_HOT);
+        SSD_DISCARD(alc_super_close(&ftl->alloc, FTL_TEMP_HOT));
     }
 
     // pad 的 FAIL_CACHE 落给序列最后一页（提交时已绑定 LBA）；超时按失败处理。
     if (seq->pad_verdict_valid == true)
     {
-        (void)ftl_cache_write_verdict_apply(ftl, seq->pad_verdict_lba, prev_ok);
+        SSD_DISCARD(ftl_cache_write_verdict_apply(ftl, seq->pad_verdict_lba, prev_ok));
         seq->pad_verdict_valid = false;
     }
 
@@ -852,7 +853,7 @@ void SSD_CODE_FAST ftl_cache_pad_op_callback(ftl_ctx_s *ftl, const fc_cmd_status
         // 确认的页要留给 confirm_step，判失败会撤销有效映射。
         for (BYTE k = 0U; k < seq->write.count; k++)
         {
-            ftl_cache_page_s *pg = &seq->write.page[(BYTE)((seq->write.head + k) % FTL_CACHE_SEQ_RING)];
+            ftl_cache_page_s *pg = &seq->write.page[((seq->write.head + k) % FTL_CACHE_SEQ_RING)];
 
             if ((pg->proven == false) && (pg->state != FTL_CACHE_PAGE_FAILED))
             {
@@ -1018,7 +1019,7 @@ SSD_CODE_FAST void ftl_cache_seq_close_step(ftl_ctx_s *ftl)
         return;
     }
 
-    (void)ftl_cache_pad_submit(ftl);
+    SSD_DISCARD(ftl_cache_pad_submit(ftl));
 }
 
 /* ── test ── */

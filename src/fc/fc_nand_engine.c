@@ -22,11 +22,13 @@
 #include "fc_nand_engine.h"
 
 #include "fc_interface.h" /* fc_nand_init / fc_nand_enable_high_speed 公共契约 */
+#include "ssd_types.h"
 #if defined(FC_NAND_TEST_ENABLE)
 #    include "fault_inject.h"
 #endif
 
 #include "assertion.h"
+#include "bit_ops.h"
 #include "delay.h"
 #include "log.h"
 #include "nand_debug.h"
@@ -217,7 +219,7 @@ FC_UOP_STEP_LINKAGE nand_result_e fc_uop_engine_step(fc_uop_engine_state_s *stat
          * 失配的编程错误（返回错误码会把固件 bug 伪装成 NAND 命令失败）。 */
         ASSERT_REJECT(handler != NULL, NAND_RESULT_INVALID_ARGUMENT, "engine step: missing uop handler");
 
-        result = handler(state->backend->context, uop, state->request, state->timing, state->completion);
+        result = handler(state->backend->context, &state->data_xfer, uop, state->request, state->timing, state->completion);
 
         if (result == NAND_RESULT_OK)
         {
@@ -291,16 +293,17 @@ static nand_result_e fc_uop_engine_start(fc_uop_engine_state_s *state, const nan
     /* busy_timeout_us 为 0 会让忙等双条件首次即判超时（elapsed>=0 恒真），属时序表配置错误 */
     ASSERT_REJECT(timing->busy_timeout_us > 0U, NAND_RESULT_INVALID_ARGUMENT, "engine start: busy_timeout=0");
 
-    state->uops                         = uops;
-    state->timing                       = timing;
-    state->uop_index                    = 0U;
-    state->debug_polls                  = 0U;
-    state->active                       = 1U;
-    state->wait.started                 = 0U;
-    state->wait.polls                   = 0U;
-    state->jump.started                 = 0U;
-    state->jump.polls                   = 0U;
-    state->pre_jump_index               = 0xFFFFU;
+    state->uops           = uops;
+    state->timing         = timing;
+    state->uop_index      = 0U;
+    state->debug_polls    = 0U;
+    state->active         = 1U;
+    state->wait.started   = 0U;
+    state->wait.polls     = 0U;
+    state->jump.started   = 0U;
+    state->jump.polls     = 0U;
+    state->pre_jump_index = 0xFFFFU;
+    memset(&state->data_xfer, 0, sizeof(state->data_xfer));
     state->completion->nand_status      = 0U;
     state->completion->pre_status       = 0U;
     state->completion->execution_status = NAND_RESULT_OK;
@@ -454,7 +457,7 @@ static nand_result_e fc_nand_read_parameter_page(BYTE ch, BYTE ce, BYTE page[NAN
     if (fi_take(FI_ONFI_READ_FAIL) == true)
     {
         memset(completion, 0, sizeof(*completion));
-        completion->nand_status = (BYTE)NAND_STATUS_FAIL;
+        completion->nand_status = NAND_STATUS_FAIL;
         return NAND_RESULT_OPERATION_FAILED;
     }
 #endif
@@ -548,7 +551,7 @@ static nand_result_e fc_nand_target_probe(BYTE ch, BYTE ce, nand_target_info_s *
     }
     LOGI(LOG_TAG_NAND "ID=%02hhX %02hhX %02hhX %02hhX %02hhX\r\n", id[0], id[1], id[2], id[3], id[4]);
 
-    const DWORD id_value = ((DWORD)id[1] << 24U) | ((DWORD)id[2] << 16U) | ((DWORD)id[3] << 8U) | id[4];
+    const DWORD id_value = get_unaligned_be32(&id[1]);
 
     if (id_value != dev->expected_id)
     {
@@ -726,7 +729,7 @@ static nand_result_e fc_nand_enable_high_speed_target(BYTE ch, BYTE ce, DWORD fm
         return result;
     }
 
-    result = fc_nand_set_timing_mode(backend, (BYTE)CONFIG_NAND_TIMING_MODE);
+    result = fc_nand_set_timing_mode(backend, CONFIG_NAND_TIMING_MODE);
     if (result != NAND_RESULT_OK)
     {
         LOGE(LOG_TAG_NAND "set feature 01h (Mode %u) failed, result=0x%02hhX\r\n", CONFIG_NAND_TIMING_MODE, result);
@@ -757,9 +760,9 @@ static nand_result_e fc_nand_enable_high_speed_target(BYTE ch, BYTE ce, DWORD fm
     LOGI(LOG_TAG_NAND "switched NAND to ONFI Mode %u\r\n", CONFIG_NAND_TIMING_MODE);
     return NAND_RESULT_OK;
 #else
-    (void)ch;
-    (void)ce;
-    (void)fmc_hz;
+    SSD_DISCARD(ch);
+    SSD_DISCARD(ce);
+    SSD_DISCARD(fmc_hz);
     LOGI(LOG_TAG_NAND "high-speed mode disabled (CONFIG_NAND_TIMING_MODE=0)\r\n");
     return NAND_RESULT_OK;
 #endif /* CONFIG_NAND_TIMING_MODE */

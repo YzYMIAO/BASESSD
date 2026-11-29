@@ -6,11 +6,13 @@
 
 #include "fc_test_common.h"
 
+#include "bit_ops.h"
 #include "fault_inject.h"
 #include "fc_nand_dispatch.h"
 #include "fc_nand_engine.h"
 #include "fc_random_engine.h"
 #include "fi_wrap.h"
+#include "ssd_types.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -58,7 +60,7 @@ void test_trace_begin(void)
     if (s_ev_line_started)
     {
         fputc('\n', MUNIT_OUTPUT_FILE);
-        (void)fflush(MUNIT_OUTPUT_FILE);
+        SSD_DISCARD(fflush(MUNIT_OUTPUT_FILE));
     }
 }
 
@@ -79,9 +81,9 @@ static void test_trace_emit(BOOL force, MunitLogLevel level, const char *tag, co
     }
 
     fputs(tag, MUNIT_OUTPUT_FILE);
-    (void)vfprintf(MUNIT_OUTPUT_FILE, format, ap);
+    SSD_DISCARD(vfprintf(MUNIT_OUTPUT_FILE, format, ap));
     fputc('\n', MUNIT_OUTPUT_FILE);
-    (void)fflush(MUNIT_OUTPUT_FILE); /* 立刻出队，保证排在 [ OK ] 之前 */
+    SSD_DISCARD(fflush(MUNIT_OUTPUT_FILE)); /* 立刻出队，保证排在 [ OK ] 之前 */
 }
 
 void test_trace_summary(const char *format, ...)
@@ -173,7 +175,7 @@ DWORD test_plane_cw_bitmap(BYTE plane_bitmap)
     {
         if ((plane_bitmap & TEST_PLANE_BM(p)) != 0U)
         {
-            mask |= ((DWORD)((1U << CW_NUM) - 1U)) << ((DWORD)p * CW_NUM);
+            mask |= (BIT(CW_NUM) - 1U) << (p * CW_NUM);
         }
     }
     return mask;
@@ -215,7 +217,7 @@ fc_cmd_status_s test_submit_wait(fc_cmd_s *cmd)
 
     for (DWORD i = 0U; i < TEST_SERVICE_LOOP_MAX; i++)
     {
-        (void)fc_service();
+        SSD_DISCARD(fc_service());
 
         if (fc_poll_completion(&completion) == FC_STATUS_OK)
         {
@@ -269,8 +271,8 @@ void *test_setup(const MunitParameter params[], void *user_data)
      * 每用例重初始化会把「上一个用例漏还的命令/desc/buffer」洗掉，掩盖泄漏。 */
     static BYTE inited = 0U;
 
-    (void)params;
-    (void)user_data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(user_data);
 
     if (inited == 0U)
     {
@@ -328,7 +330,7 @@ void fc_ut_assert_clean(void)
 
 void test_tear_down(void *fixture)
 {
-    (void)fixture;
+    SSD_DISCARD(fixture);
 
     /* 每条用例结束时资源池必须归零；漏 release 在这里当场暴露，
      * 不留给下一条用例继承脏池。 */
@@ -358,7 +360,7 @@ BYTE *test_cw_scratch(BYTE idx)
     ASSERT(g_cw_scratch != NULL);
     ASSERT(idx < CW_TOTAL_MAX);
 
-    return &g_cw_scratch[(DWORD)idx * FC_BUFFER_POOL_CW_SIZE];
+    return &g_cw_scratch[idx * FC_BUFFER_POOL_CW_SIZE];
 }
 
 /*************************************************************************
@@ -392,7 +394,7 @@ fc_cmd_s *test_cmd_try_build(const nand_addr_s *addr, DWORD cw_bitmap, DWORD met
      * 必须允许携带。 */
     ASSERT((addr->cw == 0U) || (config->operation == OP_READ_META));
 
-    is_multi = test_is_multi_op((BYTE)config->operation);
+    is_multi = test_is_multi_op(config->operation);
 
     /* multi-plane 命令的位图必须**每个 plane 都被覆盖到**：未覆盖的 plane 会被
      * fc_request_data_planes_build 补一条同行回退地址，写路径静默给该 plane 编一页
@@ -401,7 +403,7 @@ fc_cmd_s *test_cmd_try_build(const nand_addr_s *addr, DWORD cw_bitmap, DWORD met
     {
         for (BYTE p = 0U; p < PLANE_NUM; p++)
         {
-            ASSERT((cw_bitmap & (((DWORD)((1U << CW_NUM) - 1U)) << ((DWORD)p * CW_NUM))) != 0U);
+            ASSERT((cw_bitmap & ((BIT(CW_NUM) - 1U) << (p * CW_NUM))) != 0U);
         }
     }
 
@@ -468,7 +470,7 @@ fc_cmd_status_s test_erase_block(WORD block_index, BYTE plane_bitmap, const fc_c
     ASSERT(block_index < BLOCKS_PER_PLANE);
     ASSERT((config->operation == OP_ERASE_BLOCK) || (config->operation == OP_ERASE_BLOCK_MULTI_PLANE));
 
-    is_multi = test_is_multi_op((BYTE)config->operation);
+    is_multi = test_is_multi_op(config->operation);
     if (is_multi != 0U)
     {
         /* multi-plane 擦除按定义就擦两个 plane（fc_dispatch_request_build 的
@@ -513,7 +515,7 @@ fc_cmd_status_s test_prog_page(WORD block_index, BYTE plane_bitmap, WORD page_in
     ASSERT((block_index < BLOCKS_PER_PLANE) && (page_index < PAGES_PER_BLOCK));
     ASSERT((config->operation == OP_NORMAL_PROGRAM_PAGE) || (config->operation == OP_PROGRAM_PAGE_MULTI_PLANE) || (config->operation == OP_PROGRAM_PAGE_CACHE) || (config->operation == OP_PROGRAM_PAGE_CACHE_FIRST) || (config->operation == OP_TWO_PLANE_PROGRAM_CACHE) || (config->operation == OP_TWO_PLANE_PROGRAM_CACHE_END) || (config->operation == OP_TWO_PLANE_PROGRAM_CACHE_FIRST));
 
-    is_multi = test_is_multi_op((BYTE)config->operation);
+    is_multi = test_is_multi_op(config->operation);
     if (is_multi != 0U)
     {
         ASSERT(plane_bitmap == TEST_PLANE_BM_ALL);
@@ -564,7 +566,7 @@ fc_cmd_status_s test_read_page(WORD block_index, BYTE plane_bitmap, WORD page_in
     ASSERT((block_index < BLOCKS_PER_PLANE) && (page_index < PAGES_PER_BLOCK));
     ASSERT((config->operation == OP_NORMAL_READ_PAGE_WITH_DATA_OUT) || (config->operation == OP_READ_PAGE_MULTI_PLANE_WITH_DATA_OUT));
 
-    is_multi = test_is_multi_op((BYTE)config->operation);
+    is_multi = test_is_multi_op(config->operation);
     if (is_multi != 0U)
     {
         ASSERT(plane_bitmap == TEST_PLANE_BM_ALL);
@@ -919,7 +921,7 @@ fc_cmd_s *test_cmd_build_pair_cross_block(const WORD blocks[PLANE_NUM], WORD pag
     ASSERT(blocks != NULL);
     ASSERT(config != NULL);
     ASSERT(page_index < PAGES_PER_BLOCK);
-    ASSERT(test_is_multi_op((BYTE)config->operation) != 0U);
+    ASSERT(test_is_multi_op(config->operation) != 0U);
 
     for (BYTE plane = 0U; plane < PLANE_NUM; plane++)
     {
@@ -968,7 +970,7 @@ void test_prog_block_cache_multi_plane_pair(const WORD blocks[PLANE_NUM], const 
 
         conf.operation = (page == 0U) ? OP_TWO_PLANE_PROGRAM_CACHE_FIRST : OP_TWO_PLANE_PROGRAM_CACHE;
 
-        fc_cmd_s *cmd = test_cmd_build_pair_cross_block(blocks, page, (DWORD)page << 3, &conf);
+        fc_cmd_s *cmd = test_cmd_build_pair_cross_block(blocks, page, ((DWORD)(page) << (3U)), &conf);
 
         test_fill_user_paa(cmd);
         completion = test_submit_wait(cmd);
@@ -1022,7 +1024,7 @@ void test_read_block_cache_multi_plane_pair(const WORD blocks[PLANE_NUM], const 
             conf.operation = OP_READ_PAGE_CACHE_SEQ_MP;
         }
 
-        fc_cmd_s *cmd = test_cmd_build_pair_cross_block(blocks, page, (DWORD)page << 3, &conf);
+        fc_cmd_s *cmd = test_cmd_build_pair_cross_block(blocks, page, ((DWORD)(page) << (3U)), &conf);
 
         test_memset_read_buffer(cmd);
         completion = test_submit_wait(cmd);
@@ -1044,7 +1046,7 @@ void test_read_cache_random(WORD block_index, BYTE plane_bitmap, WORD prev_page,
     fc_cmd_s       *cmd;
     fc_cmd_status_s completion;
     DWORD           meta;
-    const WORD      prefetched = (WORD)(prev_page + 1U);
+    const WORD      prefetched = prev_page + 1U;
 
     ASSERT(config != NULL);
     ASSERT(plane_bitmap != 0U);
@@ -1149,7 +1151,7 @@ void test_load_page(WORD block_index, BYTE plane_bitmap, WORD page_index, const 
     ASSERT(page_index < PAGES_PER_BLOCK);
     ASSERT((config->operation == OP_NORMAL_READ_PAGE_WITHOUT_DATA_OUT) || (config->operation == OP_READ_PAGE_MULTI_PLANE_WITHOUT_DATA_OUT));
 
-    is_multi = test_is_multi_op((BYTE)config->operation);
+    is_multi = test_is_multi_op(config->operation);
     if (is_multi != 0U)
     {
         /* 多 plane 加载按定义搬两个 plane（fc_dispatch_request_build 的 op 29 分支无条件填
@@ -1203,7 +1205,7 @@ void test_random_data_read(WORD block_index, BYTE plane_bitmap, WORD page_index,
     ASSERT(page_index < PAGES_PER_BLOCK);
     ASSERT((config->operation == OP_RANDOM_DATA_READ) || (config->operation == OP_RANDOM_DATA_READ_MULTI_PLANE));
 
-    is_multi = test_is_multi_op((BYTE)config->operation);
+    is_multi = test_is_multi_op(config->operation);
     if (is_multi != 0U)
     {
         /* op 41（06h）按行地址 plane 位选页缓冲 ⇒ 段必须两个 plane 都覆盖。 */
@@ -1447,7 +1449,7 @@ void test_verify_page_paa(const BYTE *data, WORD block_index, WORD page_index, B
         for (BYTE cw = 0U; cw < CW_NUM; cw++)
         {
             nand_addr_s addr;
-            const BYTE *slot = &data[((DWORD)plane * CW_NUM + (DWORD)cw) * FC_BUFFER_USER_SIZE];
+            const BYTE *slot = &data[(plane * CW_NUM + cw) * FC_BUFFER_USER_SIZE];
             DWORD       expected;
 
             memset(&addr, 0, sizeof(addr));
@@ -1483,7 +1485,7 @@ static void test_verify_page_pair_paa(const BYTE *data, const WORD blocks[PLANE_
         for (BYTE cw = 0U; cw < CW_NUM; cw++)
         {
             nand_addr_s addr;
-            const BYTE *slot = &data[((DWORD)plane * CW_NUM + (DWORD)cw) * FC_BUFFER_USER_SIZE];
+            const BYTE *slot = &data[(plane * CW_NUM + cw) * FC_BUFFER_USER_SIZE];
             DWORD       expected;
 
             memset(&addr, 0, sizeof(addr));
@@ -1544,7 +1546,7 @@ BYTE test_verify_cw_status_all_success(const fc_cmd_s *cmd)
         {
             char stbuf[32];
 
-            (void)fc_cw_status_str(desc->status, stbuf, sizeof(stbuf));
+            SSD_DISCARD(fc_cw_status_str(desc->status, stbuf, sizeof(stbuf)));
             munit_errorf("chain[%hhu] plane=%hhu cw=%hhu status=%s expected FC_CW_STATUS_UNUSED", idx, paa_to_plane(desc->paa), paa_to_cw(desc->paa), stbuf);
             all_ok = 0U;
         }

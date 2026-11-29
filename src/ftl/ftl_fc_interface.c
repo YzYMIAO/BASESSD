@@ -21,12 +21,14 @@
 #include "ftl_fc_interface.h"
 
 #include "assertion.h"
+#include "bit_ops.h"
 #include "bst.h"   /* ftl_pba_gblock（逐块 ECC 记账） */
 #include "delay.h" /* delay_time_now_us / delay_time_elapsed_us（真实等待上限） */
 #include "fc_interface.h"
 #include "ftl_op.h" /* ftl_op_submit / FTL_OP_SYNC_WAIT */
 #include "ftl_type.h"
 #include "onfi_1_0.h"
+#include "ssd_types.h"
 #include "watchdog.h" /* storage_wdg_kick：长同步操作的有界喂狗 */
 
 #include <string.h>
@@ -107,7 +109,7 @@ ftl_status_e pba_to_cmd(fc_cmd_s *cmd, DWORD pba)
  */
 static ftl_status_e ftl_cmd_check_cw_bitmap(DWORD bitmap, BYTE plane_first, BYTE plane_count)
 {
-    const DWORD allowed = (((1U << (plane_count * CW_NUM)) - 1U)) << (plane_first * CW_NUM);
+    const DWORD allowed = GENMASK((plane_count * CW_NUM) - 1U, 0U) << (plane_first * CW_NUM);
 
     ASSERT(bitmap != 0U);
     ASSERT((bitmap & ~allowed) == 0U);
@@ -570,27 +572,77 @@ static fc_cmd_s *ftl_cmd_prepare_alloc(BYTE operation, const ftl_page_cfg_s *cfg
  * @param pba    目标页 PBA
  * @param data   源数据（可 NULL）
  * @param length 源长度
- * @return FTL_OK；FTL_ERROR 地址/建链失败（命令已回收）
+ * @return FTL_OK；FTL_AGAIN（desc/buffer 池空，瞬态）/ FTL_ERROR 地址/建链失败
+ *         （失败时命令已回收）
  */
 static ftl_status_e ftl_cmd_bind_page_write(fc_cmd_s *cmd, DWORD pba, const void *data, DWORD length)
 {
     const fc_cmd_class_e saved = ftl_cmd_class_set(FC_CMD_CLASS_CRIT);
 
-    if (pba_to_cmd(cmd, pba) != FTL_OK)
+    const ftl_status_e st = pba_to_cmd(cmd, pba);
+
+    if (st != FTL_OK)
     {
         fc_command_release(cmd->cmd_id);
-        (void)ftl_cmd_class_set(saved);
-        return FTL_ERROR;
+        SSD_DISCARD(ftl_cmd_class_set(saved));
+        return st; /* FTL_AGAIN（desc/buffer 池空，瞬态）/ FTL_ERROR */
     }
 
     if ((data != NULL) && (length > 0U) && (ftl_cmd_write_data(cmd, data, length) != FTL_OK))
     {
         fc_command_release(cmd->cmd_id);
-        (void)ftl_cmd_class_set(saved);
+        SSD_DISCARD(ftl_cmd_class_set(saved));
         return FTL_ERROR;
     }
 
-    (void)ftl_cmd_class_set(saved);
+    SSD_DISCARD(ftl_cmd_class_set(saved));
+    return FTL_OK;
+}
+
+/**
+ * @brief 按被覆盖的第一个 plane 绑定命令拓扑与行地址基址
+ *
+ * 基址 PBA 必须取自**被覆盖的 plane**，不是无条件的 pba[0]：CW 级子操作常只覆盖
+ * 半个 pair（例如一条 512B 写只落 plane1），此时 pba[0] 按约定未初始化，拿它定段
+ * 会把单 plane 命令的段定成 plane0（fc_command_plane_span 读 cmd->paa 的 plane 位）
+ * ⇒ 位图越段或命令落到错误 row。
+ *
+ * @param cmd       命令（config.multi_plane 须已设好）
+ * @param pba       各 plane 的 PBA（只使用被覆盖的 plane）
+ * @param cw_bitmap flat 位图
+ * @return FTL_OK；FTL_ERROR 空位图
+ * @note 必须在建链（含越段校验）之前调用。
+ */
+static ftl_status_e ftl_cmd_pair_bind_base(fc_cmd_s *cmd, const DWORD pba[PLANE_NUM], DWORD cw_bitmap)
+{
+    // 空位图必须在算 first_plane **之前**拒绝：否则 first_plane == PLANE_NUM，
+    // release 下下面的 ASSERT 全部裁空 ⇒ 读 pba[PLANE_NUM] 越界。
+    if (cw_bitmap == 0U)
+    {
+        return FTL_ERROR;
+    }
+
+    BYTE first_plane = PLANE_NUM; /* 本命令实际覆盖的第一个 plane（= 段首） */
+
+    for (BYTE p = 0U; p < PLANE_NUM; p++)
+    {
+        if ((cw_bitmap & ftl_cw_plane_mask(p)) != 0U)
+        {
+            first_plane = p;
+            break;
+        }
+    }
+    ASSERT(first_plane < PLANE_NUM); /* 空位图 = 调用者 bug（上面已拒） */
+    ASSERT(pba_is_valid(pba[first_plane]));
+
+    // 拓扑与行地址基址取**本命令实际访问的第一个 plane**：fc_command_plane_span 用
+    // cmd->paa 的 plane 位定单 plane 命令的段，给错了段就错。
+    const DWORD base_pba = pba[first_plane];
+
+    cmd->ch  = pba_to_ch(base_pba);
+    cmd->ce  = pba_to_ce(base_pba);
+    cmd->lun = pba_to_lun(base_pba);
+    cmd->paa = pba_to_paa(base_pba); /* PBA→PAA 在 FTL 侧一次转出 */
     return FTL_OK;
 }
 
@@ -608,38 +660,12 @@ ftl_status_e ftl_cmd_build_ppa_pair_cw(fc_cmd_s *cmd, const DWORD pba[PLANE_NUM]
 {
     // cmd 来自调用者的命令池（已判空）、pba 是调用者的局部数组
     // （见 ftl_issue_subop / wb_handle(FLUSH)）——两者给 NULL 都是调用者 bug ⇒ ASSERT。
+    const ftl_status_e bind_st = ftl_cmd_pair_bind_base(cmd, pba, cw_bitmap);
 
-    // 空位图必须在算 first_plane **之前**拒绝：否则 first_plane == PLANE_NUM，
-    // release 下下面的 ASSERT 全部裁空 ⇒ 读 pba[PLANE_NUM] 越界。
-    if (cw_bitmap == 0U)
+    if (bind_st != FTL_OK)
     {
-        return FTL_ERROR;
+        return bind_st;
     }
-
-    // 基址 PBA 必须取自**被覆盖的 plane**，不是无条件的 pba[0]：CW 级子操作常只覆盖
-    // 半个 pair（例如一条 512B 写只落 plane1），此时 pba[0] 按约定未初始化，
-    // 拿它定段会把单 plane 命令的段定成 plane0 ⇒ 位图越段 ASSERT 或静默空链。
-    BYTE first_plane = PLANE_NUM; /* 本命令实际覆盖的第一个 plane（= 段首） */
-    for (BYTE p = 0U; p < PLANE_NUM; p++)
-    {
-        if ((cw_bitmap & ftl_cw_plane_mask(p)) != 0U)
-        {
-            first_plane = p;
-            break;
-        }
-    }
-    ASSERT(first_plane < PLANE_NUM); /* 空位图 = 调用者 bug（ftl_cmd_check_cw_bitmap 也会拦） */
-
-    ASSERT(pba_is_valid(pba[first_plane]));
-
-    // 拓扑与行地址基址取**本命令实际访问的第一个 plane**：fc_command_plane_span 用
-    // cmd->paa 的 plane 位定单 plane 命令的段，给错了段就错。
-    const DWORD base_pba = pba[first_plane];
-
-    cmd->ch  = pba_to_ch(base_pba);
-    cmd->ce  = pba_to_ce(base_pba);
-    cmd->lun = pba_to_lun(base_pba);
-    cmd->paa = pba_to_paa(base_pba); /* PBA→PAA 在 FTL 侧一次转出 */
 
     if (ftl_cmd_needs_desc_chain(cmd) == false)
     {
@@ -675,11 +701,17 @@ ftl_status_e ftl_async_write_page_mirror(fc_cmd_s **out_cmd, DWORD pba, const vo
 {
     ASSERT(pba_is_valid(pba));
 
+    /* release 也必须拒绝：s_mirror_page 只有 PAGE_MAIN_SIZE 字节，超长会静默越界。 */
+    if ((data == NULL) || (length > PAGE_MAIN_SIZE))
+    {
+        return FTL_ERROR;
+    }
+
     const fc_cmd_class_e saved = ftl_cmd_class_set(FC_CMD_CLASS_CRIT);
     fc_cmd_s            *cmd   = ftl_cmd_prepare_alloc(OP_PROGRAM_PAGE_MULTI_PLANE, cfg);
     if (cmd == NULL)
     {
-        (void)ftl_cmd_class_set(saved);
+        SSD_DISCARD(ftl_cmd_class_set(saved));
         return FTL_AGAIN; /* 命令池空 = 瞬态背压 */
     }
 
@@ -699,7 +731,7 @@ ftl_status_e ftl_async_write_page_mirror(fc_cmd_s **out_cmd, DWORD pba, const vo
     if (st != FTL_OK)
     {
         fc_command_release(cmd->cmd_id);
-        (void)ftl_cmd_class_set(saved);
+        SSD_DISCARD(ftl_cmd_class_set(saved));
         return st; /* FTL_AGAIN 池空 / FTL_ERROR 建链失败 */
     }
 
@@ -715,11 +747,11 @@ ftl_status_e ftl_async_write_page_mirror(fc_cmd_s **out_cmd, DWORD pba, const vo
     if (ftl_cmd_write_data_cw(cmd, page, bitmap, false) != FTL_OK)
     {
         fc_command_release(cmd->cmd_id);
-        (void)ftl_cmd_class_set(saved);
+        SSD_DISCARD(ftl_cmd_class_set(saved));
         return FTL_ERROR;
     }
 
-    (void)ftl_cmd_class_set(saved);
+    SSD_DISCARD(ftl_cmd_class_set(saved));
     *out_cmd = cmd;
     return FTL_OK;
 }
@@ -741,7 +773,7 @@ ftl_status_e ftl_async_write_page(fc_cmd_s **out_cmd, DWORD pba, const void *dat
     const fc_cmd_class_e saved = ftl_cmd_class_set(FC_CMD_CLASS_CRIT);
     fc_cmd_s            *cmd   = ftl_cmd_prepare_alloc(OP_NORMAL_PROGRAM_PAGE, cfg);
 
-    (void)ftl_cmd_class_set(saved);
+    SSD_DISCARD(ftl_cmd_class_set(saved));
 
     if (cmd == NULL)
     {
@@ -769,7 +801,8 @@ ftl_status_e ftl_async_write_page(fc_cmd_s **out_cmd, DWORD pba, const void *dat
  * @param data   源数据（可 NULL）
  * @param length 源长度
  * @param cfg    页配置
- * @return FTL_OK；FTL_ERROR 地址/建链失败（命令已回收）
+ * @return FTL_OK；FTL_AGAIN（desc/buffer 池空，瞬态）/ FTL_ERROR 地址/建链失败
+ *         （失败时命令已回收）
  */
 ftl_status_e ftl_async_write_page_reserved(fc_cmd_s *cmd, DWORD pba, const void *data, DWORD length, const ftl_page_cfg_s *cfg)
 {
@@ -817,10 +850,14 @@ ftl_status_e ftl_async_write_page_cw(fc_cmd_s **out_cmd, DWORD pba, const BYTE *
     cmd->lun = pba_to_lun(pba);
     cmd->paa = pba_to_paa(pba);
 
-    if (ftl_cmd_build_descriptors(cmd, cw_bitmap) != FTL_OK)
     {
-        fc_command_release(cmd->cmd_id);
-        return FTL_ERROR;
+        const ftl_status_e st = ftl_cmd_build_descriptors(cmd, cw_bitmap);
+
+        if (st != FTL_OK)
+        {
+            fc_command_release(cmd->cmd_id);
+            return st; /* FTL_AGAIN（desc/buffer 池空，瞬态）/ FTL_ERROR */
+        }
     }
 
     if (ftl_cmd_write_data_cw(cmd, page_buf, cw_bitmap, false) != FTL_OK)
@@ -834,27 +871,16 @@ ftl_status_e ftl_async_write_page_cw(fc_cmd_s **out_cmd, DWORD pba, const BYTE *
 }
 
 /**
- * @brief 异步 pair 写（wbuf 普通页 / cache 批次共用）
+ * @brief 写命令的公共配置：plane 数、multi-plane 编码、PBA 同 die 校验
  *
- * 支持稀疏位图；cache op 必须覆盖全部 plane，各 plane 必须同 ch/ce/lun。
- *
- * @param out_cmd   输出：建好的命令
- * @param pba       各 plane 的 PBA
- * @param pair_buf  pair 镜像
+ * @param cmd 已分配命令（config 已由 ftl_cmd_prepare_alloc 填好）
+ * @param pba 各 plane 的 PBA
  * @param cw_bitmap flat 位图
- * @param operation 命令 operation
- * @param cfg       页配置
- * @return FTL_OK；FTL_AGAIN 池空；FTL_ERROR 地址/建链失败
+ * @param operation 命令 operation（判断 cache op 的 plane 约束）
+ * @return FTL_OK；FTL_ERROR 参数/跨 die 非法
  */
-ftl_status_e ftl_async_write_pair_cmd(fc_cmd_s **out_cmd, const DWORD pba[PLANE_NUM], const BYTE *pair_buf, DWORD cw_bitmap, BYTE operation, const ftl_page_cfg_s *cfg)
+static ftl_status_e ftl_cmd_pair_write_prepare(fc_cmd_s *cmd, const DWORD pba[PLANE_NUM], DWORD cw_bitmap, BYTE operation)
 {
-    fc_cmd_s *cmd = ftl_cmd_prepare_alloc(operation, cfg);
-
-    if (cmd == NULL)
-    {
-        return FTL_AGAIN;
-    }
-
     const BYTE nplanes  = ftl_cw_bitmap_plane_count(cw_bitmap);
     const BOOL cache_op = (operation == OP_TWO_PLANE_PROGRAM_CACHE) || (operation == OP_TWO_PLANE_PROGRAM_CACHE_FIRST) || (operation == OP_TWO_PLANE_PROGRAM_CACHE_END);
 
@@ -864,7 +890,6 @@ ftl_status_e ftl_async_write_pair_cmd(fc_cmd_s **out_cmd, const DWORD pba[PLANE_
     ASSERT((cache_op == false) || (nplanes == PLANE_NUM));
     if ((cache_op == true) && (nplanes != PLANE_NUM))
     {
-        fc_command_release(cmd->cmd_id);
         return FTL_ERROR;
     }
 
@@ -894,10 +919,99 @@ ftl_status_e ftl_async_write_pair_cmd(fc_cmd_s **out_cmd, const DWORD pba[PLANE_
             ASSERT(same_die);
             if (same_die == false)
             {
-                fc_command_release(cmd->cmd_id);
                 return FTL_ERROR;
             }
         }
+    }
+
+    return FTL_OK;
+}
+
+/**
+ * @brief 按 cw_bitmap 建 pair 链，buffer 由调用者预先申请（上层归属）
+ *
+ * @param cmd 命令（config/multi_plane 已写好）
+ * @param pba 各 plane 的 PBA
+ * @param cw_bitmap flat 位图
+ * @param cw_buf flat CW 号 → 已申请的 buffer ID
+ * @return FTL_OK；FTL_AGAIN desc 池空；FTL_ERROR 位图/地址/buffer 非法
+ */
+static ftl_status_e ftl_cmd_build_pair_chain_with_buffers(fc_cmd_s *cmd, const DWORD pba[PLANE_NUM], DWORD cw_bitmap, const fc_buf_id_t cw_buf[])
+{
+    // 先绑基址再算 plane 段：单 plane 的段由 cmd->paa 的 plane 位决定，
+    // 未绑定会把只写 plane1 的命令误判成 plane0 越段。
+    const ftl_status_e bind_st = ftl_cmd_pair_bind_base(cmd, pba, cw_bitmap);
+
+    if (bind_st != FTL_OK)
+    {
+        return bind_st;
+    }
+
+    BYTE       plane_first;
+    BYTE       plane_last;
+    const BYTE plane_count = fc_command_plane_span(cmd, &plane_first, &plane_last);
+
+    if (ftl_cmd_check_cw_bitmap(cw_bitmap, plane_first, plane_count) != FTL_OK)
+    {
+        return FTL_ERROR;
+    }
+
+    for (BYTE plane = plane_first; plane < plane_last; plane++)
+    {
+        if ((cw_bitmap & ftl_cw_plane_mask(plane)) == 0U)
+        {
+            continue;
+        }
+
+        ASSERT(pba_is_valid(pba[plane]));
+        const DWORD row_paa = pba_to_paa(pba[plane]);
+
+        for (BYTE cw = 0U; cw < CW_NUM; cw++)
+        {
+            if ((cw_bitmap & ftl_cw_bit(plane, cw)) == 0U)
+            {
+                continue;
+            }
+
+            const fc_buf_id_t buffer_id = cw_buf[fc_cw_flat(plane, cw)];
+
+            ASSERT(buffer_id != FC_BUF_ID_INVALID);
+            if (buffer_id == FC_BUF_ID_INVALID)
+            {
+                return FTL_ERROR;
+            }
+
+            const fc_status_e st = fc_command_configure_descriptor_with_buffer(cmd->cmd_id, plane, cw, row_paa, buffer_id);
+
+            if (st != FC_STATUS_OK)
+            {
+                return (st == FC_STATUS_RESOURCE_EMPTY) ? FTL_AGAIN : FTL_ERROR;
+            }
+        }
+    }
+
+    return FTL_OK;
+}
+
+/**
+ * @brief 写 pair 页（CW 级，异步，显式 op；cache program 批次用）
+ *
+ * @note pair_buf 布局 = plane0 的 PAGE_MAIN_SIZE 字节 + plane1 的 PAGE_MAIN_SIZE
+ *       字节；两个 pba 必须同 ch/ce/lun；多 plane 链须覆盖每个 plane。
+ */
+ftl_status_e ftl_async_write_pair_cmd(fc_cmd_s **out_cmd, const DWORD pba[PLANE_NUM], const BYTE *pair_buf, DWORD cw_bitmap, BYTE operation, const ftl_page_cfg_s *cfg)
+{
+    fc_cmd_s *cmd = ftl_cmd_prepare_alloc(operation, cfg);
+
+    if (cmd == NULL)
+    {
+        return FTL_AGAIN;
+    }
+
+    if (ftl_cmd_pair_write_prepare(cmd, pba, cw_bitmap, operation) != FTL_OK)
+    {
+        fc_command_release(cmd->cmd_id);
+        return FTL_ERROR;
     }
 
     {
@@ -914,6 +1028,52 @@ ftl_status_e ftl_async_write_pair_cmd(fc_cmd_s **out_cmd, const DWORD pba[PLANE_
     {
         fc_command_release(cmd->cmd_id);
         return FTL_ERROR;
+    }
+
+    *out_cmd = cmd;
+    return FTL_OK;
+}
+
+/**
+ * @brief 用上层已申请的 buffer 建 pair 写命令（零拷贝）
+ *
+ * cw_buf 按 flat CW 号索引；只要求 cw_bitmap 置位的项有效。命令 buf_own 固定为
+ * FC_BUF_OWN_UPPER_ALLOC_FC_FREE；成功后 buffer 归命令，完成时 FC 释放。
+ *
+ * @param out_cmd   输出：建好的命令（失败时不写入）
+ * @param pba       各 plane 的 PBA（只被 cw_bitmap 覆盖的 plane 需有效）
+ * @param cw_buf    flat CW 号 → 已申请的 FC buffer ID
+ * @param cw_bitmap flat 位图（bit = plane*CW_NUM + cw）
+ * @param operation 命令 operation（ftl_plane_write_op 的结果）
+ * @param cfg       页配置
+ * @return FTL_OK；FTL_AGAIN（命令 / desc 池空，瞬态）/ FTL_ERROR（地址 / 位图 / 建链失败）
+ *
+ * @note 失败时调用 keep-buffers 回滚 desc 与命令槽，**buffer 保留**：调用者仍持有
+ *       全部 cw_buf ID，可重试或显式释放。
+ */
+ftl_status_e ftl_async_write_pair_cmd_with_buffers(fc_cmd_s **out_cmd, const DWORD pba[PLANE_NUM], const fc_buf_id_t cw_buf[], DWORD cw_bitmap, BYTE operation, const ftl_page_cfg_s *cfg)
+{
+    fc_cmd_s *cmd = ftl_cmd_prepare_alloc(operation, cfg);
+
+    if (cmd == NULL)
+    {
+        return FTL_AGAIN;
+    }
+
+    cmd->config.buf_own = FC_BUF_OWN_UPPER_ALLOC_FC_FREE;
+
+    if (ftl_cmd_pair_write_prepare(cmd, pba, cw_bitmap, operation) != FTL_OK)
+    {
+        fc_command_release_keep_buffers(cmd->cmd_id);
+        return FTL_ERROR;
+    }
+
+    const ftl_status_e st = ftl_cmd_build_pair_chain_with_buffers(cmd, pba, cw_bitmap, cw_buf);
+
+    if (st != FTL_OK)
+    {
+        fc_command_release_keep_buffers(cmd->cmd_id);
+        return st;
     }
 
     *out_cmd = cmd;
@@ -939,10 +1099,12 @@ ftl_status_e ftl_async_erase_block(fc_cmd_s **out_cmd, DWORD pba)
         return FTL_AGAIN;
     }
 
-    if (pba_to_cmd(cmd, pba) != FTL_OK)
+    const ftl_status_e st = pba_to_cmd(cmd, pba);
+
+    if (st != FTL_OK)
     {
         fc_command_release(cmd->cmd_id);
-        return FTL_ERROR;
+        return st; /* FTL_AGAIN（desc/buffer 池空，瞬态）/ FTL_ERROR */
     }
 
     *out_cmd = cmd;
@@ -966,18 +1128,20 @@ ftl_status_e ftl_async_erase_block_multi_plane(fc_cmd_s **out_cmd, DWORD pba)
     fc_cmd_s *cmd = ftl_cmd_prepare_alloc(OP_ERASE_BLOCK_MULTI_PLANE, cfg);
     if (cmd == NULL)
     {
-        (void)ftl_cmd_class_set(saved);
+        SSD_DISCARD(ftl_cmd_class_set(saved));
         return FTL_AGAIN;
     }
 
-    if (pba_to_cmd(cmd, pba) != FTL_OK)
+    const ftl_status_e st = pba_to_cmd(cmd, pba);
+
+    if (st != FTL_OK)
     {
         fc_command_release(cmd->cmd_id);
-        (void)ftl_cmd_class_set(saved);
-        return FTL_ERROR;
+        SSD_DISCARD(ftl_cmd_class_set(saved));
+        return st; /* FTL_AGAIN（desc/buffer 池空，瞬态）/ FTL_ERROR */
     }
 
-    (void)ftl_cmd_class_set(saved);
+    SSD_DISCARD(ftl_cmd_class_set(saved));
     *out_cmd = cmd;
     return FTL_OK;
 }
@@ -1000,10 +1164,12 @@ ftl_status_e ftl_async_read_page(fc_cmd_s **out_cmd, DWORD pba, const ftl_page_c
         return FTL_AGAIN; /* 命令池空 = 瞬态背压 */
     }
 
-    if (pba_to_cmd(cmd, pba) != FTL_OK)
+    const ftl_status_e st = pba_to_cmd(cmd, pba);
+
+    if (st != FTL_OK)
     {
         fc_command_release(cmd->cmd_id);
-        return FTL_ERROR;
+        return st; /* FTL_AGAIN（desc/buffer 池空，瞬态）/ FTL_ERROR */
     }
 
     *out_cmd = cmd;
@@ -1019,7 +1185,8 @@ ftl_status_e ftl_async_read_page(fc_cmd_s **out_cmd, DWORD pba, const ftl_page_c
  * @param lease   已持有的命令租约
  * @param pba     目标页 PBA
  * @param cfg     页配置
- * @return FTL_OK；FTL_ERROR 地址/建链失败
+ * @return FTL_OK；FTL_AGAIN（desc/buffer 池空，瞬态）/ FTL_ERROR 地址/建链失败
+ *         （失败时命令仍归 lease）
  */
 ftl_status_e ftl_async_read_page_leased(fc_cmd_s **out_cmd, ftl_cmd_lease_s *lease, DWORD pba, const ftl_page_cfg_s *cfg)
 {
@@ -1045,11 +1212,11 @@ ftl_status_e ftl_async_read_page_leased(fc_cmd_s **out_cmd, ftl_cmd_lease_s *lea
 
     const ftl_status_e st = pba_to_cmd(cmd, pba);
 
-    (void)ftl_cmd_class_set(saved);
+    SSD_DISCARD(ftl_cmd_class_set(saved));
 
     if (st != FTL_OK)
     {
-        return FTL_ERROR;
+        return st; /* FTL_AGAIN（desc/buffer 池空，瞬态）/ FTL_ERROR；lease 仍归调用者 */
     }
 
     *out_cmd = ftl_cmd_lease_take(lease);
@@ -1127,10 +1294,10 @@ ftl_status_e ftl_sync_submit_wait(fc_cmd_s *cmd, fc_cmd_status_s *status_out, DW
     DWORD max_wait = (timeout_us > 0U) ? timeout_us : 10000U;
 
     // 上限 clamp：debug 停在现场，release 也必须有确定行为（不得静默截断成更短的等待）。
-    ASSERT(max_wait <= (DWORD)UINT16_MAX);
-    if (max_wait > (DWORD)UINT16_MAX)
+    ASSERT(max_wait <= UINT16_MAX);
+    if (max_wait > UINT16_MAX)
     {
-        max_wait = (DWORD)UINT16_MAX;
+        max_wait = UINT16_MAX;
     }
 
     *submitted = false;
@@ -1164,7 +1331,7 @@ ftl_status_e ftl_sync_submit_wait(fc_cmd_s *cmd, fc_cmd_status_s *status_out, DW
         // 这些调用期间主循环被占住，timer 任务不转。
         storage_wdg_kick();
 
-        (void)fc_service();
+        SSD_DISCARD(fc_service());
         ftl_op_drain();
 
         if (waiter.done)

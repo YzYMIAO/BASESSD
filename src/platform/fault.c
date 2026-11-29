@@ -19,6 +19,7 @@
 
 #include "crash.h"
 #include "log.h"
+#include "ssd_types.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -470,5 +471,5 @@ void fault_report_boot(void)
 
 __attribute__((weak)) void fault_hook(const fault_ctx_s *ctx)
 {
-    (void)ctx;
+    SSD_DISCARD(ctx);
 }

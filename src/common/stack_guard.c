@@ -149,7 +149,7 @@ void stack_guard_check(void)
         if ((g_alarm & STACK_GUARD_ALARM_MSP) == 0U)
         {
             g_alarm |= STACK_GUARD_ALARM_MSP;
-            LOGE("[STK ] MSP out of range: %08lx (valid [%08lx,%08lx))\r\n", msp, g_paint_lo, (unsigned long)(uintptr_t)&_estack);
+            LOGE("[STK ] MSP out of range: %08lx (valid [%08lx,%p))\r\n", msp, g_paint_lo, (void *)&_estack);
         }
         return;
     }
@@ -195,7 +195,7 @@ void stack_guard_report(void)
         return;
     }
 
-    LOGI("[STK ] paint=[%08lx,%08lx) size=%lu B  dtcm_bottom=%08lx\r\n", g_paint_lo, g_paint_hi, (g_paint_hi - g_paint_lo), (unsigned long)(uintptr_t)&end);
+    LOGI("[STK ] paint=[%08lx,%08lx) size=%lu B  dtcm_bottom=%p\r\n", g_paint_lo, g_paint_hi, (g_paint_hi - g_paint_lo), (void *)&end);
     LOGI("[STK ] boot_msp=%08lx now_msp=%08lx peak=%lu B low=%08lx headroom=%lu B\r\n", g_boot_msp, msp, (g_paint_hi - g_low_mark), g_low_mark, (g_low_mark - g_paint_lo));
     LOGI("[STK ] alarm=0x%lx hits=%lu %s%s\r\n", g_alarm, g_alarm_hits, ((g_alarm & STACK_GUARD_ALARM_OVERFLOW) != 0U) ? "OVERFLOW " : "", ((g_alarm & STACK_GUARD_ALARM_MSP) != 0U) ? "MSP " : "");
 }

@@ -17,6 +17,7 @@
 #include "crc.h"
 
 #include "assertion.h"
+#include "bit_ops.h"
 
 #include <stddef.h>
 
@@ -70,10 +71,7 @@ static DWORD crc_iso_sw_compute(const BYTE *bytes, size_t size)
 
     while ((size - index) >= 4U)
     {
-        const DWORD word = (DWORD)bytes[index] |
-                           ((DWORD)bytes[index + 1U] << 8U) |
-                           ((DWORD)bytes[index + 2U] << 16U) |
-                           ((DWORD)bytes[index + 3U] << 24U);
+        const DWORD word = get_unaligned_le32(&bytes[index]);
 
         crc ^= word;
         crc = s_crc_iso_table[3][crc & 0xFFU] ^

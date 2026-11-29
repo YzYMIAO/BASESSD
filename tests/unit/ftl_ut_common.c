@@ -25,6 +25,7 @@
 #include "platform.h"
 #include "power_failure_recovery.h"
 #include "ssd_compiler.h"
+#include "ssd_types.h"
 #include "timer.h"
 #include "wbuf.h"
 
@@ -60,14 +61,14 @@ static void ftl_ut_trace_emit(BOOL force, MunitLogLevel level, const char *tag, 
 
     if (!s_ev_line_started)
     {
-        (void)fputc('\n', MUNIT_OUTPUT_FILE);
+        SSD_DISCARD(fputc('\n', MUNIT_OUTPUT_FILE));
         s_ev_line_started = 1;
     }
 
-    (void)fputs(tag, MUNIT_OUTPUT_FILE);
-    (void)vfprintf(MUNIT_OUTPUT_FILE, format, ap);
-    (void)fputc('\n', MUNIT_OUTPUT_FILE);
-    (void)fflush(MUNIT_OUTPUT_FILE);
+    SSD_DISCARD(fputs(tag, MUNIT_OUTPUT_FILE));
+    SSD_DISCARD(vfprintf(MUNIT_OUTPUT_FILE, format, ap));
+    SSD_DISCARD(fputc('\n', MUNIT_OUTPUT_FILE));
+    SSD_DISCARD(fflush(MUNIT_OUTPUT_FILE));
 }
 
 void ftl_ut_trace_summary(const char *format, ...)
@@ -210,7 +211,7 @@ void ftl_ut_clock_restore(void)
 {
     if (s_saved_ops != NULL)
     {
-        (void)ssd_platform_register(s_saved_ops);
+        SSD_DISCARD(ssd_platform_register(s_saved_ops));
         s_saved_ops = NULL;
     }
 }
@@ -236,7 +237,7 @@ DWORD ftl_ut_lba_base(void)
     const DWORD max = ssd_controller_host_lba_max(&g_ctrl);
 
     munit_assert_uint32(max, >, FTL_UT_LBA_WINDOW);
-    return (DWORD)((max - FTL_UT_LBA_WINDOW) & ~(FTL_LBA_PER_PAIR - 1U));
+    return ((max - FTL_UT_LBA_WINDOW) & ~(FTL_LBA_PER_PAIR - 1U));
 }
 
 static volatile BYTE         s_io_done;
@@ -326,13 +327,13 @@ void ftl_ut_quiesce(ftl_ctx_s *ftl)
                  * 无限 begin/step。md/CP 的等锁不在这里处理——它们由本循环的
                  * cp_handle/md_handle + 5 s 超时诊断负责。 */
                 munit_errorf("quiesce: dirty not cleared after %lu flush attempts (cmt_dirty=%lu)",
-                             (unsigned long)flush_starts,
-                             (unsigned long)ftl->cache->stats.cmt_dirty);
+                             flush_starts,
+                             ftl->cache->stats.cmt_dirty);
             }
         }
         if (ftl->flush.active != false)
         {
-            (void)ftl_flush_step(ftl);
+            SSD_DISCARD(ftl_flush_step(ftl));
         }
 
         memset(&rs, 0, sizeof(rs));
@@ -353,8 +354,8 @@ void ftl_ut_quiesce(ftl_ctx_s *ftl)
             /* 不是单一 dirty 条件时，把 CP/md/命令池/目录检查点 owner 一次打全：
              * 用于区分「CP 等镜像写完成」「md 等 CP 的目录检查点锁」等停摆。 */
             munit_errorf("quiesce timeout %lums: cmt_dirty=%lu cp=%d/%d wait=%d md=%d op_req=%hu pool=%hu/%hu/%hu dir_ckpt busy=%d owner=%hhu",
-                         (unsigned long)waited,
-                         (unsigned long)ftl->cache->stats.cmt_dirty,
+                         waited,
+                         ftl->cache->stats.cmt_dirty,
                          (int)ftl->cp_handle->active,
                          (int)ftl->cp_handle->phase,
                          (int)ftl->cp_handle->waiting,
@@ -472,7 +473,7 @@ void ftl_ut_media_format(void)
     trigger.kind = WBUF_TRIGGER_RESET;
 
     ftl->flags.bg_suspend = 1U;
-    (void)wb_handle(ftl->wbuf, &trigger, &status);
+    SSD_DISCARD(wb_handle(ftl->wbuf, &trigger, &status));
 
     munit_assert_int(pfr_media_format(ftl, 0), ==, FTL_OK);
 
@@ -676,8 +677,8 @@ static BOOL s_pure_bg_saved;
 
 void *ftl_ut_pure_setup(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ut_topology_init();
 
@@ -699,7 +700,7 @@ void *ftl_ut_pure_setup(const MunitParameter params[], void *data)
 
 void ftl_ut_pure_teardown(void *fixture)
 {
-    (void)fixture;
+    SSD_DISCARD(fixture);
 
     ftl_ctx_s *ftl = ftl_ut_live();
 

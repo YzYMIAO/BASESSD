@@ -144,6 +144,10 @@ typedef struct FTL_IO_REQUEST_S
     volatile ssd_status_e *status_out;      /* 非 NULL 时组完成后写入 SSD_STATUS_OK/IO_ERROR */
     pending_cb_fn_t        on_complete;     /* 组完成后回调（可选，Controller 子请求聚合） */
     void                  *on_complete_ctx; /* 回调上下文（ssd_req_s*） */
+    /* 读页就绪（可选）：某个读 subop 的数据已拷进 buffer 后调用一次。
+     * lba/count = 该 subop 的全局 LBA 与 LBA 数；失败不在此回调（由组完成报）。 */
+    void (*read_ready)(void *ctx, QWORD lba, DWORD count);
+    void *read_ready_ctx;
 } ftl_io_req_s;
 
 #endif /* FTL_TYPE_H */

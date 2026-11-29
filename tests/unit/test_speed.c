@@ -2,15 +2,18 @@
  * test_speed.c — 板端速度测试（FC 裸块 / FTL host API）
  *
  * 两条用例：
- *   /bench/speed/fc_nand_rw —— FC 公共接口异步读写 100 个块（两档：normal/cache）
+ *   /bench/speed/fc_nand_rw —— FC 公共接口异步读写 100 个块
+ *                              （normal/cache × mdma，共 2 组）
  *   /bench/speed/ftl_rw     —— FTL host API 读写 100 gblock（两档：normal/cache）
+ *
+ * path 固定 mdma；PIO 数据路径已删除，不再做同镜像 A/B。
  *
  * 计时口径：
  *   · FC：每块用 SysTick µs 计时后累加（`delay_time_now_us` / `delay_time_since_us`）；
  *     擦除单独统计，不计入写速度。
  *   · FTL：用 platform_now_ms()（1 ms）计整个 phase；format / flush 单列，不计入 KB/s。
  *
- * 输出：**每个读写用例的速度结果行**（`SPEED fc mode=…` / `SPEED ftl chunk=…`）
+ * 输出：**每个读写用例的速度结果行**（`SPEED fc mode=… path=…` / `SPEED ftl chunk=…`）
  * 走 `test_result()` / `ftl_ut_result()` —— 不受 `--log-visible` 限制，默认档也打印
  * （速度是"结果"而不是诊断）。其余诊断（`SPEED err#n …` 等）仍在 `--log-visible info`
  * 下才打印 ⇒ 排查失败仍要带 `--log-visible info` 重跑。
@@ -92,6 +95,7 @@ static DWORD spd_clock_elapsed_us(const spd_clock_s *clock)
  * ══════════════════════════════════════════════════════════════════════ */
 
 #    include "bst.h"
+#    include "dma.h"
 #    include "fc_interface.h"
 #    include "fc_test_common.h"
 #    include "ftl_config.h"
@@ -101,12 +105,12 @@ static DWORD spd_clock_elapsed_us(const spd_clock_s *clock)
 #        include "ftl_ut_common.h" /* ftl_ut_quiesce：全量 `test` 的速度测量前隔离 */
 #    endif
 
-#    define SPD_FC_BLOCKS      100U
+#    define SPD_FC_BLOCKS      100U                    /* 100 个块对 × 2 组（normal/cache），覆盖更稳定的写读窗口 */
 #    define SPD_FC_BLOCK_START (BLOCKS_PER_PLANE / 2U) /* 用户要求：BLOCK_NUM/2 起步 */
 #    define SPD_FC_REAP_MAX    16U
 #    define SPD_FC_REAP_EVERY  8U
 #    define SPD_FC_DRAIN_GUARD 20000U
-#    define SPD_FC_BYTES       ((DWORD)(SPD_FC_BLOCKS * PAGES_PER_BLOCK * PLANE_NUM * PAGE_MAIN_SIZE))
+#    define SPD_FC_BYTES       (SPD_FC_BLOCKS * PAGES_PER_BLOCK * PLANE_NUM * PAGE_MAIN_SIZE)
 
 typedef enum SPD_FC_MODE_E
 {
@@ -309,7 +313,7 @@ static WORD spd_fc_reap(DWORD *errors, fc_resource_stats_s *peak)
     fc_cmd_status_s buf[SPD_FC_REAP_MAX];
     WORD            n = 0U;
 
-    (void)fc_poll_completions(buf, SPD_FC_REAP_MAX, &n);
+    SSD_DISCARD(fc_poll_completions(buf, SPD_FC_REAP_MAX, &n));
 
     for (WORD i = 0U; i < n; i++)
     {
@@ -348,8 +352,8 @@ static BOOL spd_fc_drain(DWORD *errors, fc_resource_stats_s *peak)
 
     while (s_fc_inflight != 0U)
     {
-        (void)fc_service();
-        (void)spd_fc_reap(errors, peak);
+        SSD_DISCARD(fc_service());
+        SSD_DISCARD(spd_fc_reap(errors, peak));
 
         if (++guard > SPD_FC_DRAIN_GUARD)
         {
@@ -393,8 +397,8 @@ static BOOL spd_fc_run_phase(spd_fc_mode_e mode, BOOL write, const WORD blocks[S
 
                     if (slot == NULL)
                     {
-                        (void)fc_service();
-                        (void)spd_fc_reap(errors, peak);
+                        SSD_DISCARD(fc_service());
+                        SSD_DISCARD(spd_fc_reap(errors, peak));
                         if (++guard > SPD_FC_DRAIN_GUARD)
                         {
                             (*errors)++;
@@ -421,8 +425,8 @@ static BOOL spd_fc_run_phase(spd_fc_mode_e mode, BOOL write, const WORD blocks[S
 
                             if (since_reap >= SPD_FC_REAP_EVERY)
                             {
-                                (void)fc_service();
-                                (void)spd_fc_reap(errors, peak);
+                                SSD_DISCARD(fc_service());
+                                SSD_DISCARD(spd_fc_reap(errors, peak));
                                 since_reap = 0U;
                             }
                             break; /* 本页已提交 */
@@ -430,8 +434,8 @@ static BOOL spd_fc_run_phase(spd_fc_mode_e mode, BOOL write, const WORD blocks[S
                         fc_command_release(cmd->cmd_id);
                     }
 
-                    (void)fc_service();
-                    (void)spd_fc_reap(errors, peak);
+                    SSD_DISCARD(fc_service());
+                    SSD_DISCARD(spd_fc_reap(errors, peak));
                     if (++guard > SPD_FC_DRAIN_GUARD)
                     {
                         (*errors)++;
@@ -586,7 +590,7 @@ static void spd_fc_speed_teardown(void *fixture)
 
 static MunitResult test_fc_speed_mp(const MunitParameter params[], void *data)
 {
-    (void)data;
+    SSD_DISCARD(data);
 
     const char *mode_s = munit_parameters_get(params, "mode");
 
@@ -596,6 +600,19 @@ static MunitResult test_fc_speed_mp(const MunitParameter params[], void *data)
     }
 
     const spd_fc_mode_e mode = (strcmp(mode_s, "cache") == 0) ? SPD_FC_MODE_CACHE : SPD_FC_MODE_NORMAL;
+
+    /* path 固定 mdma：PIO 数据路径已删除；保留 path 参数只为结果行兼容。 */
+    const char *path_s = munit_parameters_get(params, "path");
+
+    if ((path_s == NULL) || (strcmp(path_s, "mdma") != 0))
+    {
+        munit_errorf("unknown data path '%s'", (path_s != NULL) ? path_s : "(null)");
+    }
+
+    if (dma_nand_pool_init() != FUNC_STATUS_SUCCESS)
+    {
+        munit_error("mdma channel pool init failed");
+    }
 
     test_trace_begin();
 
@@ -618,14 +635,14 @@ static MunitResult test_fc_speed_mp(const MunitParameter params[], void *data)
     spd_fc_erase_blocks(blocks, &erase_us, &errors);
     if (!spd_fc_run_phase(mode, true, blocks, &wr_us, &errors, &peak))
     {
-        (void)spd_fc_drain(&errors, &peak);
+        SSD_DISCARD(spd_fc_drain(&errors, &peak));
         munit_errorf("fc speed write phase did not drain (errors=%lu)", errors);
     }
     spd_fc_assert_pools_empty();
 
     if (!spd_fc_run_phase(mode, false, blocks, &rd_us, &errors, &peak))
     {
-        (void)spd_fc_drain(&errors, &peak);
+        SSD_DISCARD(spd_fc_drain(&errors, &peak));
         munit_errorf("fc speed read phase did not drain (errors=%lu)", errors);
     }
     spd_fc_assert_pools_empty();
@@ -636,9 +653,9 @@ static MunitResult test_fc_speed_mp(const MunitParameter params[], void *data)
 
     /* 结果行**只留速度**（默认档可见）；原始计时 / 数据量 / 校验计数属于诊断，
      * 放到 gated 的 summary/detail 行（`--log-visible info/debug` 才打印）。 */
-    test_result("SPEED fc mode=%s  WR=%lu KB/s  RD=%lu KB/s", mode_s, wr_kbps, rd_kbps);
-    test_trace_summary("SPEED fc mode=%s detail: blocks=%u bytes=%lu wr_ms=%lu rd_ms=%lu erase_ms=%lu err=%lu", mode_s, SPD_FC_BLOCKS, bytes, wr_us / 1000U, rd_us / 1000U, erase_us / 1000U, errors);
-    test_trace_detail("SPEED fc mode=%s peak cmd/desc/buf=%hu/%hu/%hu sq/cq=%hu/%hu config=crc+random+bch", mode_s, peak.command_used, peak.descriptor_used, peak.buffer_used, peak.sq_used, peak.cq_used);
+    test_result("SPEED fc mode=%s path=%s  WR=%lu KB/s  RD=%lu KB/s", mode_s, path_s, wr_kbps, rd_kbps);
+    test_trace_summary("SPEED fc mode=%s path=%s detail: blocks=%u bytes=%lu wr_ms=%lu rd_ms=%lu erase_ms=%lu err=%lu", mode_s, path_s, SPD_FC_BLOCKS, bytes, wr_us / 1000U, rd_us / 1000U, erase_us / 1000U, errors);
+    test_trace_detail("SPEED fc mode=%s path=%s peak cmd/desc/buf=%hu/%hu/%hu sq/cq=%hu/%hu config=crc+random+bch", mode_s, path_s, peak.command_used, peak.descriptor_used, peak.buffer_used, peak.sq_used, peak.cq_used);
     test_trace_summary("SPEED fc: raw per-plane blocks %hu.. destroyed — run format + POR after FC-only runs", blocks[0]);
 
     munit_assert_uint32(errors, ==, 0U);
@@ -646,9 +663,11 @@ static MunitResult test_fc_speed_mp(const MunitParameter params[], void *data)
 }
 
 static const char        *s_fc_speed_modes[]  = {"normal", "cache", NULL};
+static const char        *s_fc_speed_paths[]  = {"mdma", NULL};
 static MunitParameterEnum s_fc_speed_params[] = {
-    {(char *)"mode", s_fc_speed_modes},
-    {          NULL,             NULL}
+    {"mode", s_fc_speed_modes},
+    {"path", s_fc_speed_paths},
+    {  NULL,             NULL}
 };
 
 #endif /* UT_FC_ENABLE */
@@ -669,7 +688,7 @@ static MunitParameterEnum s_fc_speed_params[] = {
 #    define SPD_FTL_BLOCKS           100U
 #    define SPD_FTL_LBAS_PER_BLOCK   512U /* 1 gblock = 2 plane × 64 page × 4 CW × 512 B */
 #    define SPD_FTL_LBAS             (SPD_FTL_BLOCKS * SPD_FTL_LBAS_PER_BLOCK)
-#    define SPD_FTL_BYTES            ((DWORD)(SPD_FTL_LBAS * FTL_IU_BYTES))
+#    define SPD_FTL_BYTES            (SPD_FTL_LBAS * FTL_IU_BYTES)
 #    define SPD_FTL_SLOTS            4U
 #    define SPD_FTL_CHUNK_MAX        32U
 #    define SPD_FTL_PHASE_TIMEOUT_MS 30000U
@@ -699,11 +718,10 @@ typedef struct
     DWORD rd_fallbacks;
 } spd_ftl_cache_s;
 
-/* 4 个 slot 共享 16 KiB 竞技场：normal 档每个 slot 4 KiB（chunk=8 LBA），
- * cache 档只有 slot 0 能装下 16 KiB（chunk=32 LBA）⇒ 写深度自然为 1。
- * 放 SRAM4：AXI .bss 已满、SRAM12 被生产/测试表占满。 */
+/* 4 个 slot 共享 16 KiB 竞技场：chunk × depth ≤ 16 KiB ⇒ depth 4/2/1。
+ * 放 SRAM4；整块 32B 对齐，保证每个 slot 的 DMA 源也按 cache line 对齐。 */
 #    define SPD_FTL_ARENA_BYTES (16U * 1024U)
-static BYTE          s_ftl_arena[SPD_FTL_ARENA_BYTES] SRAM4_DATA;
+static BYTE          s_ftl_arena[SPD_FTL_ARENA_BYTES] SRAM4_DATA __attribute__((aligned(32)));
 static spd_ftl_req_s s_ftl_req[SPD_FTL_SLOTS];
 static BOOL          s_ftl_formatted;
 /* 每次 `test` 由 munit seed 选一个 8 对齐起点；固定 0..51199 会反复压在
@@ -807,7 +825,8 @@ static void spd_ftl_slots_reset(void)
     memset(s_ftl_req, 0, sizeof(s_ftl_req));
 }
 
-static spd_ftl_req_s *spd_ftl_slot_alloc(BYTE chunk, BYTE *out_index)
+/* 按 chunk 切竞技场：slot i 的缓冲 = arena + i*chunk*512，整块 32B 对齐。 */
+static spd_ftl_req_s *spd_ftl_slot_alloc(DWORD chunk)
 {
     const DWORD need = chunk * FTL_IU_BYTES;
 
@@ -815,13 +834,12 @@ static spd_ftl_req_s *spd_ftl_slot_alloc(BYTE chunk, BYTE *out_index)
     {
         const DWORD offset = i * need;
 
-        if ((!s_ftl_req[i].used) && ((offset + need) <= SPD_FTL_ARENA_BYTES))
+        if ((s_ftl_req[i].used == false) && ((offset + need) <= SPD_FTL_ARENA_BYTES))
         {
             s_ftl_req[i].used   = true;
             s_ftl_req[i].done   = 0U;
             s_ftl_req[i].status = SSD_STATUS_IO_ERROR;
             s_ftl_req[i].buf    = &s_ftl_arena[offset];
-            *out_index          = i;
             return &s_ftl_req[i];
         }
     }
@@ -846,7 +864,7 @@ static ftl_status_e spd_ftl_submit(ftl_ctx_s *ftl, spd_ftl_req_s *slot, DWORD lb
 
     if (status != FTL_OK)
     {
-        slot->used = false;
+        slot->used = false; /* 未受理：立即释放槽，避免无主 buffer 占住 depth */
     }
     return status;
 }
@@ -936,14 +954,33 @@ static void spd_ftl_dump(const ftl_ctx_s *ftl, const char *why)
     }
 }
 
+/* 与生产主循环一致：timer 补 credit，推进 CP/MIG；单请求 wait 与 phase 共用。 */
+static void spd_ftl_service(ftl_ctx_s *ftl)
+{
+    timer_scheduler_poll();
+    ftl_service_pump();
+    ftl_service(ftl);
+
+    if (ftl->cp_handle->active != 0U)
+    {
+        const cp_trigger_s trigger = ftl_cp_trigger_build(ftl, CP_REASON_ADVANCE, 0);
+
+        cp_handle(ftl->cp_handle, &trigger);
+    }
+    if (ftl->mig_handle->job.active != 0U)
+    {
+        mig_handle(ftl->mig_handle, BG_LEVEL_IDLE);
+    }
+}
+
 /* 一个读写 phase：按 chunk 拆分、最多 depth 个请求在飞；完成后立即校验并回收 slot。
- * 时间含图案 fill / 校验 CPU（全量 25 MiB 比较，量级远小于 NAND）。 */
+ * 时间含图案 fill / 校验 CPU。depth 由槽竞技场推导（8→4 / 16→2 / 32→1）。 */
 static BOOL spd_ftl_phase(ftl_ctx_s *ftl, BOOL write, DWORD chunk, BYTE depth, DWORD *ms_out, DWORD *errors)
 {
-    DWORD next     = 0U;
-    BYTE  inflight = 0U;
-    DWORD t0       = platform_now_ms();
-    DWORD guard    = 0U;
+    DWORD       next     = 0U;
+    BYTE        inflight = 0U;
+    DWORD       guard    = 0U;
+    const DWORD t0       = platform_now_ms();
 
     spd_ftl_slots_reset();
     s_spd_err_prints = 0U;
@@ -952,25 +989,25 @@ static BOOL spd_ftl_phase(ftl_ctx_s *ftl, BOOL write, DWORD chunk, BYTE depth, D
     {
         while ((inflight < depth) && (next < SPD_FTL_LBAS))
         {
-            BYTE           index = 0U;
-            spd_ftl_req_s *slot  = spd_ftl_slot_alloc(chunk, &index);
+            spd_ftl_req_s *slot = spd_ftl_slot_alloc(chunk);
 
             if (slot == NULL)
             {
                 break;
             }
 
+            const DWORD lba = s_spd_ftl_lba_base + next;
+
             if (write)
             {
-                spd_ftl_fill(s_spd_ftl_lba_base + next, slot->buf, chunk);
+                spd_ftl_fill(lba, slot->buf, chunk);
             }
-            const ftl_status_e st = spd_ftl_submit(ftl, slot, s_spd_ftl_lba_base + next, chunk, write);
+
+            const ftl_status_e st = spd_ftl_submit(ftl, slot, lba, chunk, write);
 
             if (st == FTL_AGAIN)
             {
-                // host admission / 组槽 / 池瞬态背压：本轮到此为止，service 后重试。
-                // 不能当成写错误（生产 HIL 同样 WAIT_GATE 后重试）。
-                break;
+                break; /* slot 已由 submit 释放；service 后重试 */
             }
             if (st != FTL_OK)
             {
@@ -983,39 +1020,25 @@ static BOOL spd_ftl_phase(ftl_ctx_s *ftl, BOOL write, DWORD chunk, BYTE depth, D
             inflight++;
         }
 
-        /* 与生产主循环一致：timer 表补 sched bg credit，否则长写序列在
-         * credit 耗尽后 group 不再被补发（chunk=32 曾出现 fill_delta 有值、pop=0）。 */
-        timer_scheduler_poll();
-        ftl_service_pump();
-        ftl_service(ftl);
-
-        /* CP/MIG 在飞时显式推进：speed 循环不能只等 sched 后台策略；否则 CP active
-         * 会占住 FC 资源，host 写组停在 pending（chunk=32 诊断 cp=1/0）。 */
-        if (ftl->cp_handle->active != 0U)
-        {
-            const cp_trigger_s trigger = ftl_cp_trigger_build(ftl, CP_REASON_ADVANCE, 0);
-
-            cp_handle(ftl->cp_handle, &trigger);
-        }
-        if (ftl->mig_handle->job.active != 0U)
-        {
-            mig_handle(ftl->mig_handle, BG_LEVEL_IDLE);
-        }
+        spd_ftl_service(ftl);
 
         for (BYTE i = 0U; i < SPD_FTL_SLOTS; i++)
         {
             spd_ftl_req_s *slot = &s_ftl_req[i];
 
-            if ((!slot->used) || (slot->done == 0U))
+            if ((slot->used == false) || (slot->done == 0U))
             {
                 continue;
             }
+
+            slot->used = false;
+
             if (slot->status != SSD_STATUS_OK)
             {
                 (*errors)++;
                 spd_ftl_note_status_error(write, chunk, slot);
             }
-            else if (!write)
+            else if (write == false)
             {
                 const DWORD offset = spd_ftl_first_mismatch(slot->lba, slot->buf, slot->count);
 
@@ -1025,7 +1048,7 @@ static BOOL spd_ftl_phase(ftl_ctx_s *ftl, BOOL write, DWORD chunk, BYTE depth, D
                     spd_ftl_note_data_error(write, chunk, slot, offset);
                 }
             }
-            slot->used = false;
+
             if (inflight != 0U)
             {
                 inflight--;
@@ -1034,37 +1057,13 @@ static BOOL spd_ftl_phase(ftl_ctx_s *ftl, BOOL write, DWORD chunk, BYTE depth, D
 
         if ((platform_now_ms() - t0) > SPD_FTL_PHASE_TIMEOUT_MS)
         {
-            ftl_ut_trace_summary("SPEED phase timeout: wr=%d chunk=%lu next=%lu inflight=%hhu errors=%lu free=%hu bad=%hu closed=%hu wb_idle=%d bg=%d seq=%hhu/%hhu cache=%hhu/%hhu pend(s/g)=%hu/%hu cp=%d/%d mig=%d/%d jrn=%lu/%hhu/%d/%d pend_j=%d",
-                                 write,
-                                 chunk,
-                                 next,
-                                 inflight,
-                                 *errors,
-                                 ftl->alloc.free_count,
-                                 ftl->alloc.bad_count,
-                                 ftl->alloc.closed_sb_count,
-                                 wb_is_idle(ftl->wbuf),
-                                 ftl->flags.bg_suspend,
-                                 ftl->cache_stream.seq.write.count,
-                                 ftl->cache_stream.seq.write_inflight,
-                                 ftl->cache->inflight.load,
-                                 ftl->cache->inflight.flush,
-                                 pend_slot_count(&ftl->pending),
-                                 pend_group_count(&ftl->pending),
-                                 ftl->cp_handle->active,
-                                 ftl->cp_handle->waiting,
-                                 ftl->mig_handle->job.active,
-                                 ftl->mig_handle->job.waiting,
-                                 jrn_sequence_get(ftl->journal),
-                                 jrn_watermark_get(ftl->journal),
-                                 jrn_is_emergency(ftl->journal),
-                                 jrn_is_idle(ftl->journal),
-                                 jrn_has_pending_entries(ftl->journal));
+            ftl_ut_trace_summary("SPEED phase timeout: wr=%d chunk=%lu next=%lu inflight=%hhu errors=%lu", write, chunk, next, inflight, *errors);
             spd_ftl_dump(ftl, "phase");
             (*errors)++;
             *ms_out = platform_now_ms() - t0;
             return false;
         }
+
         if (++guard > SPD_FTL_GUARD)
         {
             (*errors)++;
@@ -1166,8 +1165,8 @@ static BOOL spd_ftl_wait_idle(ftl_ctx_s *ftl)
 
 static void *spd_ftl_setup(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ut_topology_init();
 
@@ -1189,7 +1188,7 @@ static void *spd_ftl_setup(const MunitParameter params[], void *data)
 
 static void spd_ftl_teardown(void *fixture)
 {
-    (void)fixture;
+    SSD_DISCARD(fixture);
 
     ftl_ut_assert_clean(ftl_ut_live());
 }
@@ -1273,7 +1272,7 @@ static void spd_ftl_diag_window(ftl_ctx_s *ftl, DWORD base)
  */
 static MunitResult test_ftl_speed_host(const MunitParameter params[], void *data)
 {
-    (void)data;
+    SSD_DISCARD(data);
 
     const char *chunk_s = munit_parameters_get(params, "chunk");
     DWORD       chunk   = 0U;
@@ -1461,8 +1460,8 @@ static MunitResult test_ftl_speed_host(const MunitParameter params[], void *data
 /* chunk = 每请求 LBA 数；深度由夹具的槽缓冲推导（8→4 / 16→2 / 32→1）。 */
 static const char        *s_ftl_speed_chunks[] = {"8", "16", "32", NULL};
 static MunitParameterEnum s_ftl_speed_params[] = {
-    {(char *)"chunk", s_ftl_speed_chunks},
-    {           NULL,               NULL}
+    {"chunk", s_ftl_speed_chunks},
+    {   NULL,               NULL}
 };
 
 #endif /* UT_FTL_ENABLE */
@@ -1478,11 +1477,11 @@ static MunitParameterEnum s_ftl_speed_params[] = {
  * 受 FC 测试留下的介质状态影响。先跑 FTL（自己会 format），最后跑 FC。 */
 MunitTest g_speed_tests[] = {
 #    if defined(UT_FTL_ENABLE)
-    {    (char *)"ftl_rw", test_ftl_speed_host,      spd_ftl_setup,      spd_ftl_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, s_ftl_speed_params},
+    {    "ftl_rw", test_ftl_speed_host,      spd_ftl_setup,      spd_ftl_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, s_ftl_speed_params},
 #    endif
 #    if defined(UT_FC_ENABLE)
-    {(char *)"fc_nand_rw",    test_fc_speed_mp, spd_fc_speed_setup, spd_fc_speed_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,  s_fc_speed_params},
+    {"fc_nand_rw",    test_fc_speed_mp, spd_fc_speed_setup, spd_fc_speed_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,  s_fc_speed_params},
 #    endif
-    {                NULL,                NULL,               NULL,                  NULL,             MUNIT_TEST_OPTION_NONE,               NULL},
+    {        NULL,                NULL,               NULL,                  NULL,             MUNIT_TEST_OPTION_NONE,               NULL},
 };
 #endif

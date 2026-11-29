@@ -23,7 +23,9 @@
 #include "cache_batch.h"
 
 #include "assertion.h"
+#include "dma.h" /* dma_mem_copy_2d_*：异步页拷贝流水 */
 #include "fc_interface.h"
+#include "field_mask.h"
 #include "ftl.h"
 #include "ftl_fc_interface.h"
 #include "ftl_op.h"
@@ -31,6 +33,8 @@
 #include "l2p_cache.h"
 #include "migrate.h"
 #include "pending.h"
+#include "ssd_compiler.h" /* SSD_CODE_FAST：拷贝流水放 Flash */
+#include "ssd_types.h"
 #include "timer.h" /* platform_now_ms（后台让行超时） */
 #include "wbuf.h"
 
@@ -78,6 +82,7 @@ typedef struct CACHE_WRITE_BUILD_S
     BYTE      n_cmd;
     BYTE      n_alloc;
     BYTE      n_pend;
+    DWORD     copy_batch; /* 本窗口异步拷贝批次号（0 = 无） */
 } cache_write_build_s;
 
 /* ── batch ── */
@@ -97,7 +102,22 @@ static BOOL cache_batch_budget_is_sufficient(const ftl_ctx_s *ftl, DWORD n)
 {
     ASSERT(ftl != NULL);
 
-    return ftl_fc_host_budget_ok_n(n) && (((DWORD)pend_slot_count(&ftl->pending) + n) <= FTL_PENDING_MAX);
+    if (ftl_fc_host_budget_ok_n(n) == false)
+    {
+        return false;
+    }
+
+    const DWORD pend = pend_slot_count(&ftl->pending);
+
+    if (pend > FTL_PENDING_MAX)
+    {
+        return false;
+    }
+
+    const DWORD room    = FTL_PENDING_MAX - pend;
+    const BOOL  pend_ok = (n <= room);
+
+    return pend_ok;
 }
 
 /**
@@ -113,7 +133,9 @@ static BOOL cache_batch_budget_is_sufficient(const ftl_ctx_s *ftl, DWORD n)
  */
 static DWORD cache_batch_cmd_end(const pend_group_s *g, DWORD lba, DWORD remain)
 {
-    return lba + remain + g->cmd_remaining;
+    const DWORD end = lba + remain + g->cmd_remaining;
+
+    return end;
 }
 
 /* ── seq ── */
@@ -403,7 +425,7 @@ static DWORD cache_read_collect(const cache_read_req_s *req, DWORD pba[FTL_CACHE
     {
         const DWORD next_base = req->lba + (n_pairs * FTL_LBA_PER_PAIR);
 
-        if (((QWORD)next_base + FTL_LBA_PER_PAIR) > (QWORD)L2P_GLOBAL_LBA_MAX)
+        if ((next_base > L2P_GLOBAL_LBA_MAX) || (FTL_LBA_PER_PAIR > (L2P_GLOBAL_LBA_MAX - next_base)))
         {
             *run_ended = true; /* 键空间到头：本实例不会再有后续数据 */
         }
@@ -591,7 +613,9 @@ static ftl_cache_read_result_e cache_read_submit(const cache_read_req_s *req, DW
         req->ftl->cache_stream.read_fallbacks++;
 
         // 瞬态背压可重试；链契约违反等编程错误是永久失败（H38）。
-        return (submit_status == FTL_AGAIN) ? FTL_CACHE_READ_AGAIN : FTL_CACHE_READ_ERROR;
+        const ftl_cache_read_result_e result = (submit_status == FTL_AGAIN) ? FTL_CACHE_READ_AGAIN : FTL_CACHE_READ_ERROR;
+
+        return result;
     }
 
     *req->used = b.n_pairs * FTL_LBA_PER_PAIR;
@@ -711,7 +735,7 @@ ftl_cache_read_result_e ftl_cache_read_try(ftl_ctx_s *ftl, WORD gi, DWORD lba, v
             if ((next_region != FTL_LBA_INVALID) && ((QWORD)next_region < FTL_LBA_MAX) && lba_routes_to(next_region, ftl->topo))
             {
                 // 与写路径同口径的 best-effort 预取（边界 lookahead 会安全降级）。
-                (void)l2p_region_prefetch(ftl->cache, lba_to_global_region(next_region));
+                SSD_DISCARD(l2p_region_prefetch(ftl->cache, lba_to_global_region(next_region)));
             }
 
             if ((s0 == FTL_AGAIN) || (s1 == FTL_AGAIN))
@@ -784,7 +808,9 @@ ftl_cache_read_result_e ftl_cache_read_try(ftl_ctx_s *ftl, WORD gi, DWORD lba, v
             // ）。不放弃的话普通读会被门控永久挡回。
             ftl_cache_seq_release(ftl);
         }
-        return (defer == true) ? FTL_CACHE_READ_AGAIN : FTL_CACHE_READ_DECLINED;
+        const ftl_cache_read_result_e result = (defer != false) ? FTL_CACHE_READ_AGAIN : FTL_CACHE_READ_DECLINED;
+
+        return result;
     }
 
     const DWORD after        = lba + (collected * FTL_LBA_PER_PAIR);
@@ -809,7 +835,9 @@ ftl_cache_read_result_e ftl_cache_read_try(ftl_ctx_s *ftl, WORD gi, DWORD lba, v
     {
         ftl->cache_stream.read_fallbacks++;
         // 序列打开时不能回退普通读（会劈开设备序列）⇒ 重试等资源。
-        return (seq->active == true) ? FTL_CACHE_READ_AGAIN : FTL_CACHE_READ_DECLINED;
+        const ftl_cache_read_result_e result = (seq->active != false) ? FTL_CACHE_READ_AGAIN : FTL_CACHE_READ_DECLINED;
+
+        return result;
     }
 
     if (n < collected)
@@ -947,14 +975,237 @@ BOOL ftl_cache_demand_window_check(ftl_ctx_s *ftl)
 
 /* ── write ── */
 
+/* ── 异步页拷贝流水 ── */
+
+/**
+ * @brief 开一个新的拷贝批次
+ *
+ * @param ftl 实例
+ * @return 批次号（非 0；用于整窗失败取消）
+ */
+SSD_CODE_FAST DWORD cache_batch_copy_begin(ftl_ctx_s *ftl)
+{
+    ASSERT(ftl != NULL);
+
+    ftl_cache_stream_s *stream = &ftl->cache_stream;
+
+    stream->copy_batch_next++;
+    if (stream->copy_batch_next == 0U)
+    {
+        stream->copy_batch_next = 1U; /* 0 = 无批次 */
+    }
+    return stream->copy_batch_next;
+}
+
+/**
+ * @brief 把一页的拷贝排入异步流水
+ *
+ * @param ftl    实例
+ * @param batch  批次号
+ * @param cmd_id 该页命令
+ * @param ids    连续 FC buffer run
+ * @param src    host 页源
+ * @return true 已入队；false 队列满
+ */
+SSD_CODE_FAST BOOL cache_batch_copy_enqueue(ftl_ctx_s *ftl, DWORD batch, fc_cmd_id_t cmd_id, const fc_buf_id_t ids[], const void *src)
+{
+    ASSERT(ftl != NULL);
+    ASSERT(ids != NULL);
+    ASSERT(src != NULL);
+    ASSERT(batch != 0U);
+
+    ftl_cache_stream_s *stream = &ftl->cache_stream;
+
+    if (stream->copy_count >= FTL_CACHE_COPY_DEPTH)
+    {
+        return false;
+    }
+
+    const BYTE            idx = ((stream->copy_head + stream->copy_count) % FTL_CACHE_COPY_DEPTH);
+    ftl_cache_copy_job_s *job = &stream->copy_job[idx];
+
+    job->cmd_id = cmd_id;
+    job->src    = (const BYTE *)src;
+    job->batch  = batch;
+    for (BYTE i = 0U; i < FTL_LBA_PER_PAIR; i++)
+    {
+        job->ids[i] = ids[i];
+    }
+    stream->copy_count++;
+    return true;
+}
+
+/**
+ * @brief 把某批次的所有 job 从环里移除，并把命令标 ERROR（FC 按链尾失败结算）
+ *
+ * @param ftl   实例
+ * @param batch 批次号
+ * @note 调用前必须已清 `copy_inflight`（在飞的中止/完成由调用者处理）。
+ */
+static SSD_CODE_FAST void cache_batch_copy_fail_batch(ftl_ctx_s *ftl, DWORD batch)
+{
+    ftl_cache_stream_s *stream = &ftl->cache_stream;
+    BYTE                kept   = 0U;
+
+    for (BYTE k = 0U; k < stream->copy_count; k++)
+    {
+        const BYTE            idx = ((stream->copy_head + k) % FTL_CACHE_COPY_DEPTH);
+        ftl_cache_copy_job_s *job = &stream->copy_job[idx];
+
+        if (job->batch == batch)
+        {
+            fc_command_copy_state_set(job->cmd_id, FC_CMD_COPY_ERROR);
+            continue;
+        }
+
+        const BYTE dst = ((stream->copy_head + kept) % FTL_CACHE_COPY_DEPTH);
+
+        if (dst != idx)
+        {
+            stream->copy_job[dst] = *job;
+        }
+        kept++;
+    }
+    stream->copy_count = kept;
+}
+
+/**
+ * @brief 取消某批次的全部拷贝（在飞的中止），用于 build/submit 失败回滚
+ *
+ * @param ftl   实例
+ * @param batch 批次号
+ * @note 命令随后由调用者释放；本函数不改命令 copy_state。必须先于 buffer 释放调用。
+ */
+SSD_CODE_FAST void cache_batch_copy_cancel(ftl_ctx_s *ftl, DWORD batch)
+{
+    if ((ftl == NULL) || (batch == 0U))
+    {
+        return;
+    }
+
+    ftl_cache_stream_s *stream = &ftl->cache_stream;
+
+    if (stream->copy_inflight)
+    {
+        const ftl_cache_copy_job_s *job = &stream->copy_job[stream->copy_head];
+
+        if (job->batch == batch)
+        {
+            dma_mem_copy_2d_abort(ftl);
+            stream->copy_inflight = false;
+        }
+    }
+
+    /* 移除本批次剩余 job（不标 ERROR：命令正在被释放）。 */
+    BYTE kept = 0U;
+
+    for (BYTE k = 0U; k < stream->copy_count; k++)
+    {
+        const BYTE            idx = ((stream->copy_head + k) % FTL_CACHE_COPY_DEPTH);
+        ftl_cache_copy_job_s *job = &stream->copy_job[idx];
+
+        if (job->batch == batch)
+        {
+            continue;
+        }
+
+        const BYTE dst = ((stream->copy_head + kept) % FTL_CACHE_COPY_DEPTH);
+
+        if (dst != idx)
+        {
+            stream->copy_job[dst] = *job;
+        }
+        kept++;
+    }
+    stream->copy_count = kept;
+}
+
+/**
+ * @brief 推进异步拷贝：启动队头 / 处理完成与错误
+ *
+ * @param ftl 实例
+ * @note 由 ftl_service 每轮调用；拷贝完成 ⇒ 命令 copy_state=READY；失败 ⇒ 整批 ERROR。
+ */
+SSD_CODE_FAST void cache_batch_copy_step(ftl_ctx_s *ftl)
+{
+    ASSERT(ftl != NULL);
+
+    ftl_cache_stream_s *stream = &ftl->cache_stream;
+
+    if (stream->copy_inflight)
+    {
+        const DWORD now_ms = platform_now_ms();
+
+        if ((now_ms != 0U) && (stream->copy_start_ms != 0U) && ((now_ms - stream->copy_start_ms) > FTL_CACHE_COPY_TIMEOUT_MS))
+        {
+            /* DMA 挂死：中止并整批失败（不能让 host 写永远挂在这个 LUN 上）。 */
+            dma_mem_copy_2d_abort(ftl);
+            const DWORD batch = stream->copy_job[stream->copy_head].batch;
+
+            stream->copy_inflight = false;
+            cache_batch_copy_fail_batch(ftl, batch);
+            return;
+        }
+
+        const dma_nand_state_e st = dma_mem_copy_2d_state(ftl);
+
+        if ((st == DMA_NAND_STATE_BUSY) || (st == DMA_NAND_STATE_IDLE))
+        {
+            return; /* 在飞 / 结果已被消费 */
+        }
+
+        dma_mem_copy_2d_ack(ftl);
+
+        if (st == DMA_NAND_STATE_DONE)
+        {
+            const ftl_cache_copy_job_s *job = &stream->copy_job[stream->copy_head];
+
+            fc_command_copy_state_set(job->cmd_id, FC_CMD_COPY_READY);
+            stream->copy_inflight = false;
+            stream->copy_head     = ((stream->copy_head + 1U) % FTL_CACHE_COPY_DEPTH);
+            stream->copy_count--;
+        }
+        else
+        {
+            const DWORD batch = stream->copy_job[stream->copy_head].batch;
+
+            stream->copy_inflight = false;
+            cache_batch_copy_fail_batch(ftl, batch);
+        }
+    }
+
+    if ((stream->copy_inflight == false) && (stream->copy_count > 0U))
+    {
+        const ftl_cache_copy_job_s *job = &stream->copy_job[stream->copy_head];
+
+        if (dma_mem_copy_2d_busy() != false)
+        {
+            return; /* 另一实例的在飞拷贝：下轮再试 */
+        }
+
+        if (fc_buffer_start_page_copy(job->ids, job->src, FTL_LBA_PER_PAIR, ftl) != false)
+        {
+            stream->copy_inflight = true;
+            stream->copy_start_ms = platform_now_ms();
+        }
+        else
+        {
+            cache_batch_copy_fail_batch(ftl, job->batch);
+        }
+    }
+}
+
 /**
  * @brief 撤销尚未提交的写窗口：释放命令/pending + 归还已分配的页对。
  *
  * @param ftl 实例。
  * @param b   构建上下文（按 n_cmd / n_pend / n_alloc 逐项回收）。
  */
-static void cache_write_drop(ftl_ctx_s *ftl, cache_write_build_s *b)
+static SSD_CODE_FAST void cache_write_drop(ftl_ctx_s *ftl, cache_write_build_s *b)
 {
+    /* 先中止/移除本窗口的异步拷贝，再释放命令与 buffer（否则 DMA 可能写回已释放的槽）。 */
+    cache_batch_copy_cancel(ftl, b->copy_batch);
+
     for (BYTE i = 0U; i < b->n_cmd; i++)
     {
         if (b->cmds[i] != NULL)
@@ -999,6 +1250,8 @@ static ftl_status_e cache_write_build(ftl_ctx_s *ftl, WORD gi, DWORD lba, const 
         return FTL_AGAIN;
     }
 
+    b->copy_batch = cache_batch_copy_begin(ftl); /* 本窗口异步拷贝批次（失败整批取消） */
+
     for (BYTE j = 0U; j < n_pages; j++)
     {
         const ftl_status_e alc_st = alc_super_open_alloc_pair(&ftl->alloc, ALC_SUPER_ALLOC_HOT, b->pba[j]);
@@ -1013,7 +1266,9 @@ static ftl_status_e cache_write_build(ftl_ctx_s *ftl, WORD gi, DWORD lba, const 
             cache_write_drop(ftl, b);
             /* H38：永久失败（如 Closed 列表满）不能伪装成瞬态，否则 drain 会重试到 stall
              * 才报 IO_ERROR（板端 的次生现象）。 */
-            return (alc_st == FTL_AGAIN) ? FTL_AGAIN : FTL_ERROR;
+            const ftl_status_e result = (alc_st == FTL_AGAIN) ? FTL_AGAIN : FTL_ERROR;
+
+            return result;
         }
         b->n_alloc++;
 
@@ -1050,13 +1305,48 @@ static ftl_status_e cache_write_build(ftl_ctx_s *ftl, WORD gi, DWORD lba, const 
             role = PEND_CACHE_ROLE_INTERMEDIATE;
         }
 
-        const ftl_status_e st = ftl_async_write_pair_cmd(&b->cmds[j], b->pba[j], src, FTL_CACHE_FULL_CW, op, cfg);
+        /* 页级连续 buffer + 2D DMA（主流形态：host 线性页一次搬进控制器页缓冲）。
+         * 连续 run 不可得时退回 FC 自申请 + CPU 拷贝；DMA 失败时同命令退 CPU 拷贝。 */
+        fc_buf_id_t  ids[FTL_LBA_PER_PAIR];
+        fc_cmd_s    *cmd = NULL;
+        ftl_status_e st;
 
-        if (st != FTL_OK)
+        if (fc_buffer_alloc_run(ids, FTL_LBA_PER_PAIR) != false)
         {
-            cache_write_drop(ftl, b);
-            return st;
+            st = ftl_async_write_pair_cmd_with_buffers(&cmd, b->pba[j], ids, FTL_CACHE_FULL_CW, op, cfg);
+
+            if (st != FTL_OK)
+            {
+                fc_buffer_release_run(ids, FTL_LBA_PER_PAIR);
+                cache_write_drop(ftl, b);
+                return st;
+            }
+
+            if (cache_batch_copy_enqueue(ftl, b->copy_batch, cmd->cmd_id, ids, src) != false)
+            {
+                /* 异步拷贝：完成前 FC 不得 encode（copy_state=PENDING）。 */
+                fc_command_copy_state_set(cmd->cmd_id, FC_CMD_COPY_PENDING);
+            }
+            else if (ftl_cmd_write_data_cw(cmd, src, FTL_CACHE_FULL_CW, true) != FTL_OK)
+            {
+                /* 队列满回退 CPU 拷贝；失败则整条释放（命令链持有 buffer，一并归还 run）。 */
+                fc_command_release(cmd->cmd_id);
+                cache_write_drop(ftl, b);
+                return FTL_ERROR;
+            }
         }
+        else
+        {
+            st = ftl_async_write_pair_cmd(&cmd, b->pba[j], src, FTL_CACHE_FULL_CW, op, cfg);
+
+            if (st != FTL_OK)
+            {
+                cache_write_drop(ftl, b);
+                return st;
+            }
+        }
+
+        b->cmds[j] = cmd;
         b->n_cmd++;
 
         // 窗口只是一条更长序列的一段：断点末条 END，否则 MORE。
@@ -1073,7 +1363,7 @@ static ftl_status_e cache_write_build(ftl_ctx_s *ftl, WORD gi, DWORD lba, const 
         pending->owners      = ftl_group_bit(gi);
         pending->op          = PENDING_OP_WRITE_CACHE;
         pending->n_cw        = FTL_LBA_PER_PAIR;
-        pending->cw_bitmap   = (BYTE)((1U << FTL_LBA_PER_PAIR) - 1U);
+        pending->cw_bitmap   = SSD_FIELD_MASK(FTL_LBA_PER_PAIR);
         pending->lba         = page_lba;
         pending->buffer      = NULL;
         pending->new_pba     = b->pba[j][0];
@@ -1289,7 +1579,7 @@ ftl_cache_write_result_e ftl_cache_write_try(ftl_ctx_s *ftl, WORD gi, DWORD lba,
             // **best-effort 预取**（l2p_region_prefetch 自带节流：thrashing / 在飞上限 /
             // FC 预算；不踢脏行写回、不挤 host load）。失败时窗口末 lookahead 照常 END，
             // 下一次 START 再受益；只有当前 region 就绪才必须等。
-            (void)l2p_region_prefetch(ftl->cache, lba_to_global_region(next_region));
+            SSD_DISCARD(l2p_region_prefetch(ftl->cache, lba_to_global_region(next_region)));
         }
 
         if ((s0 == FTL_AGAIN) || (s1 == FTL_AGAIN))
@@ -1370,7 +1660,9 @@ ftl_cache_write_result_e ftl_cache_write_try(ftl_ctx_s *ftl, WORD gi, DWORD lba,
 
     if (cache_batch_budget_is_sufficient(ftl, n_pages) == false)
     {
-        return (starting == true) ? FTL_CACHE_WRITE_DECLINED : FTL_CACHE_WRITE_AGAIN;
+        const ftl_cache_write_result_e result = (starting != false) ? FTL_CACHE_WRITE_DECLINED : FTL_CACHE_WRITE_AGAIN;
+
+        return result;
     }
 
     // 断点：**Journal 顺序页写满** / D4 / 命令尾不足一个 pair（尾 1..7 LBA 只能走普通写，
@@ -1463,7 +1755,9 @@ ftl_cache_write_result_e ftl_cache_write_try(ftl_ctx_s *ftl, WORD gi, DWORD lba,
 
     if (st != FTL_OK)
     {
-        return (st == FTL_AGAIN) ? FTL_CACHE_WRITE_AGAIN : FTL_CACHE_WRITE_ERROR;
+        const ftl_cache_write_result_e result = (st == FTL_AGAIN) ? FTL_CACHE_WRITE_AGAIN : FTL_CACHE_WRITE_ERROR;
+
+        return result;
     }
 
     // 页在**完成**时进入「已编程页表」（ftl_cache_write_member_finish，早回执）——

@@ -97,7 +97,7 @@ BIN_DIR   := $(BUILD_DIR)/bin
 #   make tests UT=...                     → debug_ut.elf
 #   make tests BUILD_TYPE=release UT=...  → release_ut.elf
 # 两套产物可同时存在，launch 配置按路径锁定用途，不再依赖「最后一条构建」。
-TARGET   := $(BIN_DIR)/$(BUILD_TYPE)$(if $(FC_NAND_TEST_ENABLE),_ut)
+TARGET           := $(BIN_DIR)/$(BUILD_TYPE)$(if $(FC_NAND_TEST_ENABLE),_ut)
 
 
 # ----------------------------------------------------------------------------

@@ -26,6 +26,7 @@
 #include "nand_config.h"
 #include "nand_device.h"
 #include "nand_fmc.h"
+#include "ssd_types.h"
 
 #include <string.h>
 
@@ -380,10 +381,10 @@ static nand_result_e mt29f_set_timing(BYTE ch, BYTE ce, BYTE mode, DWORD fmc_hz)
     LOGI(LOG_TAG_NAND "FMC timing updated for Mode %u\r\n", mode);
     return NAND_RESULT_OK;
 #else
-    (void)ch;
-    (void)ce;
-    (void)mode;
-    (void)fmc_hz;
+    SSD_DISCARD(ch);
+    SSD_DISCARD(ce);
+    SSD_DISCARD(mode);
+    SSD_DISCARD(fmc_hz);
     return NAND_RESULT_OK;
 #endif /* CONFIG_NAND_TIMING_MODE */
 }

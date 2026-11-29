@@ -17,6 +17,7 @@
 #include "nand_config.h"
 #include "nand_device.h"
 #include "nand_fmc.h"
+#include "ssd_types.h"
 
 #include <stddef.h>
 #include <string.h>
@@ -77,6 +78,12 @@ static void nand_board_build_fmc_config(nand_fmc_cfg_s *cfg)
     cfg->address = (volatile BYTE *)(NAND_FMC_BASE_ADDR | NAND_FMC_ADDR_OFFSET);
     cfg->rb_port = NAND_RB_GPIO_PORT;
     cfg->rb_pin  = NAND_RB_GPIO_PIN;
+
+    /* 数据面固定 MDMA；< CW_SIZE 的小传输由 FMC 后端内部走 PIO。 */
+    cfg->page_size      = PAGE_SIZE;
+    cfg->cw_size        = CW_SIZE;
+    cfg->plane_count    = PLANE_NUM;
+    cfg->dma_timeout_ms = NAND_DATA_TIMEOUT_MS;
 }
 
 /**
@@ -174,9 +181,13 @@ nand_result_e nand_board_init_target(BYTE ch, BYTE ce)
         return select_result;
     }
 
-    nand_fmc_cfg_s cfg;
+    nand_fmc_cfg_s             cfg;
+    const nand_board_target_s *target = nand_board_find_target(ch, ce, NULL);
+
+    ASSERT(target != NULL);
 
     nand_board_build_fmc_config(&cfg);
+    cfg.bus = target->bank;
     return nand_fmc_init_target(ch, ce, &cfg);
 }
 
@@ -280,7 +291,7 @@ void HAL_NAND_MspInit(NAND_HandleTypeDef *hnand)
     GPIO_InitTypeDef gpio;
 
     memset(&gpio, 0, sizeof(gpio));
-    (void)hnand;
+    SSD_DISCARD(hnand);
     __HAL_RCC_FMC_CLK_ENABLE();
     __HAL_RCC_GPIOD_CLK_ENABLE();
     __HAL_RCC_GPIOE_CLK_ENABLE();
@@ -309,5 +320,5 @@ void HAL_NAND_MspInit(NAND_HandleTypeDef *hnand)
     gpio.Pin = GPIO_PIN_7 | GPIO_PIN_8 | GPIO_PIN_9 | GPIO_PIN_10;
     HAL_GPIO_Init(GPIOE, &gpio);
 
-    LOGI(LOG_TAG_NAND "FMC ready, R/B#=%u\r\n", (unsigned int)HAL_GPIO_ReadPin(NAND_RB_GPIO_PORT, NAND_RB_GPIO_PIN));
+    LOGI(LOG_TAG_NAND "FMC ready, R/B#=%d\r\n", HAL_GPIO_ReadPin(NAND_RB_GPIO_PORT, NAND_RB_GPIO_PIN));
 }

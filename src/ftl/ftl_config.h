@@ -42,6 +42,7 @@
  */
 
 #include "assertion.h" /* ASSERT —— CW 级地址辅助的参数自检 */
+#include "bit_ops.h"
 #include "field_mask.h"
 #include "ftl_geometry.h" /* 公共几何量 / 拓扑入口 */
 #include "ftl_type.h"     /* DWORD —— CW 级地址辅助的形参/返回类型 */
@@ -101,7 +102,7 @@ _Static_assert(FTL_LBA_PER_PAIR <= 8U, "cw_bitmap 是 BYTE；PLANE_NUM*CW_NUM �
 
 /* 一个 pair 页的 flat CW 全掩码（bit = plane*CW_NUM+cw）。
  * cache read/write 批次共用，避免各模块重复写 `(1U << (PLANE_NUM*CW_NUM))-1`。 */
-#define FTL_CACHE_FULL_CW ((DWORD)((1U << (PLANE_NUM * CW_NUM)) - 1U))
+#define FTL_CACHE_FULL_CW GENMASK((PLANE_NUM * CW_NUM) - 1U, 0U)
 
 /**
  * @brief LBA → 页基址（低 CW_WIDTH 位 = cw 清零；plane 位保留）
@@ -111,7 +112,9 @@ _Static_assert(FTL_LBA_PER_PAIR <= 8U, "cw_bitmap 是 BYTE；PLANE_NUM*CW_NUM �
  */
 static inline DWORD ftl_lba_page_base(DWORD lba)
 {
-    return (lba & ~(CW_NUM - 1U));
+    const DWORD page_base = lba & ~(CW_NUM - 1U);
+
+    return page_base;
 }
 
 /**
@@ -122,7 +125,9 @@ static inline DWORD ftl_lba_page_base(DWORD lba)
  */
 static inline BYTE ftl_lba_cw(DWORD lba)
 {
-    return (lba & (CW_NUM - 1U));
+    const BYTE cw = lba & (CW_NUM - 1U);
+
+    return cw;
 }
 
 /**
@@ -135,7 +140,9 @@ static inline BYTE ftl_lba_cw(DWORD lba)
  */
 static inline BYTE ftl_lba_plane(DWORD lba)
 {
-    return ((lba >> CW_WIDTH) & (PLANE_NUM - 1U));
+    const BYTE plane = (lba >> CW_WIDTH) & (PLANE_NUM - 1U);
+
+    return plane;
 }
 
 /**
@@ -147,7 +154,9 @@ static inline BYTE ftl_lba_plane(DWORD lba)
  */
 static inline DWORD ftl_lba_make(DWORD page_base, BYTE cw)
 {
-    return (page_base | cw);
+    const DWORD lba = page_base | cw;
+
+    return lba;
 }
 
 /**
@@ -161,7 +170,9 @@ static inline DWORD ftl_lba_make(DWORD page_base, BYTE cw)
  */
 static inline BYTE ftl_lba_pair_slot(DWORD lba)
 {
-    return (ftl_lba_plane(lba) * CW_NUM + ftl_lba_cw(lba));
+    const BYTE slot = (ftl_lba_plane(lba) * CW_NUM) + ftl_lba_cw(lba);
+
+    return slot;
 }
 
 /**
@@ -172,7 +183,9 @@ static inline BYTE ftl_lba_pair_slot(DWORD lba)
  */
 static inline DWORD ftl_lba_page(DWORD lba)
 {
-    return (lba >> CW_WIDTH);
+    const DWORD page = lba >> CW_WIDTH;
+
+    return page;
 }
 
 /**
@@ -183,7 +196,9 @@ static inline DWORD ftl_lba_page(DWORD lba)
  */
 static inline DWORD ftl_lba_pair_base(DWORD lba)
 {
-    return (lba & ~(FTL_LBA_PER_PAIR - 1U));
+    const DWORD base = lba & ~(FTL_LBA_PER_PAIR - 1U);
+
+    return base;
 }
 
 /**
@@ -197,7 +212,9 @@ static inline DWORD ftl_lba_pair_base(DWORD lba)
  */
 static inline BOOL ftl_lba_is_pair_aligned(DWORD lba)
 {
-    return (lba & (FTL_LBA_PER_PAIR - 1U)) == 0U;
+    const BOOL aligned = ((lba & (FTL_LBA_PER_PAIR - 1U)) == 0U);
+
+    return aligned;
 }
 
 /* ══════════════════════════════════════════════════════════════════
@@ -241,13 +258,25 @@ static inline BOOL ftl_lba_is_pair_aligned(DWORD lba)
 #define PBA_CE_SHIFT    (PBA_LUN_SHIFT + LUN_ADDR_WIDTH)
 #define PBA_CH_SHIFT    (PBA_CE_SHIFT + PBA_CE_WIDTH)
 
-/* PBA 掩码 */
-#define PBA_PLANE_MASK SSD_FIELD_MASK(PLANE_ADDR_WIDTH)
-#define PBA_PAGE_MASK  SSD_FIELD_MASK(PAGE_ADDR_WIDTH)
-#define PBA_BLOCK_MASK SSD_FIELD_MASK(BLOCK_ADDR_WIDTH)
-#define PBA_LUN_MASK   SSD_FIELD_MASK(LUN_ADDR_WIDTH)
-#define PBA_CE_MASK    SSD_FIELD_MASK(PBA_CE_WIDTH)
-#define PBA_CH_MASK    SSD_FIELD_MASK(PBA_CH_WIDTH)
+/* PBA 字段掩码（已移位；FIELD_GET / FIELD_PREP 的唯一掩码来源）。
+ * *_FIELD 与 SSD_FIELD_MASK 的宽度掩码不是同一坐标：前者可直接做字段抽取/拼装，
+ * 后者只用于值截断。LUN 宽度为 0 时字段掩码为 0（FIELD_* 对 0 掩码安全）。 */
+#define PBA_CW_FIELD    GENMASK(PBA_CW_SHIFT + CW_WIDTH - 1U, PBA_CW_SHIFT)
+#define PBA_PLANE_FIELD GENMASK(PLANE_CW_SHIFT + PLANE_ADDR_WIDTH - 1U, PLANE_CW_SHIFT)
+#define PBA_PAGE_FIELD  GENMASK(PBA_PAGE_SHIFT + PAGE_ADDR_WIDTH - 1U, PBA_PAGE_SHIFT)
+#define PBA_BLOCK_FIELD GENMASK(PBA_BLOCK_SHIFT + BLOCK_ADDR_WIDTH - 1U, PBA_BLOCK_SHIFT)
+#define PBA_LUN_FIELD   ((LUN_ADDR_WIDTH) == 0U ? 0UL : GENMASK(PBA_LUN_SHIFT + LUN_ADDR_WIDTH - 1U, PBA_LUN_SHIFT))
+#define PBA_CE_FIELD    GENMASK(PBA_CE_SHIFT + PBA_CE_WIDTH - 1U, PBA_CE_SHIFT)
+#define PBA_CH_FIELD    GENMASK(PBA_CH_SHIFT + PBA_CH_WIDTH - 1U, PBA_CH_SHIFT)
+
+/* 表示链等价证明：已移位字段掩码 == 宽度掩码左移。 */
+_Static_assert(PBA_CW_FIELD == (SSD_FIELD_MASK(CW_WIDTH) << PBA_CW_SHIFT), "PBA_CW_FIELD 与宽度掩码不同源");
+_Static_assert(PBA_PLANE_FIELD == (SSD_FIELD_MASK(PLANE_ADDR_WIDTH) << PLANE_CW_SHIFT), "PBA_PLANE_FIELD 与宽度掩码不同源");
+_Static_assert(PBA_PAGE_FIELD == (SSD_FIELD_MASK(PAGE_ADDR_WIDTH) << PBA_PAGE_SHIFT), "PBA_PAGE_FIELD 与宽度掩码不同源");
+_Static_assert(PBA_BLOCK_FIELD == (SSD_FIELD_MASK(BLOCK_ADDR_WIDTH) << PBA_BLOCK_SHIFT), "PBA_BLOCK_FIELD 与宽度掩码不同源");
+_Static_assert(PBA_LUN_FIELD == (SSD_FIELD_MASK(LUN_ADDR_WIDTH) << PBA_LUN_SHIFT), "PBA_LUN_FIELD 与宽度掩码不同源");
+_Static_assert(PBA_CE_FIELD == (SSD_FIELD_MASK(PBA_CE_WIDTH) << PBA_CE_SHIFT), "PBA_CE_FIELD 与宽度掩码不同源");
+_Static_assert(PBA_CH_FIELD == (SSD_FIELD_MASK(PBA_CH_WIDTH) << PBA_CH_SHIFT), "PBA_CH_FIELD 与宽度掩码不同源");
 
 /* PBA 与 LBA 的 CW 低位必须同源：`pba_make` / `pba_to_cw` 按 PBA_CW_SHIFT 打包，
  * 而 `ftl_lba_cw` / `ftl_cw_bit` 假设 cw 在 LBA 的低 CW_WIDTH 位（bit 0 起）。
@@ -269,7 +298,7 @@ _Static_assert(PBA_CW_SHIFT == CW_WIDTH_SHIFT, "PBA 与 LBA 的 CW 低位必须�
  */
 static inline BYTE pba_to_ch(DWORD pba)
 {
-    return ((pba >> PBA_CH_SHIFT) & PBA_CH_MASK);
+    return FIELD_GET(PBA_CH_FIELD, pba);
 }
 
 /**
@@ -280,7 +309,7 @@ static inline BYTE pba_to_ch(DWORD pba)
  */
 static inline BYTE pba_to_ce(DWORD pba)
 {
-    return ((pba >> PBA_CE_SHIFT) & PBA_CE_MASK);
+    return FIELD_GET(PBA_CE_FIELD, pba);
 }
 
 /**
@@ -291,7 +320,7 @@ static inline BYTE pba_to_ce(DWORD pba)
  */
 static inline BYTE pba_to_lun(DWORD pba)
 {
-    return ((pba >> PBA_LUN_SHIFT) & PBA_LUN_MASK);
+    return FIELD_GET(PBA_LUN_FIELD, pba);
 }
 
 /**
@@ -302,7 +331,7 @@ static inline BYTE pba_to_lun(DWORD pba)
  */
 static inline WORD pba_to_block(DWORD pba)
 {
-    return ((pba >> PBA_BLOCK_SHIFT) & PBA_BLOCK_MASK);
+    return FIELD_GET(PBA_BLOCK_FIELD, pba);
 }
 
 /**
@@ -313,7 +342,7 @@ static inline WORD pba_to_block(DWORD pba)
  */
 static inline BYTE pba_to_page(DWORD pba)
 {
-    return ((pba >> PBA_PAGE_SHIFT) & PBA_PAGE_MASK);
+    return FIELD_GET(PBA_PAGE_FIELD, pba);
 }
 
 /**
@@ -324,7 +353,7 @@ static inline BYTE pba_to_page(DWORD pba)
  */
 static inline BYTE pba_to_plane(DWORD pba)
 {
-    return ((pba >> PLANE_CW_SHIFT) & PBA_PLANE_MASK);
+    return FIELD_GET(PBA_PLANE_FIELD, pba);
 }
 
 /**
@@ -335,7 +364,7 @@ static inline BYTE pba_to_plane(DWORD pba)
  */
 static inline BYTE pba_to_cw(DWORD pba)
 {
-    return ((pba >> PBA_CW_SHIFT) & SSD_FIELD_MASK(CW_WIDTH));
+    return FIELD_GET(PBA_CW_FIELD, pba);
 }
 
 /* ── PBA 字段视图（4 字节位域，位序与 DWORD 一致）──
@@ -379,7 +408,7 @@ _Static_assert(PBA_USED_BITS <= 32U, "PBA 编码超出 32 位");
  * @brief 具名构造：按 PBA 的字段序填一个 PBA 字（cw 缺省 0 = 页基址）。
  * **按 PBA_*_SHIFT 宏打包**，不依赖位域布局（尾部位恒 0，无填充位垃圾）。
  * 这是 FTL 层「手搭地址」的唯一入口——位域结构体不能在 LUN_ADDR_WIDTH == 0 时
- * 声明 lun 成员，故把那一处 #if 收敛在本函数里（PBA_LUN_MASK 为 0 ⇒ lun 自然被忽略）。
+ * 声明 lun 成员，故把那一处 #if 收敛在本函数里（PBA_LUN_FIELD 为 0 ⇒ lun 自然被忽略）。
  *
  * @param ch 通道号
  * @param ce 片选号
@@ -392,7 +421,15 @@ _Static_assert(PBA_USED_BITS <= 32U, "PBA 编码超出 32 位");
  */
 static inline DWORD pba_make(DWORD ch, DWORD ce, DWORD lun, DWORD block, DWORD plane, DWORD page, DWORD cw)
 {
-    return ((DWORD)(cw & SSD_FIELD_MASK(CW_WIDTH)) << PBA_CW_SHIFT) | ((DWORD)(plane & PBA_PLANE_MASK) << PLANE_CW_SHIFT) | ((DWORD)(page & PBA_PAGE_MASK) << PBA_PAGE_SHIFT) | ((DWORD)(block & PBA_BLOCK_MASK) << PBA_BLOCK_SHIFT) | ((DWORD)(lun & PBA_LUN_MASK) << PBA_LUN_SHIFT) | ((DWORD)(ce & PBA_CE_MASK) << PBA_CE_SHIFT) | ((DWORD)(ch & PBA_CH_MASK) << PBA_CH_SHIFT);
+    DWORD pba = FIELD_PREP(PBA_CW_FIELD, cw);
+    pba |= FIELD_PREP(PBA_PLANE_FIELD, plane);
+    pba |= FIELD_PREP(PBA_PAGE_FIELD, page);
+    pba |= FIELD_PREP(PBA_BLOCK_FIELD, block);
+    pba |= FIELD_PREP(PBA_LUN_FIELD, lun);
+    pba |= FIELD_PREP(PBA_CE_FIELD, ce);
+    pba |= FIELD_PREP(PBA_CH_FIELD, ch);
+
+    return pba;
 }
 
 /**
@@ -531,7 +568,9 @@ static inline DWORD paa_to_pba(DWORD ch, DWORD ce, DWORD paa)
  */
 static inline DWORD pba_page(DWORD pba)
 {
-    return (pba & ~(CW_NUM - 1U));
+    const DWORD page = pba & ~PBA_CW_FIELD;
+
+    return page;
 }
 
 /**
@@ -543,7 +582,9 @@ static inline DWORD pba_page(DWORD pba)
  */
 static inline DWORD pba_with_cw(DWORD pba, DWORD cw)
 {
-    return (pba & ~SSD_FIELD_MASK(CW_WIDTH)) | ((cw & SSD_FIELD_MASK(CW_WIDTH)) << CW_WIDTH_SHIFT);
+    const DWORD updated = (pba & ~PBA_CW_FIELD) | FIELD_PREP(PBA_CW_FIELD, cw);
+
+    return updated;
 }
 
 /**
@@ -555,7 +596,9 @@ static inline DWORD pba_with_cw(DWORD pba, DWORD cw)
  */
 static inline DWORD pba_with_page(DWORD pba, DWORD page)
 {
-    return ((pba & ~(PBA_PAGE_MASK << PBA_PAGE_SHIFT)) | ((DWORD)(page & PBA_PAGE_MASK) << PBA_PAGE_SHIFT));
+    const DWORD updated = (pba & ~PBA_PAGE_FIELD) | FIELD_PREP(PBA_PAGE_FIELD, page);
+
+    return updated;
 }
 
 /**
@@ -568,7 +611,9 @@ static inline DWORD pba_with_page(DWORD pba, DWORD page)
  */
 static inline DWORD pba_with_plane(DWORD pba, DWORD plane)
 {
-    return ((pba & ~(PBA_PLANE_MASK << PLANE_CW_SHIFT)) | ((DWORD)(plane & PBA_PLANE_MASK) << PLANE_CW_SHIFT));
+    const DWORD updated = (pba & ~PBA_PLANE_FIELD) | FIELD_PREP(PBA_PLANE_FIELD, plane);
+
+    return updated;
 }
 
 /**
@@ -581,7 +626,9 @@ static inline DWORD pba_with_plane(DWORD pba, DWORD plane)
  */
 static inline DWORD pba_with_block(DWORD pba, DWORD block)
 {
-    return ((pba & ~(PBA_BLOCK_MASK << PBA_BLOCK_SHIFT)) | ((DWORD)(block & PBA_BLOCK_MASK) << PBA_BLOCK_SHIFT));
+    const DWORD updated = (pba & ~PBA_BLOCK_FIELD) | FIELD_PREP(PBA_BLOCK_FIELD, block);
+
+    return updated;
 }
 
 /**
@@ -594,7 +641,9 @@ static inline DWORD pba_with_block(DWORD pba, DWORD block)
  */
 static inline DWORD pba_with_lun(DWORD pba, DWORD lun)
 {
-    return ((pba & ~(PBA_LUN_MASK << PBA_LUN_SHIFT)) | ((DWORD)(lun & PBA_LUN_MASK) << PBA_LUN_SHIFT));
+    const DWORD updated = (pba & ~PBA_LUN_FIELD) | FIELD_PREP(PBA_LUN_FIELD, lun);
+
+    return updated;
 }
 
 /**
@@ -607,7 +656,9 @@ static inline DWORD pba_with_lun(DWORD pba, DWORD lun)
  */
 static inline DWORD pba_with_ch(DWORD pba, DWORD ch)
 {
-    return ((pba & ~(PBA_CH_MASK << PBA_CH_SHIFT)) | ((ch & PBA_CH_MASK) << PBA_CH_SHIFT));
+    const DWORD updated = (pba & ~PBA_CH_FIELD) | FIELD_PREP(PBA_CH_FIELD, ch);
+
+    return updated;
 }
 
 /**
@@ -620,7 +671,9 @@ static inline DWORD pba_with_ch(DWORD pba, DWORD ch)
  */
 static inline DWORD pba_with_ce(DWORD pba, DWORD ce)
 {
-    return ((pba & ~(PBA_CE_MASK << PBA_CE_SHIFT)) | ((ce & PBA_CE_MASK) << PBA_CE_SHIFT));
+    const DWORD updated = (pba & ~PBA_CE_FIELD) | FIELD_PREP(PBA_CE_FIELD, ce);
+
+    return updated;
 }
 
 /* ── 比较与校验 ── */
@@ -634,7 +687,9 @@ static inline DWORD pba_with_ce(DWORD pba, DWORD ce)
  */
 static inline BOOL pba_same_page(DWORD a, DWORD b)
 {
-    return pba_page(a) == pba_page(b);
+    const BOOL same = (pba_page(a) == pba_page(b));
+
+    return same;
 }
 
 /**
@@ -645,7 +700,16 @@ static inline BOOL pba_same_page(DWORD a, DWORD b)
  */
 static inline BOOL pba_is_valid(DWORD pba)
 {
-    return (pba_to_page(pba) < PAGES_PER_BLOCK) && (pba_to_plane(pba) < PLANE_NUM) && (pba_to_block(pba) < BLOCKS_PER_PLANE) && (pba_to_lun(pba) < LUN_NUM) && (pba_to_cw(pba) < CW_NUM) && (pba_to_ch(pba) < CH_NUM) && (pba_to_ce(pba) < CE_NUM);
+    const BOOL page_ok  = (pba_to_page(pba) < PAGES_PER_BLOCK);
+    const BOOL plane_ok = (pba_to_plane(pba) < PLANE_NUM);
+    const BOOL block_ok = (pba_to_block(pba) < BLOCKS_PER_PLANE);
+    const BOOL lun_ok   = (pba_to_lun(pba) < LUN_NUM);
+    const BOOL cw_ok    = (pba_to_cw(pba) < CW_NUM);
+    const BOOL ch_ok    = (pba_to_ch(pba) < CH_NUM);
+    const BOOL ce_ok    = (pba_to_ce(pba) < CE_NUM);
+    const BOOL valid    = page_ok && plane_ok && block_ok && lun_ok && cw_ok && ch_ok && ce_ok;
+
+    return valid;
 }
 
 /* ══════════════════════════════════════════════════════════════════
@@ -661,7 +725,11 @@ static inline BOOL pba_is_valid(DWORD pba)
  */
 static inline DWORD ftl_cw_span_mask(BYTE cw_lo, BYTE cw_hi)
 {
-    return ((1U << (cw_hi + 1U)) - 1U) & ~((1U << cw_lo) - 1U);
+    const DWORD hi_mask = (1U << (cw_hi + 1U)) - 1U;
+    const DWORD lo_mask = (1U << cw_lo) - 1U;
+    const DWORD span    = hi_mask & ~lo_mask;
+
+    return span;
 }
 
 /**
@@ -673,7 +741,9 @@ static inline DWORD ftl_cw_span_mask(BYTE cw_lo, BYTE cw_hi)
  */
 static inline DWORD ftl_cw_plane_mask(BYTE plane)
 {
-    return (ftl_cw_span_mask(0U, CW_NUM - 1U) << (plane * CW_NUM));
+    const DWORD plane_mask = ftl_cw_span_mask(0U, CW_NUM - 1U) << (plane * CW_NUM);
+
+    return plane_mask;
 }
 
 /**
@@ -689,7 +759,9 @@ static inline DWORD ftl_cw_plane_mask(BYTE plane)
  */
 static inline DWORD ftl_cw_bit(BYTE plane, BYTE cw)
 {
-    return 1U << (plane * CW_NUM + cw);
+    const DWORD bit = BIT(plane * CW_NUM + cw);
+
+    return bit;
 }
 
 /**
@@ -725,15 +797,7 @@ static inline BYTE ftl_cw_bitmap_plane_count(DWORD bitmap)
  */
 static inline BYTE ftl_cw_bitmap_popcount(DWORD bitmap)
 {
-    BYTE n = 0U;
-
-    bitmap &= ((1U << FTL_LBA_PER_PAIR) - 1U);
-    while (bitmap != 0U)
-    {
-        n++;
-        bitmap &= bitmap - 1U; /* 清最低置位 */
-    }
-    return n;
+    return hweight32(bitmap & SSD_FIELD_MASK(FTL_LBA_PER_PAIR));
 }
 
 #endif /* FTL_CONFIG_H */

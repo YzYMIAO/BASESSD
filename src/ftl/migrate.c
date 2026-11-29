@@ -37,6 +37,7 @@
 #include "l2p_cache.h"        /* l2p_read / l2p_write */
 #include "log.h"
 #include "read_recovery.h" /* rr_record_ecc / rr_predictive_scan / rr_retire_block */
+#include "ssd_types.h"
 #include "stats.h"
 #include "timer.h"         /* timer_scheduler_add（周期求值注册） */
 #include "wear_leveling.h" /* wl_trigger_is_due / wl_select_victim */
@@ -297,7 +298,7 @@ static void mig_dst_fail_cleanup(mig_handle_s *m, BOOL command_attempted)
     if (command_attempted || pair_programmed)
     {
         LOGD(LOG_TAG_MIG "dst failure plane=%hhu — close cold SB\r\n", m->job.plane);
-        (void)alc_super_close(m->alloc, FTL_TEMP_COLD);
+        SSD_DISCARD(alc_super_close(m->alloc, FTL_TEMP_COLD));
     }
     else
     {
@@ -319,13 +320,23 @@ static void mig_dst_fail_cleanup(mig_handle_s *m, BOOL command_attempted)
  *         "pred" —— 预测性退役；
  *         "?"    —— 越界值。
  */
+/** @brief 枚举 → 名字表查找；越界返回 "?"。 */
+static const char *mig_name_lookup(const char *const *names, DWORD count, DWORD idx)
+{
+    const char *name = (idx < count) ? names[idx] : "?";
+
+    return name;
+}
+
 static const char *mig_kind_name(mig_kind_e kind)
 {
     static const char *const names[] = {"gc", "wl", "pred"};
 
     _Static_assert(sizeof(names) / sizeof(names[0]) == (MIG_KIND_PREDICT + 1U), "names 与 mig_kind_e 不同步");
 
-    return ((unsigned)kind < (sizeof(names) / sizeof(names[0]))) ? names[kind] : "?";
+    const DWORD count = sizeof(names) / sizeof(names[0]);
+
+    return mig_name_lookup(names, count, kind);
 }
 
 /* ── lba ── */
@@ -342,7 +353,18 @@ static const char *mig_kind_name(mig_kind_e kind)
  */
 static BOOL mig_lba_is_usable(const mig_handle_s *m, DWORD lba)
 {
-    return (lba != FTL_LBA_INVALID) && ((QWORD)lba < L2P_GLOBAL_LBA_MAX) && lba_routes_to(lba, m->topo);
+    if (lba == FTL_LBA_INVALID)
+    {
+        return false;
+    }
+    if ((QWORD)lba >= L2P_GLOBAL_LBA_MAX)
+    {
+        return false;
+    }
+
+    const BOOL routed = lba_routes_to(lba, m->topo);
+
+    return routed;
 }
 
 /* ── page ── */
@@ -591,7 +613,7 @@ static BOOL mig_batch_prepare_commit(mig_handle_s *m)
                 {
                     const DWORD progress = l2p_line_progress(m->cache, lba);
 
-                    (void)mig_job_wait(m, MIGRATE_ABORT_L2P_LOAD_TIMEOUT, progress);
+                    SSD_DISCARD(mig_job_wait(m, MIGRATE_ABORT_L2P_LOAD_TIMEOUT, progress));
                     return false;
                 }
                 entries++;
@@ -603,7 +625,7 @@ static BOOL mig_batch_prepare_commit(mig_handle_s *m)
     {
         const DWORD progress = jrn_persisted_seq(m->journal);
 
-        (void)mig_job_wait(m, MIGRATE_ABORT_JRN_CAPACITY_TIMEOUT, progress);
+        SSD_DISCARD(mig_job_wait(m, MIGRATE_ABORT_JRN_CAPACITY_TIMEOUT, progress));
         return false;
     }
 
@@ -809,7 +831,7 @@ static BOOL mig_read_settle_step(mig_handle_s *m)
                 // 加载永久卡住时 job 否则永不中止。
                 const DWORD progress = l2p_line_progress(m->cache, m->job.cw_lba[plane][cw]);
 
-                (void)mig_job_wait(m, MIGRATE_ABORT_L2P_LOAD_TIMEOUT, progress);
+                SSD_DISCARD(mig_job_wait(m, MIGRATE_ABORT_L2P_LOAD_TIMEOUT, progress));
                 return true;
             }
         }
@@ -927,7 +949,7 @@ static void mig_read_handle_callback(mig_handle_s *m, fc_cmd_s *cmd, const fc_cm
             // gblk 是全局块号（plane*BLOCKS_PER_PLANE+block）；与 abort 行的
             // g0/g1 同一坐标。
             LOGW(LOG_TAG_MIG "victim read failed gblk=%hu x%hhu cause=%s — mark BAD\r\n", gsrc, m->state.failure.fail_count[plane], mig_abort_name(cause));
-            (void)bbt_mark_bad(m->alloc, gsrc);
+            SSD_DISCARD(bbt_mark_bad(m->alloc, gsrc));
             if (alc_super_closed_drop_plane(m->alloc, plane, m->job.victim.plane_blocks[plane]))
             {
                 m->job.closed_removed = true;
@@ -1106,7 +1128,7 @@ static BOOL mig_read_step(mig_handle_s *m)
     const ftl_status_e ret = mig_read_submit(m);
     if (ret == FTL_AGAIN)
     {
-        (void)mig_job_stall(m);
+        SSD_DISCARD(mig_job_stall(m));
     }
     else if (ret != FTL_OK)
     {
@@ -1191,7 +1213,7 @@ static BOOL mig_write_settle_step(mig_handle_s *m)
             {
                 const DWORD progress = l2p_line_progress(m->cache, m->job.cw_lba[plane][cw]);
 
-                (void)mig_job_wait(m, MIGRATE_ABORT_L2P_LOAD_TIMEOUT, progress);
+                SSD_DISCARD(mig_job_wait(m, MIGRATE_ABORT_L2P_LOAD_TIMEOUT, progress));
                 return true;
             }
         }
@@ -1207,7 +1229,7 @@ static BOOL mig_write_settle_step(mig_handle_s *m)
         {
             const DWORD progress = jrn_persisted_seq(m->journal);
 
-            (void)mig_job_wait(m, MIGRATE_ABORT_JRN_CAPACITY_TIMEOUT, progress);
+            SSD_DISCARD(mig_job_wait(m, MIGRATE_ABORT_JRN_CAPACITY_TIMEOUT, progress));
             return true;
         }
 
@@ -1289,7 +1311,7 @@ static BOOL mig_write_batch_step(mig_handle_s *m)
         if (st == FTL_AGAIN)
         {
             // 命令池/SQ 瞬态背压：保留 batch 缓冲，下一轮重建；超时才 abort。
-            (void)mig_job_stall(m);
+            SSD_DISCARD(mig_job_stall(m));
             return true;
         }
 
@@ -1329,7 +1351,7 @@ static BOOL mig_write_settle_batch_step(mig_handle_s *m)
     {
         if (m->job.aborted)
         {
-            (void)alc_super_close(m->alloc, FTL_TEMP_COLD);
+            SSD_DISCARD(alc_super_close(m->alloc, FTL_TEMP_COLD));
         }
         return true;
     }
@@ -1442,7 +1464,7 @@ static void mig_write_batch_handle_callback(mig_handle_s *m, fc_cmd_s *cmd, cons
     {
         if (m->job.batch_cleanup_done == false)
         {
-            (void)alc_super_close(m->alloc, FTL_TEMP_COLD);
+            SSD_DISCARD(alc_super_close(m->alloc, FTL_TEMP_COLD));
             m->state.counters.batch_aborts++;
             m->job.batch_cleanup_done = true;
         }
@@ -1600,7 +1622,7 @@ static void mig_erase_handle_callback(mig_handle_s *m, fc_cmd_s *cmd, const fc_c
         if (ftl_block_is_bad(&m->alloc->blocks[gsrc]) == false)
         {
             LOGW(LOG_TAG_MIG "erase failed gblk=%hu — mark BAD\r\n", gsrc);
-            (void)bbt_mark_bad(m->alloc, gsrc);
+            SSD_DISCARD(bbt_mark_bad(m->alloc, gsrc));
         }
         else
         {
@@ -1644,7 +1666,7 @@ static BOOL mig_erase_step(mig_handle_s *m)
     const ftl_status_e ret = mig_erase_submit(m);
     if (ret == FTL_AGAIN)
     {
-        (void)mig_job_stall(m);
+        SSD_DISCARD(mig_job_stall(m));
     }
     else if (ret != FTL_OK)
     {
@@ -1713,7 +1735,7 @@ static void mig_job_abort(mig_handle_s *m, mig_abort_e reason)
         const WORD g0 = mig_victim_get_gblock(m, 0U);
         const WORD g1 = (PLANE_NUM > 1U) ? mig_victim_get_gblock(m, 1U) : UINT16_MAX;
 
-        (void)fc_cmd_status_str(m->job.last_fc_status, stbuf, sizeof(stbuf));
+        SSD_DISCARD(fc_cmd_status_str(m->job.last_fc_status, stbuf, sizeof(stbuf)));
         LOGW_RATE(mig_abort_log_is_due(), s_abort_suppressed, LOG_TAG_MIG "abort kind=%s g0=%hu g1=%hu phase=%d page=%hhu plane=%hhu — %s fc=0x%08lx(%s)", mig_kind_name(m->job.kind), g0, g1, m->job.phase, m->job.page, m->job.plane, mig_abort_name(reason), m->job.last_fc_status, stbuf);
     }
 
@@ -2169,13 +2191,13 @@ static BOOL mig_flush_jrn_step(mig_handle_s *m)
         // job 否则永不中止。
         const DWORD progress = jrn_persisted_seq(m->journal);
 
-        (void)mig_job_wait(m, MIGRATE_ABORT_JRN_FLUSH_TIMEOUT, progress);
+        SSD_DISCARD(mig_job_wait(m, MIGRATE_ABORT_JRN_FLUSH_TIMEOUT, progress));
         return true;
     }
     if ((jrn_has_erase_pending(m->journal)) || (jrn_has_pending_entries(m->journal)))
     {
         // 想刷却刷不动（命令池空）⇒ 计卡死轮数；超限中止（**不擦 victim**）
-        (void)mig_job_stall(m);
+        SSD_DISCARD(mig_job_stall(m));
         return true;
     }
 
@@ -2220,7 +2242,7 @@ void mig_eval(mig_handle_s *m)
     {
         const gc_benefit_mode_e mode = mig_gc_mode_select(trig, host_writing);
 
-        (void)mig_gc_begin(m, mode, now_ms, MIG_GC_START_PERIODIC, trig);
+        SSD_DISCARD(mig_gc_begin(m, mode, now_ms, MIG_GC_START_PERIODIC, trig));
     }
 }
 
@@ -2241,7 +2263,9 @@ static const char *mig_gc_reason_name(mig_gc_start_reason_e reason)
 
     _Static_assert(sizeof(names) / sizeof(names[0]) == (MIG_GC_START_PERIODIC + 1U), "names 与 mig_gc_start_reason_e 不同步");
 
-    return ((unsigned)reason < (sizeof(names) / sizeof(names[0]))) ? names[reason] : "?";
+    const DWORD count = sizeof(names) / sizeof(names[0]);
+
+    return mig_name_lookup(names, count, reason);
 }
 
 /**
@@ -2260,7 +2284,9 @@ static const char *mig_gc_mode_name(gc_benefit_mode_e mode)
 
     _Static_assert(sizeof(names) / sizeof(names[0]) == (GC_BENEFIT_EMERGENCY + 1U), "names 与 gc_benefit_mode_e 不同步");
 
-    return ((unsigned)mode < (sizeof(names) / sizeof(names[0]))) ? names[mode] : "?";
+    const DWORD count = sizeof(names) / sizeof(names[0]);
+
+    return mig_name_lookup(names, count, mode);
 }
 
 /**
@@ -2286,7 +2312,7 @@ static void mig_gc_session_progress(mig_handle_s *m, DWORD now_ms)
  */
 static void mig_gc_eval_task(void *context, DWORD now_ms)
 {
-    (void)now_ms;
+    SSD_DISCARD(now_ms);
     mig_eval((mig_handle_s *)context);
 }
 
@@ -2309,7 +2335,9 @@ static gc_benefit_mode_e mig_gc_mode_select(DWORD triggers, BOOL host_writing)
     }
     if ((triggers & GC_TRIGGER_WATERMARK) != 0U)
     {
-        return host_writing ? GC_BENEFIT_OFF : GC_BENEFIT_IDLE;
+        const gc_benefit_mode_e mode = (host_writing != false) ? GC_BENEFIT_OFF : GC_BENEFIT_IDLE;
+
+        return mode;
     }
     return GC_BENEFIT_OFF;
 }
@@ -2347,7 +2375,10 @@ static BOOL mig_gc_scan_is_allowed(const mig_handle_s *m, gc_benefit_mode_e mode
     {
         return true; /* host 有新写入：可能产生了新垃圾 */
     }
-    return (now_ms - m->state.benefit.nogain_ms) >= GC_NOGAIN_BACKOFF_MS;
+    const DWORD elapsed = now_ms - m->state.benefit.nogain_ms;
+    const BOOL  allowed = elapsed >= GC_NOGAIN_BACKOFF_MS;
+
+    return allowed;
 }
 
 /**
@@ -2650,7 +2681,7 @@ static void mig_wl_eval(mig_handle_s *m)
     if (host_quiet)
     {
         // 独立步骤：多守卫 + 选 victim，保留命名函数（H49 ⑤ 多语句 / 守卫）。
-        (void)mig_wl_begin(m);
+        SSD_DISCARD(mig_wl_begin(m));
     }
 }
 
@@ -2662,7 +2693,7 @@ static void mig_wl_eval(mig_handle_s *m)
  */
 static void mig_wl_eval_task(void *context, DWORD now_ms)
 {
-    (void)now_ms;
+    SSD_DISCARD(now_ms);
     mig_wl_eval((mig_handle_s *)context);
 }
 
@@ -2732,7 +2763,7 @@ static void mig_predict_eval(mig_handle_s *m)
         return;
     }
     // 独立步骤：多守卫 + 选 victim，保留命名函数（H49 ⑤ 多语句 / 守卫）。
-    (void)mig_predict_begin(m);
+    SSD_DISCARD(mig_predict_begin(m));
 }
 
 /**
@@ -2743,7 +2774,7 @@ static void mig_predict_eval(mig_handle_s *m)
  */
 static void mig_predict_eval_task(void *context, DWORD now_ms)
 {
-    (void)now_ms;
+    SSD_DISCARD(now_ms);
     mig_predict_eval((mig_handle_s *)context);
 }
 
@@ -2781,8 +2812,8 @@ void mig_test_job_start(mig_handle_s *m, const super_block_s *victim, mig_kind_e
  */
 void mig_stats_register(mig_handle_s *m, BYTE inst)
 {
-    (void)stats_register("ftl.gc", inst, &m->state.counters, s_stats_gc_names, STATS_ENTRY_COUNT(s_stats_gc_names));
-    (void)stats_register_hist("ftl.gc", inst, &m->state.counters, s_stats_gc_hist_names, STATS_ENTRY_COUNT(s_stats_gc_hist_names));
+    stats_register("ftl.gc", inst, &m->state.counters, s_stats_gc_names, STATS_ENTRY_COUNT(s_stats_gc_names));
+    stats_register_hist("ftl.gc", inst, &m->state.counters, s_stats_gc_hist_names, STATS_ENTRY_COUNT(s_stats_gc_hist_names));
 }
 #endif /* SSD_STATS_ENABLE */
 
@@ -2869,7 +2900,7 @@ void mig_handle(mig_handle_s *m, bg_level_e level)
         // free 仍高于紧急线时按 OFF（不筛），因为 urgent 的语义是「写不进去」，
         // 不是「空闲补池」。
         const gc_benefit_mode_e mode = (m->alloc->free_count <= FREE_POOL_EMERGENCY) ? GC_BENEFIT_EMERGENCY : GC_BENEFIT_OFF;
-        (void)mig_gc_begin(m, mode, now_ms, MIG_GC_START_URGENT, 0U);
+        SSD_DISCARD(mig_gc_begin(m, mode, now_ms, MIG_GC_START_URGENT, 0U));
 
         return;
     }
@@ -2934,7 +2965,7 @@ BOOL mig_timer_register(mig_handle_s *m)
 void ftl_migrate_op_callback(ftl_ctx_s *ftl, const fc_cmd_status_s *completion, void *ctx)
 {
     // 形参由完成派发签名固定；release 下 ASSERT 裁空 ⇒ 显式丢弃（H30）。
-    (void)ftl;
+    SSD_DISCARD(ftl);
     mig_handle_s *m = (mig_handle_s *)ctx;
 
     fc_cmd_s *cmd = fc_command_lookup(completion->cmd_id);

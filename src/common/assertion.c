@@ -18,6 +18,7 @@
 
 #include "crash.h"
 #include "log.h"
+#include "ssd_types.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -55,7 +56,7 @@ _Noreturn void assertion_failf(const char *function, const char *file, int line,
     va_list ap;
 
     va_start(ap, format);
-    (void)vsnprintf(buffer, sizeof(buffer), format, ap);
+    SSD_DISCARD(vsnprintf(buffer, sizeof(buffer), format, ap));
     va_end(ap);
 
     assertion_report_and_terminate(buffer, function, file, line);
@@ -89,7 +90,7 @@ _Noreturn void assertion_terminate(void)
 {
     assertion_platform_context();
     ftl_assert_context_dump();
-    (void)log_flush(ASSERTION_FLUSH_TIMEOUT_MS);
+    SSD_DISCARD(log_flush(ASSERTION_FLUSH_TIMEOUT_MS));
 
 #if defined(SSD_FIRMWARE_BUILD)
     /* 不接管故障控制台（fault_port_console_init）：那是 CPU 异常路径。断言仍在

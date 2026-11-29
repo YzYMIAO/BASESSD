@@ -76,15 +76,21 @@ typedef struct NAND_UOP_S
     DWORD           operand;
 } nand_uop_s;
 
+typedef struct NAND_DATA_SEG_S nand_data_seg_s; /* 完整定义在 nand_data.h */
+
 /* 命令请求：列/行/数据。row 按 plane 索引（NAND_PLANE_MAX 深），
- * 单 plane 只用 row[0]，多 plane 填 row[0..plane_count-1]。 */
+ * 单 plane 只用 row[0]，多 plane 填 row[0..plane_count-1]。
+ * segs 非空时按段表搬运，buffer 可为 NULL；data_length 仍是本次 NAND 数据
+ * 阶段（单个 DATA_IN/OUT UOP）的字节数，段表覆盖整个 request。 */
 typedef struct NAND_COMMAND_REQUEST_S
 {
-    BYTE  operation;
-    WORD  column;
-    DWORD row[NAND_PLANE_MAX]; /* 按 plane 索引，uop ROW handler 通过 operand 选取 */
-    BYTE *buffer;
-    WORD  data_length;
+    BYTE                   operation;
+    WORD                   column;
+    DWORD                  row[NAND_PLANE_MAX]; /* 按 plane 索引，uop ROW handler 通过 operand 选取 */
+    BYTE                  *buffer;
+    WORD                   data_length;
+    const nand_data_seg_s *segs;
+    BYTE                   seg_count;
 } nand_cmd_req_s;
 
 /* 命令完成信息：nand_status = 70h 原始状态字节；
@@ -148,8 +154,11 @@ typedef struct NAND_FMC_TIMING_S
     WORD t_whr_ns;     /* 状态→RE 高延时 */
 } nand_fmc_timing_s;
 
-/* UOP handler 签名：context 透传给 NAND 后端（FMC 实现） */
-typedef nand_result_e (*nand_uop_handler_fn_t)(void *context, const nand_uop_s *uop, const nand_cmd_req_s *request, const nand_op_timing_s *timing, nand_cmd_comp_s *completion);
+typedef struct NAND_DATA_XFER_S nand_data_xfer_s; /* 完整定义在 nand_data.h */
+
+/* UOP handler 签名：context 透传给 NAND 后端（FMC 实现）；xfer 是引擎按事务
+ * 持有的数据阶段控制块，只有 DATA_IN / DATA_OUT 使用。 */
+typedef nand_result_e (*nand_uop_handler_fn_t)(void *context, nand_data_xfer_s *xfer, const nand_uop_s *uop, const nand_cmd_req_s *request, const nand_op_timing_s *timing, nand_cmd_comp_s *completion);
 
 /* NAND PHY 后端抽象：handler 表 + 透传上下文。
  * 由 NAND 层（nand_fmc.c）提供，FC 的 UOP 引擎只持有指针。 */

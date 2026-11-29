@@ -18,7 +18,8 @@
  * 写回策略：Write-back（Dirty 标记，延迟写回 NAND）
  */
 
-#include "allocator.h"    /* alc_s */
+#include "allocator.h" /* alc_s */
+#include "bit_ops.h"
 #include "fc_interface.h" /* fc_cmd_s —— 预留的备副本命令句柄 */
 #include "ftl_capacity.h" /* FTL_LBA_MAX_AT_MAX（键空间上限自检） */
 #include "ftl_config.h"   /* §三.2 DWORD / pba_*（几何量见 ftl_geometry.h） */
@@ -418,7 +419,12 @@ _Static_assert(sizeof(l2p_cmt_entry_s) == 16U, "l2p_cmt_entry_s 必须保持 16 
  */
 static inline BOOL lba_routes_to(DWORD glba, ftl_topo_s topo)
 {
-    return (lba_2_ch(glba) == topo.ch) && (lba_2_ce(glba) == topo.ce) && (lba_2_lun(glba) == topo.lun);
+    const BOOL ch_ok  = (lba_2_ch(glba) == topo.ch);
+    const BOOL ce_ok  = (lba_2_ce(glba) == topo.ce);
+    const BOOL lun_ok = (lba_2_lun(glba) == topo.lun);
+    const BOOL route  = ch_ok && ce_ok && lun_ok;
+
+    return route;
 }
 
 /**
@@ -429,7 +435,9 @@ static inline BOOL lba_routes_to(DWORD glba, ftl_topo_s topo)
  */
 static inline WORD lba_to_entry(DWORD lba)
 {
-    return (lba & L2P_REGION_MASK);
+    const WORD entry = lba & L2P_REGION_MASK;
+
+    return entry;
 }
 
 /**
@@ -454,7 +462,14 @@ static inline DWORD lba_next_region_base(DWORD lba)
     // LBA 是 32 位地址字（H9）；超大配置下键空间若超出 32 位则视为"没有下一个"。
     const QWORD base = (QWORD)next * L2P_ENTRIES_PER_REGION;
 
-    return (base > (QWORD)UINT32_MAX) ? FTL_LBA_INVALID : (DWORD)base;
+    if (base > (QWORD)UINT32_MAX)
+    {
+        return FTL_LBA_INVALID;
+    }
+
+    const DWORD base32 = (DWORD)base;
+
+    return base32;
 }
 
 /**
@@ -466,7 +481,10 @@ static inline DWORD lba_next_region_base(DWORD lba)
 static inline DWORD l2p_global_to_local_region(DWORD global_region)
 {
     ASSERT(DIE_MAX != 0U);
-    return global_region / DIE_MAX;
+
+    const DWORD local = global_region / DIE_MAX;
+
+    return local;
 }
 
 /**
@@ -478,7 +496,9 @@ static inline DWORD l2p_global_to_local_region(DWORD global_region)
  */
 static inline DWORD l2p_local_to_global_region(DWORD local_region, BYTE die)
 {
-    return (local_region * DIE_MAX) + die;
+    const DWORD global = (local_region * DIE_MAX) + die;
+
+    return global;
 }
 
 /**
@@ -492,7 +512,10 @@ static inline DWORD l2p_local_to_global_region(DWORD local_region, BYTE die)
 static inline BOOL l2p_region_owned_by(DWORD global_region, BYTE die)
 {
     ASSERT(DIE_MAX != 0U);
-    return (global_region % DIE_MAX) == die;
+
+    const BOOL owned = (global_region % DIE_MAX) == die;
+
+    return owned;
 }
 
 /* ── 位图原语 ──
@@ -506,7 +529,7 @@ static inline BOOL l2p_region_owned_by(DWORD global_region, BYTE die)
  */
 static inline void l2p_bitmap_set(DWORD *bitmap, DWORD bit)
 {
-    bitmap[bit / 32U] |= (1UL << (bit & 31U));
+    bitmap[bit / 32U] |= BIT(bit & 31U);
 }
 
 /**
@@ -517,7 +540,7 @@ static inline void l2p_bitmap_set(DWORD *bitmap, DWORD bit)
  */
 static inline void l2p_bitmap_clear(DWORD *bitmap, DWORD bit)
 {
-    bitmap[bit / 32U] &= ~(1UL << (bit & 31U));
+    bitmap[bit / 32U] &= ~BIT(bit & 31U);
 }
 
 /**
@@ -529,7 +552,7 @@ static inline void l2p_bitmap_clear(DWORD *bitmap, DWORD bit)
  */
 static inline BOOL l2p_bitmap_test_bit(const DWORD *bitmap, DWORD bit)
 {
-    return (bitmap[bit / 32U] & (1UL << (bit & 31U))) != 0U;
+    return bit_mask_any(bitmap[bit / 32U], BIT(bit & 31U));
 }
 
 /**
@@ -573,7 +596,9 @@ static inline BOOL l2p_region_dirty_live(const l2p_cache_s *cache, DWORD region)
  */
 static inline BOOL l2p_has_flush_inflight(const l2p_cache_s *cache)
 {
-    return cache->inflight.flush != 0U;
+    const BOOL inflight = cache->inflight.flush != 0U;
+
+    return inflight;
 }
 
 /**
@@ -589,7 +614,11 @@ static inline BOOL l2p_has_flush_inflight(const l2p_cache_s *cache)
  */
 static inline BOOL l2p_cache_any_inflight(const l2p_cache_s *cache)
 {
-    return (cache->inflight.load > 0U) || (cache->inflight.flush > 0U);
+    const BOOL loading  = cache->inflight.load > 0U;
+    const BOOL flushing = cache->inflight.flush > 0U;
+    const BOOL any      = loading || flushing;
+
+    return any;
 }
 
 /** @brief 某 LBA 所属 region 的 line 进度代数（GC 的依赖活性判据；未驻留 = 0）。 */

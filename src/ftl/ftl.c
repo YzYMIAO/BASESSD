@@ -27,6 +27,7 @@
 #include "bbt.h"
 #include "cache_batch.h"
 #include "checkpoint.h"
+#include "ssd_types.h"
 #if defined(FC_NAND_TEST_ENABLE)
 #    include "fault_inject.h" /* 测试镜像专属注入点；生产构建整段裁掉（宏隔离） */
 #endif
@@ -117,8 +118,8 @@ static void ftl_periodic_tick(ftl_ctx_s *ftl, BOOL bbt_due)
  */
 static void ftl_bg_tick_task(void *context, DWORD now_ms)
 {
-    (void)context;
-    (void)now_ms;
+    SSD_DISCARD(context);
+    SSD_DISCARD(now_ms);
 
     const DWORD now     = platform_now_ms();
     const BOOL  bbt_due = (s_bbt_last_ms == 0U) || ((now - s_bbt_last_ms) >= BBT_FLUSH_INTERVAL_MS);
@@ -242,7 +243,7 @@ static void SSD_CODE_FAST ftl_cache_seq_idle_check(ftl_ctx_s *ftl)
  * @param targets 板级物理拓扑
  * @return true 至少一个 die 且往返自检通过；false 无 die / 越界
  */
-BOOL ftl_topology_build(const nand_target_info_s targets[CH_NUM][CE_NUM])
+SSD_CODE_FAST BOOL ftl_topology_build(const nand_target_info_s targets[CH_NUM][CE_NUM])
 {
     memset(g_chcelun_table, 0xFF, sizeof(g_chcelun_table));
     for (BYTE die = 0U; die < FTL_DIE_MAX; die++)
@@ -503,7 +504,7 @@ ftl_ctx_s *ftl_instance_get(BYTE die)
  * @param die 紧凑 die 号（< DIE_MAX）
  * @return FTL_OK；FTL_ERROR 重复初始化 / 本 target 无 L2P cache / 元数据候选池构建失败
  */
-ftl_status_e ftl_instance_init(BYTE die)
+SSD_CODE_FAST ftl_status_e ftl_instance_init(BYTE die)
 {
     ftl_ctx_s *ftl = ftl_instance_get(die); /* 同时校验 die < DIE_MAX */
 
@@ -564,7 +565,7 @@ ftl_status_e ftl_instance_init(BYTE die)
  *
  * 只调用一次，且必须在所有实例 ftl_init 之前。
  */
-void ftl_global_init(void)
+SSD_CODE_FAST void ftl_global_init(void)
 {
     // 公共 boot 入口的 once 守卫与后台节拍时间戳：NOLOAD 段随机残留会让启动被
     // 误判为「重复初始化」（直接拒绝）或让首次 BBT 节拍不确定。
@@ -591,7 +592,7 @@ void ftl_global_init(void)
  * 路由必须早于实例 boot：恢复期的 full metadata rebuild 会抽完成表，路由为 NULL
  * 时完成无法派发，job 永久卡死。
  */
-void ftl_device_init(void)
+SSD_CODE_FAST void ftl_device_init(void)
 {
     ASSERT(!s_device_prepared);
     if (s_device_prepared != false)
@@ -710,7 +711,7 @@ DWORD ftl_host_lba_max(void)
  * 周期与内部策略由 FTL 决定，调用者不需要知道。
  * 重复调用会被拒绝（debug ASSERT；release 记日志后返回，不重复注册）。
  */
-void ftl_timer_tasks_start(void)
+SSD_CODE_FAST void ftl_timer_tasks_start(void)
 {
     ASSERT(!s_timers_started);
     if (s_timers_started != false)
@@ -803,6 +804,10 @@ void ftl_service(ftl_ctx_s *ftl)
     // 组状态仍由 pending 持有，scheduler item 只承载调度坐标。
     ftl_sched_run_host(ftl);
 
+    // [svc] 异步页拷贝推进：启动队列头 / 处理完成与错误（完成 ⇒ 命令 copy_state=READY，
+    // 下一轮 fc_service 才允许 encode；失败 ⇒ 整窗命令 ERROR，FC 按派发失败结算）。
+    cache_batch_copy_step(ftl);
+
     // 安全网：序列跨 host 段/命令保持打开等同一 LBA 流的下一段；孤儿序列超时关闭。
     ftl_cache_seq_idle_check(ftl);
 
@@ -821,7 +826,7 @@ void ftl_service(ftl_ctx_s *ftl)
         wb_trigger_s trigger;
         memset(&trigger, 0, sizeof(trigger));
         trigger.kind = WBUF_TRIGGER_MAYBE_FLUSH_IDLE;
-        (void)wb_handle(ftl->wbuf, &trigger, NULL);
+        SSD_DISCARD(wb_handle(ftl->wbuf, &trigger, NULL));
     }
 
     // [svc] 唯一仲裁入口：后台策略（选档 + token bucket + 按表序提交）→ host（本轮通常

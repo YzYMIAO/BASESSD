@@ -23,9 +23,11 @@
 
 #include "assertion.h"
 #include "bbt.h"
+#include "bit_ops.h"
 #include "checkpoint.h"
 #include "crc.h" /* crc_compute_iso_hdlc：拓扑 fingerprint */
 #include "fc_interface.h"
+#include "field_mask.h"
 #include "ftl.h" /* ftl_ctx_s（服务函数要从实例取 &ftl->alloc） */
 #include "ftl_fc_interface.h"
 #include "ftl_op.h" /* ftl_op_submit / FTL_OP_METADATA */
@@ -34,6 +36,7 @@
 #include "metadata_job.h" /* slot_now / job_reset / 待回收位图（与 metadata_job.c 共用） */
 #include "onfi_1_0.h"
 #include "ssd_compiler.h" /* SSD_CODE_FAST：本节函数级放置到 Flash */
+#include "ssd_types.h"
 
 #include <stddef.h>
 #include <string.h>
@@ -345,8 +348,8 @@ static void md_boot_status_log(const md_dir_cache_s *dir)
     LOGI(LOG_TAG_META "dir_ckpt_seq=%lu dyn=%u cur_blk=%hu/%hu live_blks=%lu count=%hu\r\n",
          dir->ckpt.sequence,
          dyn,
-         (dir->cur.valid[0]) ? dir->cur.block[0] : (WORD)UINT16_MAX,
-         (PLANE_NUM > 1U && dir->cur.valid[1]) ? dir->cur.block[1] : (WORD)UINT16_MAX,
+         (dir->cur.valid[0]) ? dir->cur.block[0] : UINT16_MAX,
+         (PLANE_NUM > 1U && dir->cur.valid[1]) ? dir->cur.block[1] : UINT16_MAX,
          live_blocks,
          dir->count);
 }
@@ -401,7 +404,9 @@ DWORD md_entry_find(const md_dir_cache_s *dir, md_type_e type, WORD id)
 {
     const WORD i = md_entry_index_find(dir, type, id);
 
-    return (i < dir->count) ? dir->entries[i].pba : NAND_PBA_INVALID;
+    const DWORD pba = (i < dir->count) ? dir->entries[i].pba : NAND_PBA_INVALID;
+
+    return pba;
 }
 
 /**
@@ -459,7 +464,7 @@ void md_entry_update(md_dir_cache_s *dir, md_type_e type, WORD id, DWORD new_pba
  */
 static BOOL md_ring_geom_is_valid(const md_ring_s *ring)
 {
-    const BYTE valid_plane_bits = ((1U << PLANE_NUM) - 1U);
+    const BYTE valid_plane_bits = SSD_FIELD_MASK(PLANE_NUM);
 
     if ((ring->block_count < 2U) || (ring->pages_per_record == 0U) || (ring->pages_per_record > PAGES_PER_BLOCK))
     {
@@ -531,7 +536,7 @@ static void md_ring_scan(const md_ring_s *ring, metadata_ring_probe_fn_t probe, 
         }
         else
         {
-            open_blocks |= (1UL << b);
+            open_blocks |= BIT(b);
         }
     }
 
@@ -542,7 +547,7 @@ static void md_ring_scan(const md_ring_s *ring, metadata_ring_probe_fn_t probe, 
 
     for (WORD b = 0U; b < ring->block_count; b++)
     {
-        if ((open_blocks & (1UL << b)) == 0U)
+        if (bit_mask_any(open_blocks, BIT(b)) == false)
         {
             continue;
         }
@@ -674,7 +679,7 @@ SSD_CODE_FAST DWORD md_ring_addr_plane(const md_ring_s *ring, const ftl_topo_s *
         return NAND_PBA_INVALID; /* 槽位越界：release 也必须拒绝（判据 9）*/
     }
 
-    const DWORD record_in_block = (DWORD)(record_idx % rpb);
+    const DWORD record_in_block = (record_idx % rpb);
     const DWORD block           = ring->blocks[record_idx / rpb];
     const DWORD page            = (record_in_block * ring->pages_per_record) + page_in_record;
 
@@ -744,7 +749,7 @@ SSD_CODE_FAST ftl_status_e md_ring_locate(const md_ring_s *ring, metadata_ring_p
     }
     else
     {
-        (void)md_ring_locate_fallback(probe, ctx, total, out);
+        SSD_DISCARD(md_ring_locate_fallback(probe, ctx, total, out));
     }
 
     // ⑤ 写点由**已校验的**最新 record 推（不能沿用扫描的廉价结果：它可能没通过
@@ -756,15 +761,15 @@ SSD_CODE_FAST ftl_status_e md_ring_locate(const md_ring_s *ring, metadata_ring_p
     {
         if ((out->newest_idx % rpb) == (rpb - 1U))
         {
-            out->write_idx = (WORD)((((out->newest_idx / rpb) + 1U) % ring->block_count) * rpb);
+            out->write_idx = ((((out->newest_idx / rpb) + 1U) % ring->block_count) * rpb);
         }
         else
         {
-            WORD w = (WORD)((out->newest_idx + 1U) % total);
+            WORD w = ((out->newest_idx + 1U) % total);
 
             if ((w % rpb) != 0U)
             {
-                w = (WORD)((w + 1U) % total);
+                w = ((w + 1U) % total);
             }
             out->write_idx = w;
         }
@@ -1049,7 +1054,7 @@ static WORD md_pool_collect(md_ring_s *ring, const alc_s *alloc, const md_pool_s
     }
 
     // 停止点 = min(硬下界, candidates 数组容量)：两者任一到达后继续扫也不会再收。
-    const WORD spare_end = (WORD)FTL_METADATA_AREA_END;
+    const WORD spare_end = FTL_METADATA_AREA_END;
     const WORD target    = (spec->min_blocks < MD_RING_MAX_BLOCKS) ? spec->min_blocks : MD_RING_MAX_BLOCKS;
     WORD       used      = 0U;
 
@@ -1304,7 +1309,7 @@ void md_pool_service(ftl_ctx_s *ftl)
         jrn->state.ring_full        = false; /* 新候选池可能已补回 spare */
         memset(jrn->job.page_buf, 0xFF, sizeof(jrn->job.page_buf));
 
-        (void)jrn_page_scan_latest(journal, &latest, &read_error);
+        SSD_DISCARD(jrn_page_scan_latest(journal, &latest, &read_error));
 
         // floor 取当前序号，保证 resume 不回退；merge_floor 取最近 CP 水位，
         // 阻止跨 CP 的旧条目就地合并。
@@ -1394,7 +1399,7 @@ static void md_region_copy_commit(md_dir_cache_s *dir, DWORD old, DWORD new_pba)
     // 在 CP_RECLAIM 里擦。
     if ((old_g != UINT16_MAX) && (md_handle_is_compacting(dir) == false) && md_log_block_is_idle(dir, old_g))
     {
-        (void)md_reclaim_mark(dir, old_g);
+        SSD_DISCARD(md_reclaim_mark(dir, old_g));
     }
 }
 
@@ -1687,7 +1692,7 @@ void md_log_area_restore(md_dir_cache_s *dir, alc_s *alloc)
             ftl_block_set_state(b, FTL_BLOCK_STATE_LOG);
             ftl_block_clear_valid(b);
             ftl_block_set_sb(b, FTL_BLOCK_NO_SB);
-            (void)md_reclaim_mark(dir, g);
+            SSD_DISCARD(md_reclaim_mark(dir, g));
             n_reclaim++;
         }
     }
@@ -1756,7 +1761,7 @@ SSD_CODE_FAST BOOL md_log_rotate(md_dir_cache_s *dir, alc_s *alloc, BYTE plane, 
 
         if (md_slot_is_reserved(dir, gblock) == false)
         {
-            (void)md_reclaim_mark(dir, gblock);
+            SSD_DISCARD(md_reclaim_mark(dir, gblock));
             dir->cur.valid[plane] = false;
         }
     }
@@ -1807,7 +1812,7 @@ SSD_CODE_FAST BOOL md_log_rotate(md_dir_cache_s *dir, alc_s *alloc, BYTE plane, 
     // ⚠ 有在飞写回槽位时不能登记：槽里的数据还没进 Directory。
     if (had_cur && (dir->l2p_live[old_cur] == 0U) && (md_slot_is_reserved(dir, old_cur) == false))
     {
-        (void)md_reclaim_mark(dir, old_cur);
+        SSD_DISCARD(md_reclaim_mark(dir, old_cur));
     }
 
     // 抗碎片：刚换到新日志块 ⇒ 块内有整 PAGES_PER_BLOCK 个空槽，正好够把多个稀疏
@@ -2009,7 +2014,12 @@ SSD_CODE_FAST __attribute__((noinline)) BOOL md_slot_is_reserved(const md_dir_ca
  */
 static BOOL md_dir_ckpt_header_is_valid(DWORD magic, WORD chunk_count, DWORD layout_version)
 {
-    return (magic == DIR_CKPT_MAGIC) && (chunk_count == DIR_CKPT_PAGE_COUNT) && (layout_version == FTL_MEDIA_LAYOUT_VERSION);
+    const BOOL magic_ok  = (magic == DIR_CKPT_MAGIC);
+    const BOOL chunks_ok = (chunk_count == DIR_CKPT_PAGE_COUNT);
+    const BOOL layout_ok = (layout_version == FTL_MEDIA_LAYOUT_VERSION);
+    const BOOL valid     = magic_ok && chunks_ok && layout_ok;
+
+    return valid;
 }
 
 /**
@@ -2116,7 +2126,7 @@ void md_dir_ckpt_page_build(const md_dir_cache_s *dir, DWORD seq, BYTE chunk, md
  */
 void md_dir_ckpt_commit(md_dir_cache_s *dir, md_dir_ckpt_write_s *w)
 {
-    dir->ckpt.write_idx = (WORD)((w->idx + 1U) % md_ring_total_records(&w->ring));
+    dir->ckpt.write_idx = ((w->idx + 1U) % md_ring_total_records(&w->ring));
 
     if (w->ok && (dir->ckpt.dirty_gen == dir->ckpt.covered_gen))
     {
@@ -2167,7 +2177,10 @@ BOOL md_dir_ckpt_write_advance(md_dir_ckpt_write_s *w, BOOL failed)
         w->ok = false;
     }
     w->chunk = (BYTE)(w->chunk + 1U);
-    return (w->chunk >= DIR_CKPT_PAGE_COUNT);
+
+    const BOOL last_chunk = (w->chunk >= DIR_CKPT_PAGE_COUNT);
+
+    return last_chunk;
 }
 
 /**
@@ -2397,14 +2410,14 @@ void md_dir_ckpt_write_abort(md_dir_cache_s *dir, md_dir_ckpt_write_s *w)
     {
         // 块首槽要擦除：中止可能发生在擦除失败或擦除后写了一半 ⇒ 整块作废，
         // 跳到下一块的槽 0。
-        const WORD next_block = (WORD)(((dir->ckpt.write_idx / rpb) + 1U) % w->ring.block_count);
+        const WORD next_block = (((dir->ckpt.write_idx / rpb) + 1U) % w->ring.block_count);
 
         dir->ckpt.write_idx = (WORD)(next_block * rpb);
     }
     else
     {
         // 块中槽：本块已在块首擦过，当前槽可能被写了一半；消费该槽即可。
-        dir->ckpt.write_idx = (WORD)((dir->ckpt.write_idx + 1U) % total);
+        dir->ckpt.write_idx = ((dir->ckpt.write_idx + 1U) % total);
     }
 
     md_dir_ckpt_abort(dir, w->owner);
@@ -2424,7 +2437,9 @@ static ftl_status_e md_dir_ckpt_record_probe(void *ctx, WORD record_idx, BOOL fu
 {
     const dir_ckpt_probe_ctx_s *c = (const dir_ckpt_probe_ctx_s *)ctx;
 
-    return full ? md_dir_ckpt_record_probe_full(c, record_idx, out_sequence) : md_dir_ckpt_record_probe_cheap(c, record_idx, out_sequence);
+    const ftl_status_e status = (full != false) ? md_dir_ckpt_record_probe_full(c, record_idx, out_sequence) : md_dir_ckpt_record_probe_cheap(c, record_idx, out_sequence);
+
+    return status;
 }
 
 /**
@@ -2667,7 +2682,7 @@ ftl_status_e md_load(md_dir_cache_s *dir, alc_s *alloc, const DWORD *total_write
         // loc=0 且 newest<N ⇒ 找到了，看 seq 是否与写侧对得上。
         // ⚠ 必须 INFO：本函数在 ftl_init 里跑，早于 CLI ⇒ `log level debug` 是开机后
         // 才敲的，LOGD 在此处永远看不到。
-        LOGI(LOG_TAG_META "dir_ckpt load: loc=%d newest=%hu seq=%lu\r\n", (int)status, loc.newest_idx, dir->ckpt.sequence);
+        LOGI(LOG_TAG_META "dir_ckpt load: loc=%d newest=%hu seq=%lu\r\n", status, loc.newest_idx, dir->ckpt.sequence);
 
         if ((status != FTL_OK) || (loc.newest_idx == UINT16_MAX))
         {

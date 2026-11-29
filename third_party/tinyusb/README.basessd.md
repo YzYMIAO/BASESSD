@@ -60,7 +60,7 @@ src/portable/synopsys/dwc2/dwc2_type.h
 
 ## 本仓补丁（**唯一的 src/ 修改**，RISK-USB-06 / RISK-USB-11）
 
-本仓在 `src/class/msc/` 下的修改共 **6 组**，全部带 `【本仓补丁】` 注释：
+本仓在 `src/class/msc/` 下的修改共 **7 组**，全部带 `【本仓补丁】` 注释：
 
 | # | 位置（函数 / 文件） | 修改 | 用途 |
 |---|---|---|---|
@@ -70,6 +70,7 @@ src/portable/synopsys/dwc2/dwc2_type.h
 | 4 | `tud_msc_cbw_info_cb`（`msc_device.c` 声明/weak 实现/READ/WRITE 命令起点调用；`msc_device.h` 声明） | 命令起点把 CBW 的总 block_count / 起始 LBA / FUA 位交给应用 | FTL cache 序列 `cmd_remaining` 的唯一来源（RISK-USB-11）+ FUA（RISK-USB-05 改判） |
 | 5 | `mscd_xfer_cb`（OUT data 阶段） | 回调返回 `TUD_MSC_RET_ASYNC` ⇒ 置 `pending_io` 并返回，等 `tud_msc_async_io_done` | UNMAP（带 data-out 的 SCSI 命令）异步完成 |
 | 6 | `proc_async_io_done` default / `proc_read_io_data` ERROR / `proc_write_io_data` ERROR | 仅当 `sense_key == 0` 才用默认 NOT READY 覆盖 | 保留应用设置的 deferred MEDIUM ERROR sense |
+| 7 | `tud_msc_xfer_buf_get_cb` / `tud_msc_xfer_buf_put_cb` / `tud_msc_xfer_buf_available` + `proc_read10_cmd` / `proc_write10_cmd` / `proc_io_retry` / `mscd_reset`；`CFG_TUD_MSC_APP_XFER_BUF` / `CFG_TUD_MSC_CTRL_BUFSIZE` | READ/WRITE 数据 chunk 由应用 ring 提供；协议栈按 buffer 取/还，无空闲时暂停并在归还后恢复；reset 归还未转给应用的 buffer；内部 epbuf 只留控制/SCSI 响应大小 | 去掉 HIL bounce 拷贝，host 数据直接落 chunk 缓冲（主流多缓冲），控制缓冲不再挤占 chunk 尺寸 |
 
 上游 MSC 的异步完成只覆盖 READ_10 / WRITE_10；无数据 SCSI 命令（`SYNCHRONIZE
 CACHE(10)`）的 `TUD_MSC_RET_ASYNC` 会被当成失败。本仓的 FLUSH 必须异步（否则
@@ -77,7 +78,7 @@ host 回调里自旋会饿死 USB 事件队列），故有 #1~#3。
 
 升级 TinyUSB 时必须：
 
-1. `grep -rn "【本仓补丁】" third_party/tinyusb/src` 对照本表**全部 6 组**检查是否已重套；
+1. `grep -rn "【本仓补丁】" third_party/tinyusb/src` 对照本表**全部 7 组**检查是否已重套；
 2. 回归「H2testw 跑到结束不 halt / `[FTL] flush took` 正常」；
 3. 回归「连续大顺序写跨 chunk」：`tud_msc_cbw_info_cb` 缺失会让 `cmd_remaining` 恒 0，
    序列提前收尾（功能不坏，吞吐/序列行为退化，编译期完全无声）；

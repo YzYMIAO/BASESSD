@@ -20,12 +20,14 @@
 
 #include "assertion.h"
 #include "bbt.h" /* bbt_mark_bad */
+#include "bit_ops.h"
 #include "fc_interface.h"
 #include "ftl.h"              /* ftl_ctx_s（含 pending[] / cache / rr_page_scratch） */
 #include "ftl_fc_interface.h" /* ftl_async_read_page / ftl_cmd_read_data */
 #include "ftl_op.h"           /* ftl_op_submit / FTL_OP_READ_RECOVERY */
 #include "log.h"
 #include "onfi_1_0.h"
+#include "ssd_types.h"
 #include "timer.h"
 
 #include <string.h>
@@ -266,7 +268,7 @@ static void rr_read_handle_callback(rr_handle_s *rr, fc_cmd_s *cmd, const fc_cmd
 
     if (fc_cmd_status_is_success(completion->status))
     {
-        (void)ftl_cmd_read_data(cmd, rr->page_scratch, FTL_READ_USER_SIZE);
+        SSD_DISCARD(ftl_cmd_read_data(cmd, rr->page_scratch, FTL_READ_USER_SIZE));
         rr->recovered = true;
         rr->stage     = RR_STAGE_PLANE_END;
         return;
@@ -391,14 +393,14 @@ static void rr_settle_plane(rr_handle_s *rr)
         // · 好块首次不可纠 ⇒ 完整现场（PBA/PAA/plane/block/page/cw + 解码状态）⇒ 限流。
         char stbuf[48];
 
-        (void)fc_cmd_status_str(rr->last_status, stbuf, sizeof(stbuf));
+        SSD_DISCARD(fc_cmd_status_str(rr->last_status, stbuf, sizeof(stbuf)));
 
         if (already_bad)
         {
             rr->already_bad_reads++;
 
             const DWORD word = (DWORD)gblock / 32U;
-            const DWORD bit  = 1UL << ((DWORD)gblock % 32U);
+            const DWORD bit  = BIT(gblock % 32U);
 
             if ((rr->already_bad_logged[word] & bit) == 0U)
             {
@@ -413,7 +415,7 @@ static void rr_settle_plane(rr_handle_s *rr)
             // 首次不可纠：dump 与失败 PBA/LBA 相关的最近写轨迹（判二次编程/写后读坏）。
             alc_trace_dump(rr->alloc, lba, fail_pba);
 
-            (void)bbt_mark_bad(rr->alloc, gblock);
+            SSD_DISCARD(bbt_mark_bad(rr->alloc, gblock));
         }
     }
     else
@@ -850,7 +852,7 @@ void rr_handle(rr_handle_s *rr)
 void ftl_read_recovery_op_callback(ftl_ctx_s *ftl, const fc_cmd_status_s *completion, void *ctx)
 {
     // 形参由完成派发签名固定；release 下 ASSERT 裁空 ⇒ 显式丢弃（H30）。
-    (void)ftl;
+    SSD_DISCARD(ftl);
 
     WORD      cmd_id = completion->cmd_id;
     fc_cmd_s *cmd    = fc_command_lookup(cmd_id);

@@ -218,7 +218,7 @@ static inline DWORD lba_to_global_region(DWORD glba)
 static inline BYTE lba_2_die(QWORD lba)
 {
     ASSERT(DIE_MAX != 0U);
-    return (BYTE)(((lba >> L2P_REGION_SHIFT) % DIE_MAX));
+    return (((lba >> L2P_REGION_SHIFT) % DIE_MAX));
 }
 
 /**

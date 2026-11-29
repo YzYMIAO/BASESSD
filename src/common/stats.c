@@ -13,6 +13,7 @@
 #include "lifetime.h" /* host 字节总数（--delta 吞吐） */
 #include "log.h"
 #include "platform.h" /* platform_now_ms */
+#include "ssd_types.h"
 
 #include <stdio.h> /* snprintf（字段显示名/CSV） */
 #include <string.h>
@@ -116,35 +117,14 @@ static DWORD stats_value_read(const BYTE *base, const stats_name_s *name)
 }
 
 /**
- * @brief 按宽度写一个标量字段（只用于 counter 清零）
+ * @brief 按字段宽度把一个标量清零（counter clear 专用）
  *
- * @param base  宿主对象
- * @param name  字段描述
- * @param value 写入值（调用者只传 0）
+ * @param base 宿主对象
+ * @param name 字段描述（width 由名字表保证合法）
  */
-static void stats_value_store(BYTE *base, const stats_name_s *name, DWORD value)
+static void stats_value_clear(BYTE *base, const stats_name_s *name)
 {
-    BYTE *field = &base[name->offset];
-
-    switch (name->width)
-    {
-        case STATS_U8:
-            *field = (BYTE)value;
-            break;
-        case STATS_U16:
-        {
-            const WORD v = (WORD)value;
-
-            memcpy(field, &v, sizeof(v));
-            break;
-        }
-        case STATS_U32:
-            memcpy(field, &value, sizeof(value));
-            break;
-        default:
-            ASSERT(false);
-            break;
-    }
+    memset(&base[name->offset], 0, (size_t)name->width);
 }
 
 /**
@@ -196,7 +176,7 @@ static BOOL stats_entry_matches(const char *module, BYTE inst, const char *name,
 
         while ((*q >= '0') && (*q <= '9'))
         {
-            value  = (value * 10U) + (DWORD)(*q - '0');
+            value  = (value * 10U) + (*q - '0');
             digits = true;
             q++;
             if (value > 0xFEU)
@@ -270,11 +250,11 @@ static void stats_field_name(const char *name, BYTE index, char *out, size_t siz
 {
     if (name != NULL)
     {
-        (void)snprintf(out, size, "%s", name);
+        SSD_DISCARD(snprintf(out, size, "%s", name));
     }
     else
     {
-        (void)snprintf(out, size, "s%hhu", index);
+        SSD_DISCARD(snprintf(out, size, "s%hhu", index));
     }
 }
 
@@ -462,8 +442,8 @@ static void stats_log_hist_text(const char *field, const stats_hist_s *hist, BOO
     {
         char       line[96];
         size_t     pos   = 0U;
-        const BYTE first = (BYTE)(row * STATS_HIST_CELLS_PER_ROW);
-        const BYTE last  = (BYTE)(((first + STATS_HIST_CELLS_PER_ROW) < STATS_HIST_LABEL_NUM) ? (first + STATS_HIST_CELLS_PER_ROW) : STATS_HIST_LABEL_NUM);
+        const BYTE first = (row * STATS_HIST_CELLS_PER_ROW);
+        const BYTE last  = (((first + STATS_HIST_CELLS_PER_ROW) < STATS_HIST_LABEL_NUM) ? (first + STATS_HIST_CELLS_PER_ROW) : STATS_HIST_LABEL_NUM);
 
         line[0] = '\0';
 
@@ -729,7 +709,7 @@ static WORD stats_hist_total(void)
  * @param count  条目数
  * @return true 注册/更新成功；false 参数非法或容量不足
  */
-BOOL stats_register(const char *module, BYTE inst, void *base, const stats_name_s *names, BYTE count)
+void stats_register(const char *module, BYTE inst, void *base, const stats_name_s *names, BYTE count)
 {
     ASSERT(module != NULL);
     ASSERT(base != NULL);
@@ -739,13 +719,13 @@ BOOL stats_register(const char *module, BYTE inst, void *base, const stats_name_
     if ((module == NULL) || (base == NULL) || (names == NULL) || (count == 0U))
     {
         LOGE(LOG_TAG_STAT "register: invalid argument\r\n");
-        return false;
+        return;
     }
     if (stats_names_valid(module, names, count) == false)
     {
         ASSERT(false);
         LOGE(LOG_TAG_STAT "register: bad name table module=%s\r\n", module);
-        return false;
+        return;
     }
 
     const BYTE existing = stats_find_group(module, inst);
@@ -758,17 +738,17 @@ BOOL stats_register(const char *module, BYTE inst, void *base, const stats_name_
         {
             ASSERT(false);
             LOGE(LOG_TAG_STAT "register: count mismatch module=%s inst=%hhu\r\n", module, inst);
-            return false;
+            return;
         }
         s_groups[existing].base  = base;
         s_groups[existing].names = names;
-        return true;
+        return;
     }
 
     if (s_group_count >= STATS_GROUP_MAX)
     {
         LOGE(LOG_TAG_STAT "register: group table full (%u) module=%s\r\n", STATS_GROUP_MAX, module);
-        return false;
+        return;
     }
 
     stats_group_s *g = &s_groups[s_group_count];
@@ -785,11 +765,11 @@ BOOL stats_register(const char *module, BYTE inst, void *base, const stats_name_
     if (stats_reindex() == false)
     {
         s_group_count--;
-        (void)stats_reindex();
+        SSD_DISCARD(stats_reindex());
         LOGE(LOG_TAG_STAT "register: entry table full (%u) module=%s\r\n", STATS_ENTRY_MAX, module);
-        return false;
+        return;
     }
-    return true;
+    return;
 }
 
 /**
@@ -802,7 +782,7 @@ BOOL stats_register(const char *module, BYTE inst, void *base, const stats_name_
  * @param count  条目数（>0）
  * @return true 注册成功；false 组未注册 / 参数非法 / 直方图总数超限
  */
-BOOL stats_register_hist(const char *module, BYTE inst, void *base, const stats_hist_name_s *hists, BYTE count)
+void stats_register_hist(const char *module, BYTE inst, void *base, const stats_hist_name_s *hists, BYTE count)
 {
     ASSERT(module != NULL);
     ASSERT(base != NULL);
@@ -812,13 +792,13 @@ BOOL stats_register_hist(const char *module, BYTE inst, void *base, const stats_
     if ((module == NULL) || (base == NULL) || (hists == NULL) || (count == 0U))
     {
         LOGE(LOG_TAG_STAT "register_hist: invalid argument\r\n");
-        return false;
+        return;
     }
     if (stats_hist_names_valid(module, hists, count) == false)
     {
         ASSERT(false);
         LOGE(LOG_TAG_STAT "register_hist: bad name table module=%s\r\n", module);
-        return false;
+        return;
     }
 
     const BYTE index = stats_find_group(module, inst);
@@ -827,7 +807,7 @@ BOOL stats_register_hist(const char *module, BYTE inst, void *base, const stats_
     {
         ASSERT(false);
         LOGE(LOG_TAG_STAT "register_hist: group missing module=%s inst=%hhu\r\n", module, inst);
-        return false;
+        return;
     }
 
     stats_group_s *g = &s_groups[index];
@@ -836,7 +816,7 @@ BOOL stats_register_hist(const char *module, BYTE inst, void *base, const stats_
     {
         ASSERT(false);
         LOGE(LOG_TAG_STAT "register_hist: base mismatch module=%s inst=%hhu\r\n", module, inst);
-        return false;
+        return;
     }
 
     const WORD old = g->hist_count;
@@ -845,13 +825,13 @@ BOOL stats_register_hist(const char *module, BYTE inst, void *base, const stats_
     if (sum > STATS_HIST_TOTAL_MAX)
     {
         LOGE(LOG_TAG_STAT "register_hist: hist table full (%u) module=%s\r\n", STATS_HIST_TOTAL_MAX, module);
-        return false;
+        return;
     }
 
     g->base       = base;
     g->hists      = hists;
     g->hist_count = count;
-    return true;
+    return;
 }
 
 /**
@@ -900,7 +880,7 @@ BOOL stats_print(const char *prefix, stats_format_e format)
     const BOOL csv     = (format == STATS_FORMAT_CSV) ? true : false;
 
     ASSERT(format < STATS_FORMAT_NUM);
-    (void)stats_group_order(order);
+    SSD_DISCARD(stats_group_order(order));
 
     for (BYTE k = 0U; k < s_group_count; k++)
     {
@@ -976,7 +956,7 @@ void stats_list(void)
 {
     BYTE order[STATS_GROUP_MAX];
 
-    (void)stats_group_order(order);
+    SSD_DISCARD(stats_group_order(order));
     LOGI(LOG_TAG_STAT "groups=%hu\r\n", s_group_count);
 
     for (BYTE k = 0U; k < s_group_count; k++)
@@ -1028,7 +1008,7 @@ BOOL stats_delta(const char *prefix)
     BYTE order[STATS_GROUP_MAX];
     BOOL printed = false;
 
-    (void)stats_group_order(order);
+    SSD_DISCARD(stats_group_order(order));
 
     const DWORD now_ms = platform_now_ms();
 
@@ -1129,7 +1109,7 @@ void stats_clear(const char *prefix)
 
             if ((n->kind == STATS_COUNTER) && (stats_entry_matches(g->module, g->inst, n->name, prefix) != false))
             {
-                stats_value_store(g->base, n, 0U);
+                stats_value_clear(g->base, n);
             }
         }
 

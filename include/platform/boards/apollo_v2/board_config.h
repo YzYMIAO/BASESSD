@@ -45,6 +45,8 @@
 /* 控制台波特率（sys_init 调 usart_init 使用）。 */
 #define BOARD_CONSOLE_BAUD 115200U
 
+/* NAND 数据面固定走 MDMA；本板不再提供 PIO 产品后端选择。 */
+
 /*
  * TIM6 是 timer 调度器的 1 ms 心跳：APB1=100 MHz 且 APB1 分频=2 ⇒ 内核时钟
  * 200 MHz，arr=1000-1、psc=200-1。系统毫秒时基由 SysTick/HAL tick 提供。

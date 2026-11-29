@@ -26,6 +26,7 @@
 #include "ftl_op.h" /* ftl_op_submit / FTL_OP_METADATA */
 #include "log.h"
 #include "onfi_1_0.h"
+#include "ssd_types.h"
 #include "timer.h"
 
 #include <string.h>
@@ -242,7 +243,7 @@ static BOOL md_reclaim_take(md_dir_cache_s *dir, WORD *out)
     {
         const WORD  g    = ((dir->reclaim.scan + i) % FTL_BLOCK_TOTAL);
         const DWORD word = dir->reclaim.bitmap[g >> 5U];
-        const DWORD bit  = 1UL << (g & 31U);
+        const DWORD bit  = BIT(g & 31U);
 
         if ((word & bit) != 0U)
         {
@@ -269,7 +270,7 @@ static void md_reclaim_clear(md_dir_cache_s *dir, WORD g)
     }
 
     DWORD *word = &dir->reclaim.bitmap[g >> 5U];
-    DWORD  bit  = 1UL << (g & 31U);
+    DWORD  bit  = BIT(g & 31U);
 
     if ((*word & bit) != 0U)
     {
@@ -298,7 +299,7 @@ BOOL md_reclaim_mark(md_dir_cache_s *dir, WORD g)
     }
 
     DWORD *word = &dir->reclaim.bitmap[g >> 5U];
-    DWORD  bit  = 1UL << (g & 31U);
+    DWORD  bit  = BIT(g & 31U);
 
     if ((*word & bit) != 0U)
     {
@@ -353,7 +354,7 @@ static void md_reclaim_handle_callback(md_dir_cache_s *dir, md_handle_s *j, fc_c
         if (j->reclaim_fail_count >= MD_RECLAIM_FAIL_MAX)
         {
             LOGE(LOG_TAG_META "reclaim erase failed blk=%hu x%hhu — mark BAD\r\n", j->reclaim_gblock, j->reclaim_fail_count);
-            (void)bbt_mark_bad(dir->alloc, j->reclaim_gblock);
+            SSD_DISCARD(bbt_mark_bad(dir->alloc, j->reclaim_gblock));
             md_log_release(dir, j->reclaim_gblock); /* BAD 也要结算 borrow 配额 */
             md_reclaim_clear(dir, j->reclaim_gblock);
             j->reclaim_fail_count  = 0U;
@@ -393,7 +394,7 @@ void md_reclaim_mark_all(md_dir_cache_s *dir, const alc_s *alloc)
         {
             continue;
         }
-        (void)md_reclaim_mark(dir, g);
+        SSD_DISCARD(md_reclaim_mark(dir, g));
     }
 }
 
@@ -437,11 +438,11 @@ static ftl_status_e md_submit(md_dir_cache_s *dir, md_submit_op_e op, DWORD addr
             break;
         default:
             ASSERT_DEFAULT(md_submit_op_e);
-            (void)ftl_cmd_class_set(saved);
+            SSD_DISCARD(ftl_cmd_class_set(saved));
             return FTL_ERROR;
     }
 
-    (void)ftl_cmd_class_set(saved);
+    SSD_DISCARD(ftl_cmd_class_set(saved));
 
     if (st != FTL_OK)
     {
@@ -798,7 +799,7 @@ static void md_handle_abort(md_dir_cache_s *dir)
 
     if ((j->victim != UINT16_MAX) && (dir->l2p_live[j->victim] == 0U))
     {
-        (void)md_reclaim_mark(dir, j->victim);
+        SSD_DISCARD(md_reclaim_mark(dir, j->victim));
     }
 
     md_handle_reset(dir);
@@ -933,7 +934,7 @@ static void md_handle_step(md_dir_cache_s *dir)
                         // 换 **victim 所在 plane** 的当前块（搬移目标就在那个 plane）。
                         const BYTE vp = (j->victim != UINT16_MAX) ? ftl_gblock_plane(j->victim) : 0U;
 
-                        (void)md_log_rotate(dir, alloc, (vp < PLANE_NUM) ? vp : 0U, true);
+                        SSD_DISCARD(md_log_rotate(dir, alloc, (vp < PLANE_NUM) ? vp : 0U, true));
                     }
                     return;
                 }
@@ -989,7 +990,7 @@ static void md_handle_step(md_dir_cache_s *dir)
                 if (md_submit(dir, MD_SUBMIT_ERASE, addr, NULL, 0U) != FTL_OK)
                 {
                     // 背压：位保持置位，下轮重试（md_handle_stall 可能已 abort，位仍保留）。
-                    (void)md_handle_stall(dir);
+                    SSD_DISCARD(md_handle_stall(dir));
                     return;
                 }
 
@@ -1050,7 +1051,7 @@ static void md_handle_step(md_dir_cache_s *dir)
                 if (r == MD_DIR_CKPT_BUSY)
                 {
                     // 另一个 writer（CP job）正在写目录检查点：背压重试。
-                    (void)md_handle_stall(dir);
+                    SSD_DISCARD(md_handle_stall(dir));
                     return;
                 }
                 if (r == MD_DIR_CKPT_CLEAN)
@@ -1071,7 +1072,7 @@ static void md_handle_step(md_dir_cache_s *dir)
             case MD_JOB_CP_DIR_CKPT_ERASE:
                 if (md_submit(dir, MD_SUBMIT_ERASE_MULTI, j->dir_ckpt.base, NULL, 0U) != FTL_OK)
                 {
-                    (void)md_handle_stall(dir);
+                    SSD_DISCARD(md_handle_stall(dir));
                 }
                 return;
 
@@ -1123,7 +1124,7 @@ static void md_handle_step(md_dir_cache_s *dir)
 
                 if (md_submit(dir, MD_SUBMIT_WRITE_MIRROR, aaddr, &page, page_size) != FTL_OK)
                 {
-                    (void)md_handle_stall(dir);
+                    SSD_DISCARD(md_handle_stall(dir));
                 }
                 return;
             }
@@ -1151,7 +1152,7 @@ static void md_handle_step(md_dir_cache_s *dir)
 
                 if (md_submit(dir, MD_SUBMIT_ERASE, addr, NULL, 0U) != FTL_OK)
                 {
-                    (void)md_handle_stall(dir);
+                    SSD_DISCARD(md_handle_stall(dir));
                 }
                 return;
             }
@@ -1299,7 +1300,7 @@ static void md_cp_write_handle_callback(md_dir_cache_s *dir, md_handle_s *j, fc_
     {
         // 读页到写完成之间，前台写回把该副本移到了更新的位置 ⇒ 不能再拿旧页覆盖。
         // 新槽已写但未登记，只是死页；让下一轮重新扫描当前 Directory。
-        LOGD(LOG_TAG_META "compact: region %hu copy=%d superseded (%08lx -> %08lx), skip commit\r\n", j->cur_region, (int)j->cur_copy, j->cur_source, current);
+        LOGD(LOG_TAG_META "compact: region %hu copy=%d superseded (%08lx -> %08lx), skip commit\r\n", j->cur_region, j->cur_copy, j->cur_source, current);
         j->slot  = NAND_PBA_INVALID;
         j->phase = MD_JOB_CP_READ;
         return;
@@ -1334,7 +1335,7 @@ static void md_cp_reclaim_handle_callback(md_dir_cache_s *dir, md_handle_s *j, f
     if (failed)
     {
         LOGW(LOG_TAG_META "compact: victim erase failed blk=%hu — 登记重试\r\n", j->victim);
-        (void)md_reclaim_mark(dir, j->victim);
+        SSD_DISCARD(md_reclaim_mark(dir, j->victim));
     }
     else
     {
@@ -1358,7 +1359,7 @@ static void md_dir_ckpt_write_handle_callback(md_handle_s *j, fc_cmd_s *cmd, BOO
     fc_command_release(cmd->cmd_id);
     j->waiting = false;
 
-    (void)md_dir_ckpt_write_advance(&j->dir_ckpt, failed); /* 失败整条作废，页序仍前进 */
+    SSD_DISCARD(md_dir_ckpt_write_advance(&j->dir_ckpt, failed)); /* 失败整条作废，页序仍前进 */
 }
 
 /**
@@ -1401,7 +1402,7 @@ static void md_dir_ckpt_erase_handle_callback(md_dir_cache_s *dir, md_handle_s *
 void ftl_metadata_op_callback(ftl_ctx_s *ftl, const fc_cmd_status_s *completion, void *ctx)
 {
     // 形参由完成派发签名固定；release 下 ASSERT 裁空 ⇒ 显式丢弃（H30）。
-    (void)ftl;
+    SSD_DISCARD(ftl);
     md_dir_cache_s *dir = (md_dir_cache_s *)ctx;
 
     fc_cmd_s *cmd = fc_command_lookup(completion->cmd_id);

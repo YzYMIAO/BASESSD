@@ -14,6 +14,7 @@
  *   · host 写 admission。
  */
 
+#include "bit_ops.h"
 #include "ftl_type.h"
 #include "ssd_types.h"
 #include "stats.h"
@@ -98,7 +99,7 @@ typedef enum FTL_WORK_STATE_E
 } ftl_work_state_e;
 
 /* 依赖位；L2P flush 等 metadata slot。 */
-#define FTL_WORK_DEP_MD_SLOT (1UL << 0U)
+#define FTL_WORK_DEP_MD_SLOT BIT(0U)
 
 #define FTL_SCHED_ITEM_MAGIC (0x5A5AU) /* item 未被复用时必须是该值 */
 

@@ -63,6 +63,9 @@ typedef struct SSD_REQUEST_S
     BOOL  start_timed; /* true = start_us 有效 */
 #endif
     ftl_io_req_s io; /* 子请求复用模板（lba/buffer/count 循环内改写） */
+    /* 读页就绪（可选，USB 流式读）：FTL 逐 subop 回调；ctx 由前端给。 */
+    void (*on_page_ready)(void *ctx, QWORD lba, DWORD count);
+    void *on_page_ready_ctx;
 } ssd_req_s;
 
 #if SSD_STATS_ENABLE
@@ -90,6 +93,14 @@ void ssd_request_note_bad_status(void);
  * @param request 请求（start_timed 为 false 时直接返回）
  */
 void ssd_request_note_latency(ssd_req_s *request);
+
+/**
+ * @brief 记录一次读页就绪延迟（submit → 该 subop 数据就位）
+ *
+ * @param request 请求（start_timed 为 false 时直接返回）
+ * @param us      延迟（µs）
+ */
+void ssd_request_note_page_latency(const ssd_req_s *request, DWORD us);
 #endif
 
 /**

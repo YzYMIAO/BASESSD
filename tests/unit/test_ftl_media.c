@@ -20,6 +20,7 @@
 #include "migrate.h"
 #include "munit.h"
 #include "power_failure_recovery.h"
+#include "ssd_types.h"
 #include "timer.h"
 #include "wear_leveling.h"
 
@@ -38,8 +39,8 @@ static cp_header_s s_cp_hdr;
  * 既减少固定组合、又持续压非对齐起点 / 跨 pair / 跨 region。 */
 static const char        *s_io_count_values[] = {"1", "7", "8", "9", "64", NULL};
 static MunitParameterEnum s_io_params[]       = {
-    {(char *)"count", s_io_count_values},
-    {           NULL,              NULL},
+    {"count", s_io_count_values},
+    {   NULL,              NULL},
 };
 
 static DWORD media_atou(const char *s)
@@ -76,8 +77,8 @@ void ftl_ut_media_session_reset(void)
 
 static MunitResult test_media_live(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s *ftl = ftl_ut_live();
 
@@ -92,18 +93,18 @@ static MunitResult test_media_live(const MunitParameter params[], void *data)
 
 static void *media_setup(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ut_topology_init();
-    (void)ftl_ut_live();
+    SSD_DISCARD(ftl_ut_live());
     fi_reset(); /* 注入状态是进程级的：漏一次复位会静默污染后续用例 */
     return NULL;
 }
 
 static void media_teardown(void *fixture)
 {
-    (void)fixture;
+    SSD_DISCARD(fixture);
 
     /* 排空 FTL/FC 再交给下一个套件：用例可能把后台命令（journal / CP / BBT）的提交
      * 留在最后一次泵之后，其完成会滞留 FC 的 CQ。speed 套件的 `test_setup` 不会重跑
@@ -181,8 +182,8 @@ static void media_assert_zero_buf(const BYTE *buf, DWORD bytes)
 
 static MunitResult test_format_and_roundtrip(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s *ftl = ftl_ut_live();
 
@@ -212,8 +213,8 @@ static MunitResult test_format_and_roundtrip(const MunitParameter params[], void
 
 static MunitResult test_cross_region_roundtrip(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s *ftl = ftl_ut_live();
 
@@ -245,7 +246,7 @@ static MunitResult test_cross_region_roundtrip(const MunitParameter params[], vo
 
 static MunitResult test_host_io_matrix(const MunitParameter params[], void *data)
 {
-    (void)data;
+    SSD_DISCARD(data);
 
     const DWORD count = media_atou(munit_parameters_get(params, "count"));
 
@@ -253,7 +254,7 @@ static MunitResult test_host_io_matrix(const MunitParameter params[], void *data
     media_prepare(ftl_ut_live());
 
     /* 偏移在尾窗内随机；种子由 munit 固定，失败可用 --seed 原样重放。 */
-    const DWORD off = (DWORD)munit_rand_int_range(0, (int)(FTL_UT_LBA_WINDOW - count));
+    const DWORD off = munit_rand_int_range(0, (int)(FTL_UT_LBA_WINDOW - count));
     const DWORD lba = ftl_ut_lba_base() + off;
 
     for (DWORD i = 0U; i < (count * FTL_IU_BYTES); i++)
@@ -283,8 +284,8 @@ static MunitResult test_host_io_matrix(const MunitParameter params[], void *data
 
 static MunitResult test_host_io_random(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ut_trace_begin();
     media_prepare(ftl_ut_live());
@@ -294,8 +295,8 @@ static MunitResult test_host_io_random(const MunitParameter params[], void *data
         /* munit_rand_int_range 的上界是**闭区间**：写 +1 会抽到 65，
          * count*512 越过 s_io_buf[64*512] 512B，正好踩进 s_cp_handle 的
          * active/waiting/phase（实测 0x30044800）⇒ quiesce 永远读不到 idle。 */
-        const DWORD count = (DWORD)munit_rand_int_range(1, (int)FTL_UT_MATRIX_LBAS);
-        const DWORD off   = (DWORD)munit_rand_int_range(0, (int)(FTL_UT_LBA_WINDOW - count));
+        const DWORD count = munit_rand_int_range(1, (int)FTL_UT_MATRIX_LBAS);
+        const DWORD off   = munit_rand_int_range(0, (int)(FTL_UT_LBA_WINDOW - count));
         const DWORD lba   = ftl_ut_lba_base() + off;
 
         munit_assert_uint32(count, <=, FTL_UT_MATRIX_LBAS);
@@ -331,8 +332,8 @@ static MunitResult test_host_io_random(const MunitParameter params[], void *data
 
 static MunitResult test_flush_reboot_readback(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ut_trace_begin();
     media_prepare(ftl_ut_live());
@@ -367,8 +368,8 @@ static MunitResult test_flush_reboot_readback(const MunitParameter params[], voi
 
 static MunitResult test_trim_no_resurrection(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ut_trace_begin();
     media_prepare(ftl_ut_live());
@@ -466,8 +467,8 @@ static MunitResult test_trim_no_resurrection(const MunitParameter params[], void
 
 static MunitResult test_preload_region_zero_and_high(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ut_trace_begin();
     media_prepare(ftl_ut_live());
@@ -512,8 +513,8 @@ static MunitResult test_preload_region_zero_and_high(const MunitParameter params
 
 static MunitResult test_journal_barrier_cp_progress(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ut_trace_begin();
     media_prepare(ftl_ut_live());
@@ -612,8 +613,8 @@ static MunitResult test_journal_barrier_cp_progress(const MunitParameter params[
 
 static MunitResult test_gc_progress(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ut_trace_begin();
     media_prepare(ftl_ut_live());
@@ -646,11 +647,11 @@ static MunitResult test_gc_progress(const MunitParameter params[], void *data)
 
     if (ftl->alloc.hot_sb.is_open)
     {
-        (void)alc_super_close(&ftl->alloc, FTL_TEMP_HOT);
+        SSD_DISCARD(alc_super_close(&ftl->alloc, FTL_TEMP_HOT));
     }
     if (ftl->alloc.cold_sb.is_open)
     {
-        (void)alc_super_close(&ftl->alloc, FTL_TEMP_COLD);
+        SSD_DISCARD(alc_super_close(&ftl->alloc, FTL_TEMP_COLD));
     }
 
     munit_assert_uint32(ftl->alloc.closed_sb_count, >, 0U);
@@ -730,8 +731,8 @@ static MunitResult test_gc_progress(const MunitParameter params[], void *data)
 
 static MunitResult test_wl_progress(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ut_trace_begin();
     media_prepare(ftl_ut_live());
@@ -755,11 +756,11 @@ static MunitResult test_wl_progress(const MunitParameter params[], void *data)
 
     if (a->hot_sb.is_open)
     {
-        (void)alc_super_close(a, FTL_TEMP_HOT);
+        SSD_DISCARD(alc_super_close(a, FTL_TEMP_HOT));
     }
     if (a->cold_sb.is_open)
     {
-        (void)alc_super_close(a, FTL_TEMP_COLD);
+        SSD_DISCARD(alc_super_close(a, FTL_TEMP_COLD));
     }
 
     /* 造 UBI 判据：used SB 低擦除、空闲块高擦除。 */
@@ -840,8 +841,8 @@ static MunitResult test_wl_progress(const MunitParameter params[], void *data)
 
 static MunitResult test_cp_probe_clean_media(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ut_trace_begin();
     media_prepare(ftl_ut_live());
@@ -890,8 +891,8 @@ static void media_erase_bbt_pool(alc_s *a)
 
 static MunitResult test_bbt_persist(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ut_trace_begin();
     media_prepare(ftl_ut_live());
@@ -953,8 +954,8 @@ static MunitResult test_bbt_persist(const MunitParameter params[], void *data)
 
 static MunitResult test_format_in_progress_resume(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ut_trace_begin();
     media_prepare(ftl_ut_live());
@@ -1021,8 +1022,8 @@ static MunitResult test_format_in_progress_resume(const MunitParameter params[],
 
 static MunitResult test_cp_corrupt_refuse_format(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ut_trace_begin();
     media_prepare(ftl_ut_live());
@@ -1075,8 +1076,8 @@ static MunitResult test_cp_corrupt_refuse_format(const MunitParameter params[], 
 
 static const char        *s_failc_arm_values[] = {"1", "2", "last", NULL};
 static MunitParameterEnum s_failc_params[]     = {
-    {(char *)"arm", s_failc_arm_values},
-    {         NULL,               NULL},
+    {"arm", s_failc_arm_values},
+    { NULL,               NULL},
 };
 
 /* cache_failc_abort — cache program 成员的 FAIL_CACHE 中止与回滚。
@@ -1096,7 +1097,7 @@ static MunitParameterEnum s_failc_params[]     = {
 
 static MunitResult test_cache_failc_abort(const MunitParameter params[], void *data)
 {
-    (void)data;
+    SSD_DISCARD(data);
 
     const char *arm_s = munit_parameters_get(params, "arm");
 
@@ -1126,7 +1127,7 @@ static MunitResult test_cache_failc_abort(const MunitParameter params[], void *d
      * 把已确认前缀改变）。 */
     if (ftl->alloc.hot_sb.is_open)
     {
-        (void)alc_super_close(&ftl->alloc, FTL_TEMP_HOT);
+        SSD_DISCARD(alc_super_close(&ftl->alloc, FTL_TEMP_HOT));
     }
 
     /* ① 旧内容：作为「未确认页应回滚到旧映射」的判据（不假设介质是空的）。 */
@@ -1249,8 +1250,8 @@ static MunitResult test_cache_failc_abort(const MunitParameter params[], void *d
 
 static MunitResult test_journal_write_fail_wal_stall(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ut_trace_begin();
     media_prepare(ftl_ut_live());
@@ -1339,8 +1340,8 @@ static MunitResult test_journal_write_fail_wal_stall(const MunitParameter params
 
 static MunitResult test_bbt_ring_reload(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ut_trace_begin();
     media_prepare(ftl_ut_live());
@@ -1480,8 +1481,8 @@ static WORD media_ledger_total(const alc_s *a)
 
 static MunitResult test_boot_restore_reconcile(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ut_trace_begin();
     media_prepare(ftl_ut_live());
@@ -1526,8 +1527,8 @@ static MunitResult test_boot_restore_reconcile(const MunitParameter params[], vo
 
 static MunitResult test_cache_seq_cross_block(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ut_trace_begin();
     media_prepare(ftl_ut_live());
@@ -1586,8 +1587,8 @@ static MunitResult test_cache_seq_cross_block(const MunitParameter params[], voi
 
 static MunitResult test_cache_early_ack_read_visible(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ut_trace_begin();
     media_prepare(ftl_ut_live());
@@ -1640,8 +1641,8 @@ static MunitResult test_cache_early_ack_read_visible(const MunitParameter params
 
 static MunitResult test_cache_early_ack_flush_barrier(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ut_trace_begin();
     media_prepare(ftl_ut_live());
@@ -1701,8 +1702,8 @@ static MunitResult test_cache_early_ack_flush_barrier(const MunitParameter param
 
 static MunitResult test_cache_failc_undo_read_error(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ut_trace_begin();
     media_prepare(ftl_ut_live());
@@ -1755,8 +1756,8 @@ static MunitResult test_cache_failc_undo_read_error(const MunitParameter params[
 
 static MunitResult test_cache_cmt_writeback_retire(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ut_trace_begin();
     media_prepare(ftl_ut_live());
@@ -1824,29 +1825,29 @@ static MunitResult test_cache_cmt_writeback_retire(const MunitParameter params[]
 /* ══ 子套件 /ftl/media/e2e/：真 NAND 端到端（破坏性）══ */
 
 MunitTest g_ftl_media_e2e_tests[] = {
-    {                   (char *)"media_live",                    test_media_live, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
-    {         (char *)"format_and_roundtrip",          test_format_and_roundtrip, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
-    {       (char *)"cross_region_roundtrip",        test_cross_region_roundtrip, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
-    {        (char *)"flush_reboot_readback",         test_flush_reboot_readback, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
-    {         (char *)"trim_no_resurrection",          test_trim_no_resurrection, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
-    { (char *)"preload_region_zero_and_high",  test_preload_region_zero_and_high, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
-    {  (char *)"journal_barrier_cp_progress",   test_journal_barrier_cp_progress, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
-    { (char *)"journal_write_fail_wal_stall",  test_journal_write_fail_wal_stall, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
-    {            (char *)"cache_failc_abort",             test_cache_failc_abort, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, s_failc_params},
-    { (char *)"cache_early_ack_read_visible",  test_cache_early_ack_read_visible, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
-    {  (char *)"cache_failc_undo_read_error",   test_cache_failc_undo_read_error, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
-    {(char *)"cache_early_ack_flush_barrier", test_cache_early_ack_flush_barrier, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
-    {        (char *)"cache_seq_cross_block",         test_cache_seq_cross_block, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
-    {   (char *)"cache_cmt_writeback_retire",    test_cache_cmt_writeback_retire, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
-    {                  (char *)"gc_progress",                   test_gc_progress, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
-    {                  (char *)"wl_progress",                   test_wl_progress, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
-    {         (char *)"cp_probe_clean_media",          test_cp_probe_clean_media, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
-    {               (char *)"host_io_matrix",                test_host_io_matrix, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,    s_io_params},
-    {               (char *)"host_io_random",                test_host_io_random, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
-    {                  (char *)"bbt_persist",                   test_bbt_persist, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
-    {              (char *)"bbt_ring_reload",               test_bbt_ring_reload, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
-    {     (char *)"cp_corrupt_refuse_format",      test_cp_corrupt_refuse_format, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
-    {    (char *)"format_in_progress_resume",     test_format_in_progress_resume, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
-    {       (char *)"boot_restore_reconcile",        test_boot_restore_reconcile, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
-    {                                   NULL,                               NULL,        NULL,           NULL,             MUNIT_TEST_OPTION_NONE,           NULL},
+    {                   "media_live",                    test_media_live, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
+    {         "format_and_roundtrip",          test_format_and_roundtrip, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
+    {       "cross_region_roundtrip",        test_cross_region_roundtrip, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
+    {        "flush_reboot_readback",         test_flush_reboot_readback, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
+    {         "trim_no_resurrection",          test_trim_no_resurrection, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
+    { "preload_region_zero_and_high",  test_preload_region_zero_and_high, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
+    {  "journal_barrier_cp_progress",   test_journal_barrier_cp_progress, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
+    { "journal_write_fail_wal_stall",  test_journal_write_fail_wal_stall, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
+    {            "cache_failc_abort",             test_cache_failc_abort, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, s_failc_params},
+    { "cache_early_ack_read_visible",  test_cache_early_ack_read_visible, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
+    {  "cache_failc_undo_read_error",   test_cache_failc_undo_read_error, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
+    {"cache_early_ack_flush_barrier", test_cache_early_ack_flush_barrier, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
+    {        "cache_seq_cross_block",         test_cache_seq_cross_block, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
+    {   "cache_cmt_writeback_retire",    test_cache_cmt_writeback_retire, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
+    {                  "gc_progress",                   test_gc_progress, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
+    {                  "wl_progress",                   test_wl_progress, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
+    {         "cp_probe_clean_media",          test_cp_probe_clean_media, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
+    {               "host_io_matrix",                test_host_io_matrix, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,    s_io_params},
+    {               "host_io_random",                test_host_io_random, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
+    {                  "bbt_persist",                   test_bbt_persist, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
+    {              "bbt_ring_reload",               test_bbt_ring_reload, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
+    {     "cp_corrupt_refuse_format",      test_cp_corrupt_refuse_format, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
+    {    "format_in_progress_resume",     test_format_in_progress_resume, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
+    {       "boot_restore_reconcile",        test_boot_restore_reconcile, media_setup, media_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,           NULL},
+    {                           NULL,                               NULL,        NULL,           NULL,             MUNIT_TEST_OPTION_NONE,           NULL},
 };

@@ -27,6 +27,7 @@
 #include "log.h"
 #include "metadata.h" /* metadata_ring_*（BBT 池轮转原语）*/
 #include "onfi_1_0.h"
+#include "ssd_types.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -52,7 +53,8 @@
 // 在 ~96 列的终端上不折行（取 16 会到 167，必折）。
 #define BBT_MAP_COLS_PER_PLANE (8U)
 
-#define BBT_MAP_ENTRY_W (4U) /* 每格固定宽：最大块号 "2047" 也放得下 */
+#define BBT_MAP_ENTRY_W     (4U)                   /* 每格固定宽：最大块号 "2047" 也放得下 */
+#define BBT_MAP_ENTRY_W_INT ((int)BBT_MAP_ENTRY_W) /* printf %* 宽度：一次类型化 */
 
 #define BBT_MAP_GROUP_W (BBT_MAP_COLS_PER_PLANE * (BBT_MAP_ENTRY_W + 1U) - 1U) /* 一组宽度：n 个定宽格 + n-1 空格 */
 
@@ -136,7 +138,7 @@ ftl_status_e bbt_spare_refill(alc_s *alloc, BYTE plane)
  */
 static ftl_status_e bbt_record_probe(void *ctx, WORD record_idx, BOOL full, DWORD *out_sequence)
 {
-    (void)full;
+    SSD_DISCARD(full);
 
     bbt_probe_ctx_s *c = (bbt_probe_ctx_s *)ctx;
 
@@ -459,7 +461,7 @@ ftl_status_e bbt_mark_bad(alc_s *alloc, WORD gblock)
     // mig_job_finish 按“victim 全 plane 原值”查不到它（该 plane 已是 NO_PLANE）⇒
     // 条目永久留下、plane_count 变 0 ⇒ GC/WL 永远跳过 ⇒ Closed 列表槽泄漏到满，
     // 之后关闭 SB 全部失败、写入报错。
-    (void)alc_super_closed_drop_plane(alloc, ftl_gblock_plane(gblock), ftl_gblock_block(gblock));
+    SSD_DISCARD(alc_super_closed_drop_plane(alloc, ftl_gblock_plane(gblock), ftl_gblock_block(gblock)));
 
     alloc->bad_count++;
     bbt_dirty_note(alloc);
@@ -709,7 +711,7 @@ static void bbt_write_kick(alc_s *alloc)
     }
 
     LOGE(LOG_TAG_BBT "record write submit failed — 标坏 ring 块并重建候选池\r\n");
-    (void)bbt_ring_block_mark_bad(alloc);
+    SSD_DISCARD(bbt_ring_block_mark_bad(alloc));
 
     alloc->bbt.handle.phase   = BBT_JOB_IDLE;
     alloc->bbt.handle.waiting = false;
@@ -772,7 +774,7 @@ static void bbt_erase_handle_callback(alc_s *alloc, fc_cmd_s *cmd, const fc_cmd_
         // pools->dirty ⇒ md_pool_service 重建候选池；下一次 job 在新池上重新定位。
         // 若重建也凑不齐（metadata 区耗尽），md_pool_service 会置 rebuild_required 并
         // 在日志里显性化，不会静默循环。
-        (void)bbt_ring_block_mark_bad(alloc);
+        SSD_DISCARD(bbt_ring_block_mark_bad(alloc));
 
         alloc->bbt.handle.phase   = BBT_JOB_IDLE;
         alloc->bbt.handle.waiting = false;
@@ -830,7 +832,7 @@ static void bbt_factory_scan(alc_s *alloc)
     }
 
     // 将扫描结果写入 NAND BBT
-    (void)bbt_store(alloc);
+    SSD_DISCARD(bbt_store(alloc));
 }
 
 /* ── format ── */
@@ -901,7 +903,7 @@ ftl_status_e bbt_format_erase(alc_s *alloc)
     // **不清 format_in_progress**：清标志归 pfr_media_format 的提交点
     // （initial Checkpoint 已读回），否则擦除后复位会让下次开机拒绝格式化。
     bbt_dirty_note(alloc);
-    (void)bbt_store(alloc);
+    SSD_DISCARD(bbt_store(alloc));
 
     return FTL_OK;
 }
@@ -1234,18 +1236,18 @@ void bbt_print_bad_map(alc_s *alloc, BOOL do_erase)
 
                 if (block >= BLOCKS_PER_PLANE)
                 {
-                    n += snprintf(&line[n], sizeof(line) - (size_t)n, "%*s", (int)BBT_MAP_ENTRY_W, ""); /* 末排不满：留空 */
+                    n += snprintf(&line[n], sizeof(line) - (size_t)n, "%*s", BBT_MAP_ENTRY_W_INT, ""); /* 末排不满：留空 */
                 }
                 else if (bbt_probe_block_bad(alloc, plane, block, do_erase))
                 {
                     // 坏块打**本 plane 的绝对块号**（0..BLOCKS_PER_PLANE-1），不是排内列号：
                     // 列号每排重新计数，读图的人得自己算 排号×列数+列号，且 1~2 位的数字
                     // 与 `FF` 并排极易被误读成十六进制字节值。
-                    n += snprintf(&line[n], sizeof(line) - (size_t)n, "%*hu", (int)BBT_MAP_ENTRY_W, block);
+                    n += snprintf(&line[n], sizeof(line) - (size_t)n, "%*hu", BBT_MAP_ENTRY_W_INT, block);
                 }
                 else
                 {
-                    n += snprintf(&line[n], sizeof(line) - (size_t)n, "%*s", (int)BBT_MAP_ENTRY_W, "FF"); /* 好块 */
+                    n += snprintf(&line[n], sizeof(line) - (size_t)n, "%*s", BBT_MAP_ENTRY_W_INT, "FF"); /* 好块 */
                 }
             }
         }
@@ -1272,7 +1274,7 @@ void ftl_bbt_op_callback(ftl_ctx_s *ftl, const fc_cmd_status_s *completion, void
 {
     alc_s *alloc = (alc_s *)ctx;
 
-    (void)ftl; /* 实例无关：ctx 就是本实例的 allocator */
+    SSD_DISCARD(ftl); /* 实例无关：ctx 就是本实例的 allocator */
 
     fc_cmd_s *cmd = fc_command_lookup(completion->cmd_id);
 

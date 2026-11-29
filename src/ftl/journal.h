@@ -292,7 +292,9 @@ static inline DWORD jrn_page_writes(const l2p_jrn_s *journal)
  */
 static inline BOOL jrn_is_idle(const l2p_jrn_s *journal)
 {
-    return journal->handle.job.phase == JRN_IDLE;
+    const BOOL idle = journal->handle.job.phase == JRN_IDLE;
+
+    return idle;
 }
 
 /**
@@ -340,7 +342,9 @@ static inline DWORD jrn_persisted_seq(const l2p_jrn_s *journal)
  */
 static inline BOOL jrn_seq_after(DWORD a, DWORD b)
 {
-    return ((int32_t)(a - b) > 0);
+    const BOOL after = ((int32_t)(a - b) > 0);
+
+    return after;
 }
 
 /**
@@ -352,7 +356,9 @@ static inline BOOL jrn_seq_after(DWORD a, DWORD b)
  */
 static inline BOOL jrn_seq_ge(DWORD a, DWORD b)
 {
-    return ((int32_t)(a - b) >= 0);
+    const BOOL ge = ((int32_t)(a - b) >= 0);
+
+    return ge;
 }
 
 /**
@@ -376,7 +382,9 @@ static inline BOOL jrn_has_write_failure(const l2p_jrn_s *journal)
  */
 static inline BOOL jrn_has_pending_entries(const l2p_jrn_s *journal)
 {
-    return journal->handle.state.current_entry != 0U;
+    const BOOL pending = journal->handle.state.current_entry != 0U;
+
+    return pending;
 }
 
 /**

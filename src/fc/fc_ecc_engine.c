@@ -17,9 +17,11 @@
 #include "fc_ecc_engine.h"
 
 #include "assertion.h"
+#include "bit_ops.h"
 #include "fc_bch_engine.h"
 #include "fc_interface.h" /* FC_BUFFER_DATA_SIZE / FC_BUFFER_POOL_CW_SIZE（入口上界与 LDPC 分支用） */
 #include "log.h"
+#include "ssd_types.h"
 
 #include <stddef.h>
 #include <string.h>
@@ -110,7 +112,7 @@ static void fc_ldpc_qc_build_base(void)
                     break;
                 }
             }
-            used_rows |= (1U << row);
+            used_rows |= BIT(row);
             shift            = fc_ldpc_lcg_rand(&seed) % QC_Z;
             g_h_base[row][c] = (int8_t)shift;
         }
@@ -214,7 +216,7 @@ static void fc_ldpc_qc_encode(const BYTE *data_in, BYTE *data_out)
         for (i = 0; i < w; i++)
         {
             DWORD chk = g_col_to_check[bit_pos][i];
-            parity[chk / 8U] ^= (1U << (chk % 8U));
+            parity[chk / 8U] ^= BIT(chk % 8U);
         }
     }
 
@@ -316,7 +318,7 @@ static fc_status_e fc_ldpc_qc_decode(fc_ldpc_qc_s *qc, BYTE *data)
             {
                 if (col_failures[var] >= threshold)
                 {
-                    data[var / 8U] ^= (1U << (var % 8U));
+                    data[var / 8U] ^= BIT(var % 8U);
                     flipped++;
                 }
             }
@@ -539,9 +541,9 @@ fc_status_e fc_ecc_decode(BYTE *data, WORD data_length, BYTE *err_bits)
         for (i = 0U; i < nerr; i++)
         {
             unsigned int bit_pos = errloc[i];
-            if (bit_pos < (unsigned int)(data_length * 8U))
+            if (bit_pos < (data_length * 8U))
             {
-                data[bit_pos / 8U] ^= (1U << (bit_pos % 8U));
+                data[bit_pos / 8U] ^= BIT(bit_pos % 8U);
             }
         }
 
@@ -560,7 +562,7 @@ fc_status_e fc_ecc_decode(BYTE *data, WORD data_length, BYTE *err_bits)
     // 码长 n=4224bit=528B（520B 数据 + 8B parity），内部直接
     // 按 528B 操作 buffer。buffer 实际分配为 FC_BUFFER_POOL_CW_SIZE(528)，
     // 访问安全。此处显式抑制未使用参数警告。
-    (void)data_length;
+    SSD_DISCARD(data_length);
     return fc_ldpc_qc_decode(g_qc, data);
 
 #else

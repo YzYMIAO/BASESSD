@@ -37,6 +37,7 @@
  */
 
 #include "allocator.h"
+#include "bit_ops.h"
 #include "ftl_capacity.h"
 #include "ftl_config.h"    /* PBA/地址编码；几何量见 ftl_geometry.h */
 #include "ftl_interface.h" /* ftl_media_layout_version（介质布局版本）*/
@@ -225,7 +226,7 @@
 /* 固定池使用的 plane 集合：目录检查点/Checkpoint/BBT 用 multi-plane program 把同一页
  * 写全部 plane；Journal 用页号奇偶交错（i & 1）落在前两个 plane。
  * 由 PLANE_NUM 派生，不写死 0x03。 */
-#define METADATA_MIRROR_PLANE_MASK (((1U << PLANE_NUM) - 1U))
+#define METADATA_MIRROR_PLANE_MASK GENMASK(PLANE_NUM - 1U, 0U)
 
 /* ── 介质布局版本（NAND 上持久化格式的版本号）──
  * 任何改变**介质格式或块布局**的改动（结构体字段 / 块号 / 记录格式 / 字段位序语义）
@@ -806,7 +807,7 @@ static inline BYTE md_ring_plane_at(BYTE plane_mask, BYTE idx)
 {
     for (BYTE p = 0U; p < PLANE_NUM; p++)
     {
-        if ((plane_mask & (1U << p)) != 0U)
+        if (bit_mask_any(plane_mask, BIT(p)))
         {
             if (idx == 0U)
             {
@@ -829,7 +830,7 @@ static inline BYTE md_ring_plane_count(BYTE plane_mask)
 
     for (BYTE p = 0U; p < PLANE_NUM; p++)
     {
-        if ((plane_mask & (1U << p)) != 0U)
+        if (bit_mask_any(plane_mask, BIT(p)))
         {
             n++;
         }
@@ -844,7 +845,9 @@ static inline BYTE md_ring_plane_count(BYTE plane_mask)
  */
 static inline WORD md_ring_records_per_block(const md_ring_s *ring)
 {
-    return (PAGES_PER_BLOCK / ring->pages_per_record);
+    const WORD records = PAGES_PER_BLOCK / ring->pages_per_record;
+
+    return records;
 }
 
 /**
@@ -854,7 +857,9 @@ static inline WORD md_ring_records_per_block(const md_ring_s *ring)
  */
 static inline WORD md_ring_total_records(const md_ring_s *ring)
 {
-    return (ring->block_count * md_ring_records_per_block(ring));
+    const WORD total = ring->block_count * md_ring_records_per_block(ring);
+
+    return total;
 }
 
 /* ── 第二副本（L2）── */
@@ -885,7 +890,9 @@ static inline BOOL md_cursor_is_in_bounds(const md_dir_cache_s *dir)
  */
 static inline DWORD md_backup_find(const md_dir_cache_s *dir, WORD region_id)
 {
-    return (region_id < METADATA_DIR_ENTRIES) ? dir->backup_pba[region_id] : NAND_PBA_INVALID;
+    const DWORD pba = (region_id < METADATA_DIR_ENTRIES) ? dir->backup_pba[region_id] : NAND_PBA_INVALID;
+
+    return pba;
 }
 
 /**

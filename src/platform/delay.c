@@ -14,6 +14,7 @@
 #include "delay.h"
 
 #include "common.h"
+#include "ssd_types.h"
 
 static BOOL  s_delay_initialized;
 static DWORD s_systick_cycles_per_us;
@@ -68,7 +69,9 @@ static DWORD delay_systick_read(DWORD *ms)
         val = delay_port_systick_value();
     }
 
-    return load - val;
+    const DWORD elapsed = load - val;
+
+    return elapsed;
 }
 
 /**
@@ -125,7 +128,10 @@ QWORD delay_time_now_us64(void)
     }
 
     cycles = delay_systick_read(&ms);
-    return ((QWORD)ms * 1000U) + (cycles / s_systick_cycles_per_us);
+
+    const QWORD now_us = ((QWORD)ms * 1000U) + (cycles / s_systick_cycles_per_us);
+
+    return now_us;
 }
 
 BOOL delay_time_elapsed_us(DWORD start_us, WORD timeout_us)
@@ -136,7 +142,9 @@ BOOL delay_time_elapsed_us(DWORD start_us, WORD timeout_us)
     {
         return false;
     }
-    return (now_us - start_us) >= timeout_us;
+    const BOOL elapsed = (now_us - start_us) >= timeout_us;
+
+    return elapsed;
 }
 
 DWORD delay_time_since_us(DWORD start_us)
@@ -147,7 +155,9 @@ DWORD delay_time_since_us(DWORD start_us)
     {
         return 0U;
     }
-    return now_us - start_us;
+    const DWORD since = now_us - start_us;
+
+    return since;
 }
 
 /**
@@ -166,7 +176,9 @@ DWORD delay_max_busy_us(void)
         return 0U;
     }
 
-    return UINT32_MAX / s_systick_cycles_per_us;
+    const DWORD max_us = UINT32_MAX / s_systick_cycles_per_us;
+
+    return max_us;
 }
 /**
  * @brief 执行微秒级忙等待。
@@ -207,7 +219,9 @@ delay_status_e delay_ms_busy(DWORD ms)
     max_us = delay_max_busy_us();
     if ((max_us == 0U) || ((QWORD)ms * 1000ULL > max_us))
     {
-        return (max_us == 0U) ? DELAY_ERR_NOT_INITIALIZED : DELAY_ERR_OUT_OF_RANGE;
+        const delay_status_e status = (max_us == 0U) ? DELAY_ERR_NOT_INITIALIZED : DELAY_ERR_OUT_OF_RANGE;
+
+        return status;
     }
 
     return delay_us_busy(ms * 1000U);
@@ -215,12 +229,12 @@ delay_status_e delay_ms_busy(DWORD ms)
 
 void delay_us(DWORD us)
 {
-    (void)delay_us_busy(us);
+    SSD_DISCARD(delay_us_busy(us));
 }
 
 void delay_ms(DWORD ms)
 {
-    (void)delay_ms_busy(ms);
+    SSD_DISCARD(delay_ms_busy(ms));
 }
 
 /**
@@ -251,5 +265,8 @@ DWORD delay_now_ms(void)
 
 BOOL delay_elapsed_ms(DWORD start_ms, DWORD timeout_ms)
 {
-    return (delay_now_ms() - start_ms) >= timeout_ms;
+    const DWORD elapsed = delay_now_ms() - start_ms;
+    const BOOL  expired = elapsed >= timeout_ms;
+
+    return expired;
 }

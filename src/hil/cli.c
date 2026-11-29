@@ -30,6 +30,7 @@
 #include "pending.h"     /* pend_slot/group_get_count（q） */
 #include "runtime.h"     /* ssd_runtime_pump：CLI 同步等待命令自带泵 */
 #include "ssd_request.h"
+#include "ssd_types.h"
 #include "stack_guard.h"
 #include "stats.h"
 #include "syscalls.h" /* syscalls_heap_used：堆与栈共用 DTCM */
@@ -59,7 +60,7 @@
 
 /* usart_log_write 需要显式长度；字面量统一由本宏取 sizeof，避免手写长度与文本脱节
  * （H4/H6：改文本忘改长度 = 静默截断，写长 = 越界读）。只用于数组/字面量实参。 */
-#define CLI_WRITE(text) (void)usart_log_write((text), sizeof(text) - 1U)
+#define CLI_WRITE(text) SSD_DISCARD(usart_log_write((text), sizeof(text) - 1U))
 
 /* format 在所有构建档保留：release 现场恢复同样要能手动清介质；
  * 它自己打印破坏性警告，并带 BUSY 守卫（有在飞 host 请求时拒绝）。
@@ -194,7 +195,7 @@ static BYTE g_cli_discarding;
  *   （每个 512B），缓冲步进 = FTL_IU_BYTES。故 **n 上限 = 16KB / 512B = 32**。
  *   超出由 controller 的 buffer_size 校验拒绝（写爆 g_wr_buf 是真实隐患）。
  */
-static BYTE g_wr_buf[FTL_READ_USER_SIZE * CW_NUM * PLANE_NUM]; /* 16KB → AXI .bss */
+static BYTE g_wr_buf[FTL_READ_USER_SIZE * CW_NUM * PLANE_NUM] __attribute__((aligned(32))); /* 16KB → AXI .bss */
 
 /* ── wp 诊断缓冲（§七 方案 A 合并可观测性）──
  *
@@ -257,7 +258,7 @@ static void cli_write_prompt(void)
 {
     static const char prompt[] = "ssd> ";
 
-    (void)usart_log_write(prompt, sizeof(prompt) - 1U);
+    SSD_DISCARD(usart_log_write(prompt, sizeof(prompt) - 1U));
 }
 
 /**
@@ -300,7 +301,7 @@ static ftl_ctx_s *cli_ftl_for_lba(QWORD lba)
  */
 static void cli_wp_complete(void *ctx)
 {
-    (void)ctx;
+    SSD_DISCARD(ctx);
 
     if (g_wp_inflight > 0U)
     {
@@ -319,8 +320,8 @@ static void cli_wp_complete(void *ctx)
  */
 static void cli_smart(int argc, char *argv[])
 {
-    (void)argc;
-    (void)argv;
+    SSD_DISCARD(argc);
+    SSD_DISCARD(argv);
 
     lifetime_print(DIE_MAX);
 }
@@ -348,8 +349,8 @@ static void cli_wait_wp(void)
  */
 static void cli_status(int argc, char *argv[])
 {
-    (void)argc;
-    (void)argv;
+    SSD_DISCARD(argc);
+    SSD_DISCARD(argv);
     uart_print_status();
     return;
 }
@@ -489,17 +490,17 @@ static void cli_wr(int argc, char *argv[])
     QWORD n_parsed;
     DWORD n;
 
-    (void)argc;
+    SSD_DISCARD(argc);
 
     if ((!cli_parse_uint(argv[1], &lba)) || (!cli_parse_uint(argv[2], &n_parsed)) || (n_parsed == 0U) || (n_parsed > UINT32_MAX))
     {
         CLI_WRITE("error: invalid lba/n\r\n");
         return;
     }
-    n = (DWORD)n_parsed;
+    n = n_parsed;
     if (n > CLI_MAX_SECTORS)
     {
-        LOGE("error: n exceeds g_wr_buf (max %lu sectors)\r\n", (DWORD)CLI_MAX_SECTORS);
+        LOGE("error: n exceeds g_wr_buf (max %zu sectors)\r\n", CLI_MAX_SECTORS);
         return;
     }
     if (!ssd_controller_lba_range_ok(&g_ctrl, lba, n))
@@ -541,10 +542,10 @@ static void cli_rd(int argc, char *argv[])
         CLI_WRITE("error: invalid lba/n\r\n");
         return;
     }
-    n = (DWORD)n_parsed;
+    n = n_parsed;
     if (n > CLI_MAX_SECTORS)
     {
-        LOGE("error: n exceeds g_wr_buf (max %lu sectors)\r\n", (DWORD)CLI_MAX_SECTORS);
+        LOGE("error: n exceeds g_wr_buf (max %zu sectors)\r\n", CLI_MAX_SECTORS);
         return;
     }
 
@@ -586,7 +587,7 @@ static void cli_tr(int argc, char *argv[])
 {
     QWORD lba;
 
-    (void)argc;
+    SSD_DISCARD(argc);
 
     if (!cli_parse_uint(argv[1], &lba))
     {
@@ -637,7 +638,7 @@ static void cli_wp(int argc, char *argv[])
     BOOL       failed = false;
     ftl_ctx_s *ftl;
 
-    (void)argc;
+    SSD_DISCARD(argc);
 
     /* wp 要绕过的只是「单条 pending entry」（要在飞多组），跨前端 host gate 仍
      * 独占：USB 或其他 CLI 请求在飞、或上一批 wp 未走完（g_wp_buf 仍被未下发的
@@ -653,8 +654,8 @@ static void cli_wp(int argc, char *argv[])
         CLI_WRITE("error: invalid lba/n/k (need n>=1, k>=2)\r\n");
         return;
     }
-    n = (DWORD)n_parsed;
-    k = (DWORD)k_parsed;
+    n = n_parsed;
+    k = k_parsed;
     if ((QWORD)n * (QWORD)k > FTL_LBA_PER_PAIR)
     {
         CLI_WRITE("error: n*k must be <= 8 (one pair window)\r\n");
@@ -749,8 +750,8 @@ static void cli_wp(int argc, char *argv[])
  */
 static void cli_fl(int argc, char *argv[])
 {
-    (void)argc;
-    (void)argv;
+    SSD_DISCARD(argc);
+    SSD_DISCARD(argv);
 
     if (cli_host_submit(SSD_REQUEST_FLUSH, 0U, 1U, g_wr_buf, sizeof(g_wr_buf), 0U) == false)
     {
@@ -776,8 +777,8 @@ static void cli_info(int argc, char *argv[])
     BYTE ce;
     BYTE lun;
 
-    (void)argc;
-    (void)argv;
+    SSD_DISCARD(argc);
+    SSD_DISCARD(argv);
 
     LOGI_IF(g_ctrl.state <= SSD_CONTROLLER_FAILED, "controller state=%s lba_max=%lu\r\n", g_controller_state_names[g_ctrl.state], ssd_controller_host_lba_max(&g_ctrl));
 
@@ -800,11 +801,11 @@ static void cli_info(int argc, char *argv[])
 
         if (timing_result == NAND_RESULT_OK)
         {
-            (void)snprintf(mode_text, sizeof(mode_text), "%hhu", timing_mode);
+            SSD_DISCARD(snprintf(mode_text, sizeof(mode_text), "%hhu", timing_mode));
         }
         else
         {
-            (void)snprintf(mode_text, sizeof(mode_text), "?");
+            SSD_DISCARD(snprintf(mode_text, sizeof(mode_text), "?"));
         }
 
         LOGI("ftl[%hhu][%hhu][%hhu] mode=%s free=%hu op=%hu/%hu spare=%hu/%hu bad=%hu closed=%hu live=%hu thrash=%d miss=%hhu%% cp=%lu cpa=%d jrn=%lu wr=%lu\r\n", ch, ce, lun, mode_text, ftl->alloc.free_count, alc_op_get_count(&ftl->alloc, 0U), alc_op_get_count(&ftl->alloc, 1U), alc_spare_get_count(&ftl->alloc, 0U), alc_spare_get_count(&ftl->alloc, 1U), ftl->alloc.bad_count, ftl->alloc.closed_sb_count, md_live_block_count(ftl->metadata_dir), ftl->cache->thrash.thrashing, ftl->cache->thrash.miss_pct, ftl->cp_handle->cp_state.sequence, ftl->cp_handle->active, ftl->journal->handle.state.sequence_counter, ftl->stats.total_writes);
@@ -816,7 +817,7 @@ static void cli_info(int argc, char *argv[])
         const md_dir_cache_s *md  = ftl->metadata_dir;
         const md_handle_s    *job = &md->handle;
 
-        LOGI_IF((job->phase != MD_JOB_IDLE) || (md->reclaim.count != 0U), "md[%hhu][%hhu][%hhu] phase=%d moved=%hu stall_armed=%d pending=%hu victim=%hu\r\n", ch, ce, lun, job->phase, job->moved, (int)job->submit_deadline.armed, md->reclaim.count, job->victim);
+        LOGI_IF((job->phase != MD_JOB_IDLE) || (md->reclaim.count != 0U), "md[%hhu][%hhu][%hhu] phase=%d moved=%hu stall_armed=%d pending=%hu victim=%hu\r\n", ch, ce, lun, job->phase, job->moved, job->submit_deadline.armed, md->reclaim.count, job->victim);
     }
 
     return;
@@ -849,7 +850,7 @@ static void cli_map(int argc, char *argv[])
     QWORD              lba;
     WORD               g;
 
-    (void)argc;
+    SSD_DISCARD(argc);
 
     if (!cli_parse_uint(argv[1], &lba))
     {
@@ -1005,7 +1006,7 @@ static void cli_addr(int argc, char *argv[])
             return;
         }
         b = &ftl->alloc.blocks[value];
-        LOGI("addr g=%lu plane=%hhu blk=%hu state=%s valid=%hu sb=%hu ec=%lu\r\n", value, ftl_gblock_plane((WORD)value), ftl_gblock_block((WORD)value), ftl_block_state_name(ftl_block_state(b)), b->valid_count, b->sb_id, b->erase_count);
+        LOGI("addr g=%lu plane=%hhu blk=%hu state=%s valid=%hu sb=%hu ec=%lu\r\n", value, ftl_gblock_plane(value), ftl_gblock_block(value), ftl_block_state_name(ftl_block_state(b)), b->valid_count, b->sb_id, b->erase_count);
         return;
     }
 
@@ -1074,8 +1075,8 @@ static void cli_crash(int argc, char *argv[])
  */
 static void cli_stack(int argc, char *argv[])
 {
-    (void)argc;
-    (void)argv;
+    SSD_DISCARD(argc);
+    SSD_DISCARD(argv);
     stack_guard_report();
     LOGI("[STK ] heap_used=%lu B (heap+stack share DTCM)\r\n", syscalls_heap_used());
     return;
@@ -1348,7 +1349,7 @@ static void cli_bbt(int argc, char *argv[])
 
             LOGW("bbt fault: mark gblock=%hu (plane=%hhu block=%hu) BAD (debug injection)\r\n", gblock, plane, block);
 
-            (void)bbt_mark_bad(&ftl->alloc, gblock);
+            SSD_DISCARD(bbt_mark_bad(&ftl->alloc, gblock));
             md_pool_service(ftl); /* 元数据 job 忙时会顺延到下一轮 ftl_service */
 
             LOGW_IF(ftl->alloc.pools->dirty, "bbt fault: pool rebuild deferred (metadata job busy) — run 'pool' again\r\n");
@@ -1403,7 +1404,7 @@ static void cli_bbt(int argc, char *argv[])
 
                 memset(&trigger, 0, sizeof(trigger));
                 trigger.kind = WBUF_TRIGGER_RESET;
-                (void)wb_handle(ftl->wbuf, &trigger, &status);
+                SSD_DISCARD(wb_handle(ftl->wbuf, &trigger, &status));
             }
 
             /* 全片擦除会抹掉 BBT 池：先等在飞的 BBT 异步写完成，避免它在擦净后
@@ -1482,7 +1483,7 @@ static void cli_format(int argc, char *argv[])
 
             memset(&trigger, 0, sizeof(trigger));
             trigger.kind = WBUF_TRIGGER_RESET;
-            (void)wb_handle(ftl->wbuf, &trigger, &status);
+            SSD_DISCARD(wb_handle(ftl->wbuf, &trigger, &status));
         }
 
         /* 格式化会重写 BBT 池：先等在飞的 BBT 异步写完成，避免 sync save 与它
@@ -1528,8 +1529,8 @@ static void cli_format(int argc, char *argv[])
  */
 static void cli_pool(int argc, char *argv[])
 {
-    (void)argc;
-    (void)argv;
+    SSD_DISCARD(argc);
+    SSD_DISCARD(argv);
 
     BYTE done = 0U;
 
@@ -1563,7 +1564,7 @@ static void cli_pool(int argc, char *argv[])
 /**
  * @brief q — 控制器队列 / 三池 / 背压水位（只读）。
  *
- * 对应 §6.2 的「队列 + 门铃 + 完成」：FC 的 SQ/HSQ/CQ 与三池是硬件 FCC 的软件替身，
+ * 对应 §6.2 的「队列 + 门铃 + 完成」：FC 的 SQ/HSQ/CQ 与三池是硬件 FC 的软件替身，
  * FTL 的 pending 组/槽、L2P 在飞与 mig 在飞是上层背压。FC 统计是单例，
  * pending/在飞数按 FTL 实例分开打印。
  *
@@ -1574,11 +1575,11 @@ static void cli_q(int argc, char *argv[])
 {
     fc_resource_stats_s rs;
 
-    (void)argc;
-    (void)argv;
+    SSD_DISCARD(argc);
+    SSD_DISCARD(argv);
 
     fc_resource_stats_get(&rs);
-    LOGI("fc sq=%hu/%hu hsq=%hu/%hu cq=%hu/%hu cmd=%hu/%hu desc=%hu/%hu buf=%hu/%hu hwm=%hu/%hu/%hu\r\n", rs.sq_used, (WORD)FC_SQ_DEPTH, rs.hsq_used, (WORD)FC_HSQ_DEPTH, rs.cq_used, (WORD)FC_CQ_DEPTH, rs.command_used, (WORD)FC_COMMAND_POOL_DEPTH, rs.descriptor_used, (WORD)FC_DESCRIPTOR_POOL_DEPTH, rs.buffer_used, (WORD)FC_BUFFER_POOL_DEPTH, rs.command_high, rs.descriptor_high, rs.buffer_high);
+    LOGI("fc sq=%hu/%u hsq=%hu/%u cq=%hu/%u cmd=%hu/%u desc=%hu/%u buf=%hu/%u hwm=%hu/%hu/%hu\r\n", rs.sq_used, FC_SQ_DEPTH, rs.hsq_used, FC_HSQ_DEPTH, rs.cq_used, FC_CQ_DEPTH, rs.command_used, FC_COMMAND_POOL_DEPTH, rs.descriptor_used, FC_DESCRIPTOR_POOL_DEPTH, rs.buffer_used, FC_BUFFER_POOL_DEPTH, rs.command_high, rs.descriptor_high, rs.buffer_high);
 
     for (BYTE die = 0U; die < DIE_MAX; die++)
     {
@@ -1592,7 +1593,7 @@ static void cli_q(int argc, char *argv[])
             continue;
         }
 
-        LOGI("q[%hhu][%hhu][%hhu] pend_slot=%hu pend_group=%hu ftl_op=%hu l2p_load=%hhu l2p_flush=%hhu mig=%hu wb_busy=%d\r\n", ch, ce, lun, pend_slot_count(&ftl->pending), pend_group_count(&ftl->pending), ftl_op_req_count(), ftl->cache->inflight.load, ftl->cache->inflight.flush, ftl->mig_handle->state.inflight, (int)(wb_is_idle(ftl->wbuf) == false));
+        LOGI("q[%hhu][%hhu][%hhu] pend_slot=%hu pend_group=%hu ftl_op=%hu l2p_load=%hhu l2p_flush=%hhu mig=%hu wb_busy=%d\r\n", ch, ce, lun, pend_slot_count(&ftl->pending), pend_group_count(&ftl->pending), ftl_op_req_count(), ftl->cache->inflight.load, ftl->cache->inflight.flush, ftl->mig_handle->state.inflight, (wb_is_idle(ftl->wbuf) == false));
     }
 }
 
@@ -1609,8 +1610,8 @@ static void cli_cp(int argc, char *argv[])
 {
     const DWORD now = delay_now_ms();
 
-    (void)argc;
-    (void)argv;
+    SSD_DISCARD(argc);
+    SSD_DISCARD(argv);
 
     for (BYTE die = 0U; die < DIE_MAX; die++)
     {
@@ -1629,8 +1630,8 @@ static void cli_cp(int argc, char *argv[])
         ce  = die_2_ce(die);
         lun = die_2_lun(die);
 
-        LOGI("cp[%hhu][%hhu][%hhu] active=%d phase=%d wait=%d fail=%d/%d timed=%d/%d age=%lums\r\n", ch, ce, lun, (int)cp->active, (int)cp->phase, (int)cp->waiting, (int)cp->failed, (int)cp->fail_phase, (int)cp->timed_out, (int)cp->timeout_phase, log_heartbeat_age_ms(&cp->hb));
-        LOGI("cp[%hhu][%hhu][%hhu] seq=%lu widx=%hu cursor=%d adv_next=%d jrn=%lu last_writes=%lu t3=%lu last_cp=%lu now=%lu\r\n", ch, ce, lun, cp->cp_state.sequence, cp->cp_state.write_idx, (int)cp->cp_state.cursor_valid, (int)cp->cp_state.advance_next, cp->cp_state.last_journal_sequence, cp->cp_state.last_cp_writes, cp->cp_state.next_t3_ms, cp->cp_state.last_cp_ms, now);
+        LOGI("cp[%hhu][%hhu][%hhu] active=%d phase=%d wait=%d fail=%d/%d timed=%d/%d age=%lums\r\n", ch, ce, lun, cp->active, cp->phase, cp->waiting, cp->failed, cp->fail_phase, cp->timed_out, cp->timeout_phase, log_heartbeat_age_ms(&cp->hb));
+        LOGI("cp[%hhu][%hhu][%hhu] seq=%lu widx=%hu cursor=%d adv_next=%d jrn=%lu last_writes=%lu t3=%lu last_cp=%lu now=%lu\r\n", ch, ce, lun, cp->cp_state.sequence, cp->cp_state.write_idx, cp->cp_state.cursor_valid, cp->cp_state.advance_next, cp->cp_state.last_journal_sequence, cp->cp_state.last_cp_writes, cp->cp_state.next_t3_ms, cp->cp_state.last_cp_ms, now);
     }
 }
 
@@ -1646,8 +1647,8 @@ static void cli_cp(int argc, char *argv[])
  */
 static void cli_jrn(int argc, char *argv[])
 {
-    (void)argc;
-    (void)argv;
+    SSD_DISCARD(argc);
+    SSD_DISCARD(argv);
 
     for (BYTE die = 0U; die < DIE_MAX; die++)
     {
@@ -1670,8 +1671,8 @@ static void cli_jrn(int argc, char *argv[])
         ce    = die_2_ce(die);
         lun   = die_2_lun(die);
 
-        LOGI("jrn[%hhu][%hhu][%hhu] water=%hhu seq=%lu persisted=%lu pages=%lu page_dirty=%d wal_seq=%lu wal_entry=%hu\r\n", ch, ce, lun, jrn_watermark_get(jrn), jrn_sequence_get(jrn), jrn_persisted_seq(jrn), jrn_page_writes(jrn), (int)jrn_has_pending_entries(jrn), state->write_page_seq, state->write_entry_count);
-        LOGI("jrn[%hhu][%hhu][%hhu] cur=%hhu/%hhu/%hu kind=%d phase=%d erase_pend=%d ring_full=%d ckpt=%d emerg=%d wfail=%d\r\n", ch, ce, lun, state->current_block, state->current_page, state->current_entry, (int)state->page_kind, (int)job->phase, (int)jrn_has_erase_pending(jrn), (int)state->ring_full, (int)jrn_needs_checkpoint(jrn), (int)jrn_is_emergency(jrn), (int)jrn_has_write_failure(jrn));
+        LOGI("jrn[%hhu][%hhu][%hhu] water=%hhu seq=%lu persisted=%lu pages=%lu page_dirty=%d wal_seq=%lu wal_entry=%hu\r\n", ch, ce, lun, jrn_watermark_get(jrn), jrn_sequence_get(jrn), jrn_persisted_seq(jrn), jrn_page_writes(jrn), jrn_has_pending_entries(jrn), state->write_page_seq, state->write_entry_count);
+        LOGI("jrn[%hhu][%hhu][%hhu] cur=%hhu/%hhu/%hu kind=%d phase=%d erase_pend=%d ring_full=%d ckpt=%d emerg=%d wfail=%d\r\n", ch, ce, lun, state->current_block, state->current_page, state->current_entry, state->page_kind, job->phase, jrn_has_erase_pending(jrn), state->ring_full, jrn_needs_checkpoint(jrn), jrn_is_emergency(jrn), jrn_has_write_failure(jrn));
         LOGI("jrn[%hhu][%hhu][%hhu] bad_mask=0x%02hhx erase_fail=%hhu/%hhu wfail_cnt=%lu wfail_seq=%lu merge_floor=%lu pre_erased=%hhu\r\n", ch, ce, lun, state->bad_mask, state->erase_fail_count, state->erase_fail_block, state->write_fail_count, state->write_fail_seq, state->merge_floor, state->pre_erased_block);
     }
 }
@@ -1716,8 +1717,8 @@ static void cli_ftl_ctx(int argc, char *argv[])
  */
 static void cli_stat(int argc, char *argv[])
 {
-    (void)argc;
-    (void)argv;
+    SSD_DISCARD(argc);
+    SSD_DISCARD(argv);
 
     LOGI("stat up=%lus\r\n", delay_now_ms() / 1000U);
 
@@ -1859,14 +1860,14 @@ static void cli_id(int argc, char *argv[])
     const QWORD static_mib = FTL_HOST_CAPACITY_BYTES / (1024U * 1024U);
     const char *state_name;
 
-    (void)argc;
-    (void)argv;
+    SSD_DISCARD(argc);
+    SSD_DISCARD(argv);
 
     state_name = (g_ctrl.state <= SSD_CONTROLLER_FAILED) ? g_controller_state_names[g_ctrl.state] : "?";
 
-    LOGI("id geometry ch=%hu ce=%hu lun=%hu dies=%hhu plane=%hhu blk/plane=%hu pages/blk=%hu cw=%hu iu=%hu\r\n", (WORD)CH_NUM, (WORD)CE_NUM, (WORD)LUN_NUM, DIE_MAX, (WORD)PLANE_NUM, (WORD)BLOCKS_PER_PLANE, (WORD)PAGES_PER_BLOCK, (WORD)CW_NUM, (WORD)FTL_IU_BYTES);
-    LOGI("id capacity host_lba=%lu host_mib=%llu (static lba_max=%llu / %lluMiB, iu_total=%llu)\r\n", host_lba, host_mib, (QWORD)FTL_LBA_MAX, static_mib, (QWORD)FTL_IU_TOTAL);
-    LOGI("id ftl pair=%hhu blk_total=%hu group_max=%hu op_pool=%hu spare/plane=%hu cmt=%hu\r\n", (BYTE)FTL_LBA_PER_PAIR, (WORD)FTL_BLOCK_TOTAL, (WORD)FTL_GROUP_MAX, (WORD)FTL_OP_POOL_CAP, (WORD)FTL_SPARE_POOL_PER_PLANE, (WORD)L2P_CMT_SIZE);
+    LOGI("id geometry ch=%u ce=%u lun=%u dies=%u plane=%u blk/plane=%u pages/blk=%u cw=%u iu=%u\r\n", CH_NUM, CE_NUM, LUN_NUM, DIE_MAX, PLANE_NUM, BLOCKS_PER_PLANE, PAGES_PER_BLOCK, CW_NUM, FTL_IU_BYTES);
+    LOGI("id capacity host_lba=%lu host_mib=%llu (static lba_max=%llu / %lluMiB, iu_total=%llu)\r\n", host_lba, host_mib, FTL_LBA_MAX, static_mib, FTL_IU_TOTAL);
+    LOGI("id ftl pair=%u blk_total=%u group_max=%u op_pool=%u spare/plane=%u cmt=%u\r\n", FTL_LBA_PER_PAIR, FTL_BLOCK_TOTAL, FTL_GROUP_MAX, FTL_OP_POOL_CAP, FTL_SPARE_POOL_PER_PLANE, L2P_CMT_SIZE);
 
     BYTE                timing_mode = 0U;
     char                mode_text[4];
@@ -1874,11 +1875,11 @@ static void cli_id(int argc, char *argv[])
 
     if (timing_result == NAND_RESULT_OK)
     {
-        (void)snprintf(mode_text, sizeof(mode_text), "%hhu", timing_mode);
+        SSD_DISCARD(snprintf(mode_text, sizeof(mode_text), "%hhu", timing_mode));
     }
     else
     {
-        (void)snprintf(mode_text, sizeof(mode_text), "?");
+        SSD_DISCARD(snprintf(mode_text, sizeof(mode_text), "?"));
     }
 
     LOGI("id media layout=v%lu timing=%s state=%s\r\n", ftl_media_layout_version(), mode_text, state_name);
@@ -1897,8 +1898,8 @@ static void cli_id(int argc, char *argv[])
  */
 static void cli_ecc(int argc, char *argv[])
 {
-    (void)argc;
-    (void)argv;
+    SSD_DISCARD(argc);
+    SSD_DISCARD(argv);
 
     for (BYTE die = 0U; die < DIE_MAX; die++)
     {
@@ -1985,7 +1986,7 @@ static void cli_ecc(int argc, char *argv[])
             }
         }
 
-        LOGI("ecc[%hhu][%hhu][%hhu] read_blocks=%hu/%hu last_max=%hhu high=%hu rising=%hu\r\n", ch, ce, lun, read_blocks, (WORD)FTL_BLOCK_TOTAL, last_max, high, rising);
+        LOGI("ecc[%hhu][%hhu][%hhu] read_blocks=%hu/%u last_max=%hhu high=%hu rising=%hu\r\n", ch, ce, lun, read_blocks, FTL_BLOCK_TOTAL, last_max, high, rising);
         LOGI("ecc[%hhu][%hhu][%hhu] bins 0=%hu 1=%hu 2=%hu 3=%hu 4=%hu 5=%hu 6+=%hu\r\n", ch, ce, lun, bins[0], bins[1], bins[2], bins[3], bins[4], bins[5], bins[6]);
         LOGI("ecc[%hhu][%hhu][%hhu] health ok=%hu warn=%hu crit=%hu dying=%hu\r\n", ch, ce, lun, health_count[0], health_count[1], health_count[2], health_count[3]);
 
@@ -2002,7 +2003,7 @@ static void cli_ecc(int argc, char *argv[])
         }
         if (top_n == 0U)
         {
-            (void)snprintf(line, sizeof(line), "none");
+            SSD_DISCARD(snprintf(line, sizeof(line), "none"));
         }
         LOGI("ecc[%hhu][%hhu][%hhu] top g/ecc/rise/health/rc: %s\r\n", ch, ce, lun, line);
     }
@@ -2022,8 +2023,8 @@ static void cli_wear(int argc, char *argv[])
 {
     static const DWORD wear_edges[CLI_WEAR_BINS - 1U] = {10U, 50U, 100U, 200U, 500U, 1000U};
 
-    (void)argc;
-    (void)argv;
+    SSD_DISCARD(argc);
+    SSD_DISCARD(argv);
 
     for (BYTE die = 0U; die < DIE_MAX; die++)
     {
@@ -2123,7 +2124,7 @@ static void cli_wear(int argc, char *argv[])
 
         LOGI("wear[%hhu][%hhu][%hhu] good=%hu ec min/max/avg=%lu/%lu/%lu read_max=%hu rd_high=%hu writes=%lu\r\n", ch, ce, lun, good, (ec_min == UINT32_MAX) ? 0U : ec_min, ec_max, ec_avg, read_max, rd_high, ftl->stats.total_writes);
         LOGI("wear[%hhu][%hhu][%hhu] ec [0,10)=%hu [10,50)=%hu [50,100)=%hu [100,200)=%hu [200,500)=%hu [500,1000)=%hu [1000+)=%hu\r\n", ch, ce, lun, bins[0], bins[1], bins[2], bins[3], bins[4], bins[5], bins[6]);
-        LOGI("wear[%hhu][%hhu][%hhu] wl_trig=%d valid=%d max_free=%lu min_used=%lu spread=%lu thr=%u\r\n", ch, ce, lun, (int)wl_trig, (int)wl_valid, max_free, min_used, spread, WL_THRESHOLD);
+        LOGI("wear[%hhu][%hhu][%hhu] wl_trig=%d valid=%d max_free=%lu min_used=%lu spread=%lu thr=%u\r\n", ch, ce, lun, wl_trig, wl_valid, max_free, min_used, spread, WL_THRESHOLD);
 
         line[0] = '\0';
         for (i = 0U; i < top_n; i++)
@@ -2138,7 +2139,7 @@ static void cli_wear(int argc, char *argv[])
         }
         if (top_n == 0U)
         {
-            (void)snprintf(line, sizeof(line), "none");
+            SSD_DISCARD(snprintf(line, sizeof(line), "none"));
         }
         LOGI("wear[%hhu][%hhu][%hhu] hot g/ec/rc/ecc: %s\r\n", ch, ce, lun, line);
     }
@@ -2219,7 +2220,7 @@ static void cli_rd_report(ssd_status_e status)
 
     if (status != SSD_STATUS_OK)
     {
-        LOGE("rd FAIL status=%d\r\n", (int)status);
+        LOGE("rd FAIL status=%d\r\n", status);
         return;
     }
 
@@ -2295,7 +2296,7 @@ static void cli_pending_poll(void)
             ssd_controller_cancel_flush(&g_ctrl);
         }
 
-        LOGW("cli: host request timeout op=%d lba=%llu n=%lu; waiting for FTL drain\r\n", (int)request->opcode, g_cli_pending.lba, g_cli_pending.nblocks);
+        LOGW("cli: host request timeout op=%d lba=%llu n=%lu; waiting for FTL drain\r\n", request->opcode, g_cli_pending.lba, g_cli_pending.nblocks);
     }
 
     if (request->timed_out != false)
@@ -2318,16 +2319,16 @@ static void cli_pending_poll(void)
     switch (request->opcode)
     {
         case SSD_REQUEST_WRITE:
-            LOGI("wr done lba=%llu n=%lu status=%d\r\n", g_cli_pending.lba, g_cli_pending.nblocks, (int)request->completion_status);
+            LOGI("wr done lba=%llu n=%lu status=%d\r\n", g_cli_pending.lba, g_cli_pending.nblocks, request->completion_status);
             break;
         case SSD_REQUEST_READ:
             cli_rd_report(request->completion_status);
             break;
         case SSD_REQUEST_TRIM:
-            LOGI("tr done lba=%llu status=%d\r\n", g_cli_pending.lba, (int)request->completion_status);
+            LOGI("tr done lba=%llu status=%d\r\n", g_cli_pending.lba, request->completion_status);
             break;
         case SSD_REQUEST_FLUSH:
-            LOGI("fl done status=%d\r\n", (int)request->completion_status);
+            LOGI("fl done status=%d\r\n", request->completion_status);
             break;
         default:
             break;
@@ -2465,9 +2466,9 @@ static void cli_version(int argc, char *argv[])
 {
     static const char version[] = "BASESSD debug console\r\n";
 
-    (void)argc;
-    (void)argv;
-    (void)usart_log_write(version, sizeof(version) - 1U);
+    SSD_DISCARD(argc);
+    SSD_DISCARD(argv);
+    SSD_DISCARD(usart_log_write(version, sizeof(version) - 1U));
     return;
 }
 
@@ -2481,7 +2482,7 @@ static void cli_log(int argc, char *argv[])
 {
     static const char updated[] = "log level updated\r\n";
 
-    (void)argc;
+    SSD_DISCARD(argc);
     if (strcmp(argv[1], "level") != 0)
     {
         CLI_WRITE("usage: log level <error|warn|info|debug|trace>\r\n");
@@ -2514,7 +2515,7 @@ static void cli_log(int argc, char *argv[])
         return;
     }
 
-    (void)usart_log_write(updated, sizeof(updated) - 1U);
+    SSD_DISCARD(usart_log_write(updated, sizeof(updated) - 1U));
     return;
 }
 
@@ -2609,7 +2610,7 @@ static void cli_test(int argc, char *argv[])
         }
     }
 
-    (void)ut_run_all(filtered_argc, filtered); /* munit 自行打印结果；CLI 不解释返回码 */
+    SSD_DISCARD(ut_run_all(filtered_argc, filtered)); /* munit 自行打印结果；CLI 不解释返回码 */
     log_set_level(saved);
 }
 #endif
@@ -2744,7 +2745,7 @@ void cli_service_poll(void)
             if (g_cli_discarding)
             {
                 static const char too_long[] = "error: command too long\r\n";
-                (void)usart_log_write(too_long, sizeof(too_long) - 1U);
+                SSD_DISCARD(usart_log_write(too_long, sizeof(too_long) - 1U));
             }
             else
             {
@@ -2768,7 +2769,7 @@ void cli_service_poll(void)
             if (g_cli_length < (CLI_LINE_CAPACITY - 1U))
             {
                 g_cli_line[g_cli_length++] = (char)byte;
-                (void)usart_log_write((const char *)&byte, 1U);
+                SSD_DISCARD(usart_log_write((const char *)&byte, 1U));
             }
             else
             {

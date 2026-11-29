@@ -30,6 +30,7 @@
 #include "metadata.h"
 #include "onfi_1_0.h"
 #include "ssd_compiler.h" /* DTCM_DATA */
+#include "ssd_types.h"
 #include "timer.h"
 
 #include <string.h>
@@ -234,7 +235,15 @@ BOOL cp_flush_kick_is_due(const cp_handle_s *h)
 {
     const DWORD now_ms = platform_now_ms();
 
-    return (now_ms != 0U) && ((now_ms - h->cp_state.last_cp_ms) >= (CP_TIME_INTERVAL_MS / 2U));
+    if (now_ms == 0U)
+    {
+        return false;
+    }
+
+    const DWORD elapsed = now_ms - h->cp_state.last_cp_ms;
+    const BOOL  due     = elapsed >= (CP_TIME_INTERVAL_MS / 2U);
+
+    return due;
 }
 
 /* ── hdr ── */
@@ -398,9 +407,9 @@ void cp_init(cp_handle_s *h, l2p_cache_s *cache, l2p_jrn_s *journal, md_dir_cach
         }
         else
         {
-            (void)stats_register("ftl.cp", inst, &h->cp_state, s_stats_cp_names, STATS_ENTRY_COUNT(s_stats_cp_names));
-            (void)stats_register_hist("ftl.cp", inst, &h->cp_state, s_stats_cp_hist_names, STATS_ENTRY_COUNT(s_stats_cp_hist_names));
-            (void)stats_register("ftl.cp.job", inst, h, s_stats_cp_job_names, STATS_ENTRY_COUNT(s_stats_cp_job_names));
+            stats_register("ftl.cp", inst, &h->cp_state, s_stats_cp_names, STATS_ENTRY_COUNT(s_stats_cp_names));
+            stats_register_hist("ftl.cp", inst, &h->cp_state, s_stats_cp_hist_names, STATS_ENTRY_COUNT(s_stats_cp_hist_names));
+            stats_register("ftl.cp.job", inst, h, s_stats_cp_job_names, STATS_ENTRY_COUNT(s_stats_cp_job_names));
         }
     }
 #endif
@@ -422,7 +431,7 @@ static ftl_status_e cp_record_probe(void *ctx, WORD record_idx, BOOL full, DWORD
 {
     checkpoint_probe_ctx_s *c = (checkpoint_probe_ctx_s *)ctx;
 
-    (void)full;
+    SSD_DISCARD(full);
 
     // 镜像池：任一 plane 的副本有效即可。
     const BYTE plane_count = md_ring_plane_count(c->ring.plane_mask);
@@ -562,7 +571,7 @@ void cp_block_snapshot(const alc_s *alloc, const md_dir_cache_s *md_dir, WORD wo
         const bst_block_s *blk = &alloc->blocks[g];
 
         WORD valid = blk->valid_count;
-        BYTE st    = (BYTE)ftl_block_state(blk);
+        BYTE st    = ftl_block_state(blk);
         BYTE temp  = ftl_block_get_temp(blk);
 
         // Directory 是动态 LOG 块身份的唯一权威：它不属 allocator 池，合法编码是
@@ -719,7 +728,9 @@ cp_media_status_e cp_media_status_probe(cp_handle_s *h, DWORD *out_layout_versio
             {
                 *out_layout_version = hdr->layout_version;
             }
-            return (hdr->layout_version == FTL_MEDIA_LAYOUT_VERSION) ? CP_MEDIA_CURRENT : CP_MEDIA_VERSION_MISMATCH;
+            const cp_media_status_e status = (hdr->layout_version == FTL_MEDIA_LAYOUT_VERSION) ? CP_MEDIA_CURRENT : CP_MEDIA_VERSION_MISMATCH;
+
+            return status;
         }
 
         return CP_MEDIA_IO_ERROR; /* locate 看到了 record，重读却读不通 */
@@ -770,7 +781,9 @@ cp_media_status_e cp_media_status_probe(cp_handle_s *h, DWORD *out_layout_versio
         return CP_MEDIA_IO_ERROR;
     }
 
-    return bbt_medium_has_ftl_data(h->alloc) ? CP_MEDIA_IO_ERROR : CP_MEDIA_NO_RECORD;
+    const cp_media_status_e status = bbt_medium_has_ftl_data(h->alloc) ? CP_MEDIA_IO_ERROR : CP_MEDIA_NO_RECORD;
+
+    return status;
 }
 
 /* ── pool ── */
@@ -978,7 +991,7 @@ BOOL cp_wear_table_load(cp_handle_s *h, const cp_header_s *cp, WORD record_idx)
                 wear.erase_count     = entries[i].erase_count;
                 wear.read_count      = entries[i].read_count;
                 wear.rr.last_ecc     = entries[i].last_ecc;
-                wear.rr.rising_count = (BYTE)(entries[i].flags & CP_WEAR_RISING_MASK);
+                wear.rr.rising_count = (entries[i].flags & CP_WEAR_RISING_MASK);
                 wear.rr.health       = (rr_block_health_e)((entries[i].flags >> CP_WEAR_HEALTH_SHIFT) & CP_WEAR_HEALTH_MASK);
 
                 alc_bst_set_wear(h->alloc, g, &wear);
@@ -1050,7 +1063,7 @@ static BOOL cp_initial_record_write_checked(ftl_ctx_s *ftl, const md_ring_s *rin
 
     if ((r1 != FTL_OK) || ((raw[0] == 0xFFU) && (raw[1] == 0xFFU) && (raw[2] == 0xFFU) && (raw[3] == 0xFFU)))
     {
-        LOGW(LOG_TAG_CP "init: snapshot page1 readback %s (addr=%08lx r=%d)\r\n", (r1 != FTL_OK) ? "failed" : "blank", page1, (int)r1);
+        LOGW(LOG_TAG_CP "init: snapshot page1 readback %s (addr=%08lx r=%d)\r\n", (r1 != FTL_OK) ? "failed" : "blank", page1, r1);
         return false;
     }
 
@@ -1065,7 +1078,13 @@ static BOOL cp_initial_record_write_checked(ftl_ctx_s *ftl, const md_ring_s *rin
     cp_header_s *rb  = &s_probe_hdr;
     ftl_status_e rst = ftl_sync_read_page(hdr_addr, rb, sizeof(*rb), FTL_PAGE_CFG_META());
 
-    return (rst == FTL_OK) && (rb->magic == CP_MAGIC) && (rb->sequence == cp->sequence) && (rb->layout_version == FTL_MEDIA_LAYOUT_VERSION);
+    const BOOL read_ok   = (rst == FTL_OK);
+    const BOOL magic_ok  = (rb->magic == CP_MAGIC);
+    const BOOL seq_ok    = (rb->sequence == cp->sequence);
+    const BOOL layout_ok = (rb->layout_version == FTL_MEDIA_LAYOUT_VERSION);
+    const BOOL valid     = read_ok && magic_ok && seq_ok && layout_ok;
+
+    return valid;
 }
 
 /**
@@ -1178,7 +1197,7 @@ static void cp_command_result_handle(cp_handle_s *h, ftl_status_e st)
         return;
     }
 
-    (void)cp_job_stall(h);
+    SSD_DISCARD(cp_job_stall(h));
 }
 
 /* ── callback ── */
@@ -1196,7 +1215,7 @@ static void cp_command_result_handle(cp_handle_s *h, ftl_status_e st)
 void ftl_checkpoint_op_callback(ftl_ctx_s *ftl, const fc_cmd_status_s *completion, void *ctx)
 {
     // 形参由完成派发签名固定；release 下 ASSERT 裁空 ⇒ 显式丢弃（H30）。
-    (void)ftl;
+    SSD_DISCARD(ftl);
     cp_handle_s *h   = (cp_handle_s *)ctx;
     fc_cmd_s    *cmd = fc_command_lookup(completion->cmd_id);
 
@@ -1238,7 +1257,7 @@ void ftl_checkpoint_op_callback(ftl_ctx_s *ftl, const fc_cmd_status_s *completio
 
         case CP_DIR_CKPT_WRITE:
             // 无论成败都往后写下一页；失败 ⇒ 整条作废（不取半条）。
-            (void)md_dir_ckpt_write_advance(&h->dir, failed);
+            SSD_DISCARD(md_dir_ckpt_write_advance(&h->dir, failed));
             return;
 
         case CP_HDR_ERASE:
@@ -1398,7 +1417,9 @@ static cp_flush_step_e cp_regions_flush(cp_handle_s *h)
             return CP_FLUSH_PENDING;
         }
 
-        return (cp_job_stall(h) != false) ? CP_FLUSH_FAILED : CP_FLUSH_PENDING;
+        const cp_flush_step_e step = (cp_job_stall(h) != false) ? CP_FLUSH_FAILED : CP_FLUSH_PENDING;
+
+        return step;
     }
 
     // 兜底：scheduler 已清登记但仍有在飞写回/目录整理（其它 die 共享 cache）。
@@ -1408,7 +1429,9 @@ static cp_flush_step_e cp_regions_flush(cp_handle_s *h)
         return CP_FLUSH_PENDING;
     }
 
-    return cp_job_stall(h) ? CP_FLUSH_FAILED : CP_FLUSH_PENDING;
+    const cp_flush_step_e step = (cp_job_stall(h) != false) ? CP_FLUSH_FAILED : CP_FLUSH_PENDING;
+
+    return step;
 }
 
 /* ── handle ── */
@@ -1600,7 +1623,7 @@ static BOOL cp_job_stall(cp_handle_s *h)
             fc_resource_stats_s rs;
             WORD                opc[FTL_OP_COUNT];
 
-            (void)fc_resource_stats_get(&rs);
+            SSD_DISCARD(fc_resource_stats_get(&rs));
             ftl_op_req_counts(opc);
             LOGW(LOG_TAG_CP "submit stalled %lums — abort phase=%d free=%hu cmd=%hu buf=%hu\r\n", (now_ms - h->submit_deadline.at) + FTL_SUBMIT_TIMEOUT_MS, h->phase, h->alloc->free_count, rs.command_used, rs.buffer_used);
             LOGW(LOG_TAG_CP "held ops: host=%hu l2p=%hu cp=%hu md=%hu gc=%hu wl=%hu\r\n", opc[FTL_OP_HOST_IO], opc[FTL_OP_L2P], opc[FTL_OP_CHECKPOINT], opc[FTL_OP_METADATA], opc[FTL_OP_GC], opc[FTL_OP_WL]);
@@ -1666,7 +1689,7 @@ static void cp_job_step(cp_handle_s *h)
                 {
                     // 另一个 writer（metadata job）正在写目录检查点：背压重试同一阶段
                     // （不推进 sequence、不取槽）。
-                    (void)cp_job_stall(h);
+                    SSD_DISCARD(cp_job_stall(h));
                     return;
                 }
                 if (r == MD_DIR_CKPT_CLEAN)

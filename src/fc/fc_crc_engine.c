@@ -64,16 +64,16 @@ static DWORD fc_crc_mpeg2_sw_compute(const BYTE *data, DWORD length_bytes)
 
     for (DWORD i = 0U; i < length_bytes; i += 4U)
     {
-        crc ^= (DWORD)data[i + 3U] << 24U;
+        crc ^= ((DWORD)(data[i + 3U]) << (24U));
         crc = (crc << 8U) ^ s_crc_mpeg2_table[(crc >> 24U) & 0xFFU];
 
-        crc ^= (DWORD)data[i + 2U] << 24U;
+        crc ^= ((DWORD)(data[i + 2U]) << (24U));
         crc = (crc << 8U) ^ s_crc_mpeg2_table[(crc >> 24U) & 0xFFU];
 
-        crc ^= (DWORD)data[i + 1U] << 24U;
+        crc ^= ((DWORD)(data[i + 1U]) << (24U));
         crc = (crc << 8U) ^ s_crc_mpeg2_table[(crc >> 24U) & 0xFFU];
 
-        crc ^= (DWORD)data[i] << 24U;
+        crc ^= ((DWORD)(data[i]) << (24U));
         crc = (crc << 8U) ^ s_crc_mpeg2_table[(crc >> 24U) & 0xFFU];
     }
     return crc;
@@ -97,13 +97,13 @@ void fc_crc_init(void)
 #ifndef NDEBUG
     {
         static const BYTE kat4[4] = {0x41U, 0x42U, 0x43U, 0x44U};
-        const DWORD       sw4     = fc_crc_mpeg2_sw_compute(kat4, (DWORD)sizeof(kat4));
+        const DWORD       sw4     = fc_crc_mpeg2_sw_compute(kat4, sizeof(kat4));
 
         ASSERT(sw4 == 0xCF534AE1UL);
 #    if (PLATFORM_CRC_HW_SUPPORTED != 0U)
         {
             static const BYTE kat32[32] = {0x00U, 0x01U, 0x02U, 0x03U, 0x04U, 0x05U, 0x06U, 0x07U, 0x08U, 0x09U, 0x0AU, 0x0BU, 0x0CU, 0x0DU, 0x0EU, 0x0FU, 0x10U, 0x11U, 0x12U, 0x13U, 0x14U, 0x15U, 0x16U, 0x17U, 0x18U, 0x19U, 0x1AU, 0x1BU, 0x1CU, 0x1DU, 0x1EU, 0x1FU};
-            const DWORD       sw32      = fc_crc_mpeg2_sw_compute(kat32, (DWORD)sizeof(kat32));
+            const DWORD       sw32      = fc_crc_mpeg2_sw_compute(kat32, sizeof(kat32));
             const DWORD       hw4       = crc_compute(kat4, (DWORD)sizeof(kat4));
             const DWORD       hw32      = crc_compute(kat32, (DWORD)sizeof(kat32));
 

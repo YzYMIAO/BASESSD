@@ -23,15 +23,11 @@ extern "C"
 {
 #endif
 
-    /* ── ① 调度器状态 / 命令链描述 ──
-     * 选择逻辑在 fc.c 的 fc_poll_fill；本处只放类型与状态。 */
+    /* ── ① 调度器状态 ──
+     * 选择逻辑在 fc.c 的 fc_poll_fill；本处只放类型与状态。
+     * 命令链不在这里描述：链成员按提交队列 FIFO 顺序逐条派发（每 LUN 每轮一条），
+     * 链的连续性由队列顺序 + chain_owner 锁保证。 */
 #define FC_SCHEDULER_CHAIN_MAX NAND_DISPATCH_CHAIN_DEPTH
-
-    typedef struct FC_SCHEDULER_CHAIN_S
-    {
-        fc_cmd_id_t ids[FC_SCHEDULER_CHAIN_MAX];
-        BYTE        count; /* 0=空, 1=单命令, 2+=链 */
-    } fc_sched_chain_s;
 
     /* 链归属队列（per-LUN 链锁）。粒度是「哪条提交队列能喂这个 LUN」，
      * 不是「LUN 不能用」；跨填充轮次持久。详见 fc_poll_fill_queue。 */

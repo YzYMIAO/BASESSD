@@ -9,6 +9,7 @@
 
 #include "assertion.h"
 #include "crc.h"
+#include "ssd_types.h"
 #include "sys_port.h" /* CRC_HandleTypeDef、UNUSED、__HAL_CRC_*、__HAL_RCC_CRC_CLK_ENABLE */
 
 /* 8 路展开：每轮少 7 次循环判断；CRC_DR 写仍按 32-bit 顺序串行。 */
@@ -48,7 +49,7 @@ void crc_port_init(void)
     ASSERT(status == HAL_OK);
     /* release（NDEBUG）下断言被裁空 ⇒ status 只剩「set but not used」告警
      *（判据 10）。显式丢弃，表明初始化调用本身必须保留。 */
-    (void)status;
+    SSD_DISCARD(status);
 }
 
 void crc_port_set_idr(DWORD value)
@@ -124,7 +125,7 @@ DWORD crc_port_compute_iso_hdlc(const BYTE *data, DWORD length_bytes)
 
     status = HAL_CRC_Init(hcrc);
     ASSERT(status == HAL_OK);
-    (void)status;
+    SSD_DISCARD(status);
 
     crc = HAL_CRC_Calculate(hcrc, (const uint32_t *)(const void *)data, length_bytes);
 
@@ -132,7 +133,7 @@ DWORD crc_port_compute_iso_hdlc(const BYTE *data, DWORD length_bytes)
     hcrc->InputDataFormat = saved_format;
     status                = HAL_CRC_Init(hcrc);
     ASSERT(status == HAL_OK);
-    (void)status;
+    SSD_DISCARD(status);
 
     return crc ^ 0xFFFFFFFFUL;
 }

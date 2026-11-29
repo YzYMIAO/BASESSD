@@ -12,10 +12,11 @@
  *
  * 私有实现头在 src/fc/，外部消费者不得 include。
  *
- * FC = 硬件 FCC 的软件替身：只提供槽位/描述符/队列/数据路径，不含 FTL 策略。
+ * FC = 硬件 FC 的软件替身：只提供槽位/描述符/队列/数据路径，不含 FTL 策略。
  */
 
 #include "assertion.h"
+#include "bit_ops.h"       /* BIT：状态位宏（H15） */
 #include "media_layout.h"  /* MEDIA_CW_USER_*：FTL/FC 共享的 CW 槽布局 */
 #include "nand_config.h"   /* PLANE_NUM / CW_NUM / CW_SIZE / paa_to_plane */
 #include "nand_protocol.h" /* nand_result_e（FC 启动编排返回类型） */
@@ -202,33 +203,33 @@ typedef enum FC_BUFFER_OWN_E
 
 /* ── descriptor 状态（per-CW） ── */
 #define FC_CW_STATUS_UNUSED (0U)
-#define FC_CW_STATUS_FAIL   (1U << 0) /* 70h FAIL（后一次读状态）：该 CW 的 NAND 操作失败 */
+#define FC_CW_STATUS_FAIL   BIT(0) /* 70h FAIL（后一次读状态）：该 CW 的 NAND 操作失败 */
 /* bit1/2 保留 */
-#define FC_CW_STATUS_RAID_ERROR (1U << 3)
-#define FC_CW_STATUS_META_ERROR (1U << 4)
-#define FC_CW_STATUS_CRC_ERROR  (1U << 5)
-#define FC_CW_STATUS_UNC        (1U << 6)
+#define FC_CW_STATUS_RAID_ERROR BIT(3)
+#define FC_CW_STATUS_META_ERROR BIT(4)
+#define FC_CW_STATUS_CRC_ERROR  BIT(5)
+#define FC_CW_STATUS_UNC        BIT(6)
 /* 空页（erased page）：ECC 解码失败 **且** 整条 CW（META+CRC+USER+ECC，528B）的
  * 1 比特占比 ≥ 99%（判据与阈值推导见 fc_data_path.c 的 fc_data_path_cw_is_blank）。
  * 擦除页不是合法 BCH 码字 ⇒ 解码必然报 UNC；若不单独识别，GC 读到半写块的空洞页
  * 就会把整块当坏块退役。**不属于 FC_CW_STATUS_ERROR_MASK**：
  * 「页从未编程」是介质的合法状态，不是读错误。
  * ⚠ 判据只在**解码路径**成立：RAW 读（LDPC_RAW）跳过 ECC，不产生本状态。 */
-#define FC_CW_STATUS_EMPTY (1U << 7)
+#define FC_CW_STATUS_EMPTY BIT(7)
 
 /* 「失败位」的规范集合：descriptor 的五个错误位。
  * 判「CW 是否失败」时一律经 `fc_cw_status_has_error()` 或本集合。 */
 #define FC_CW_STATUS_ERROR_MASK (FC_CW_STATUS_FAIL | FC_CW_STATUS_RAID_ERROR | FC_CW_STATUS_META_ERROR | FC_CW_STATUS_CRC_ERROR | FC_CW_STATUS_UNC)
 
 /* ── command 状态（命令级） ── */
-#define FC_CMD_STATUS_NAND_FAIL  (1U << 0) /* 70h FAIL（后一次读状态） */
-#define FC_CMD_STATUS_FAIL_CACHE (1U << 1) /* 70h FAILC（后一次读状态，上一页 cache program） */
-#define FC_CMD_STATUS_TIMEOUT    (1U << 2) /* 忙等超时（前一次读状态仍 busy） */
-#define FC_CMD_STATUS_DATA_ERROR (1U << 3) /* 任一 CW：UNC/CRC/RAID */
-#define FC_CMD_STATUS_META_ERROR (1U << 4) /* 任一 CW：META（BBT 无 desc 也用它） */
-#define FC_CMD_STATUS_AREADY     (1U << 5) /* 70h ARDY（前一次读状态：阵列/内部操作状态） */
-#define FC_CMD_STATUS_RDY        (1U << 6) /* 70h RDY（前一次读状态：cache 是否可接收新数据） */
-#define FC_CMD_STATUS_WP         (1U << 7) /* 70h WP（0=protected，1=not protected） */
+#define FC_CMD_STATUS_NAND_FAIL  BIT(0) /* 70h FAIL（后一次读状态） */
+#define FC_CMD_STATUS_FAIL_CACHE BIT(1) /* 70h FAILC（后一次读状态，上一页 cache program） */
+#define FC_CMD_STATUS_TIMEOUT    BIT(2) /* 忙等超时（前一次读状态仍 busy） */
+#define FC_CMD_STATUS_DATA_ERROR BIT(3) /* 任一 CW：UNC/CRC/RAID */
+#define FC_CMD_STATUS_META_ERROR BIT(4) /* 任一 CW：META（BBT 无 desc 也用它） */
+#define FC_CMD_STATUS_AREADY     BIT(5) /* 70h ARDY（前一次读状态：阵列/内部操作状态） */
+#define FC_CMD_STATUS_RDY        BIT(6) /* 70h RDY（前一次读状态：cache 是否可接收新数据） */
+#define FC_CMD_STATUS_WP         BIT(7) /* 70h WP（0=protected，1=not protected） */
 
 /* 命令级失败位：不含 RDY/AREADY/WP —— 它们是器件状态，不是命令成败。 */
 #define FC_CMD_STATUS_ERROR_MASK (FC_CMD_STATUS_NAND_FAIL | FC_CMD_STATUS_FAIL_CACHE | FC_CMD_STATUS_TIMEOUT | FC_CMD_STATUS_DATA_ERROR | FC_CMD_STATUS_META_ERROR)
@@ -244,7 +245,9 @@ typedef enum FC_BUFFER_OWN_E
  */
 static inline BOOL fc_cw_status_has_error(DWORD status)
 {
-    return (status & FC_CW_STATUS_ERROR_MASK) != 0U;
+    const BOOL has_error = (status & FC_CW_STATUS_ERROR_MASK) != 0U;
+
+    return has_error;
 }
 
 /**
@@ -255,7 +258,9 @@ static inline BOOL fc_cw_status_has_error(DWORD status)
  */
 static inline BOOL fc_cw_status_has_unc(DWORD status)
 {
-    return (status & FC_CW_STATUS_UNC) != 0U;
+    const BOOL has_unc = (status & FC_CW_STATUS_UNC) != 0U;
+
+    return has_unc;
 }
 
 /**
@@ -269,7 +274,9 @@ static inline BOOL fc_cw_status_has_unc(DWORD status)
  */
 static inline BOOL fc_cw_status_is_empty(DWORD status)
 {
-    return (status & FC_CW_STATUS_EMPTY) != 0U;
+    const BOOL empty = (status & FC_CW_STATUS_EMPTY) != 0U;
+
+    return empty;
 }
 
 /**
@@ -281,7 +288,9 @@ static inline BOOL fc_cw_status_is_empty(DWORD status)
  */
 static inline BOOL fc_cw_status_is_success(DWORD status)
 {
-    return status == FC_CW_STATUS_UNUSED;
+    const BOOL success = status == FC_CW_STATUS_UNUSED;
+
+    return success;
 }
 
 /**
@@ -293,7 +302,9 @@ static inline BOOL fc_cw_status_is_success(DWORD status)
  */
 static inline BOOL fc_cmd_status_has_error(DWORD status)
 {
-    return (status & FC_CMD_STATUS_ERROR_MASK) != 0U;
+    const BOOL has_error = (status & FC_CMD_STATUS_ERROR_MASK) != 0U;
+
+    return has_error;
 }
 
 /**
@@ -305,7 +316,9 @@ static inline BOOL fc_cmd_status_has_error(DWORD status)
  */
 static inline BOOL fc_cmd_status_is_success(DWORD status)
 {
-    return (status & FC_CMD_STATUS_ERROR_MASK) == 0U;
+    const BOOL success = (status & FC_CMD_STATUS_ERROR_MASK) == 0U;
+
+    return success;
 }
 
 /* ── ③ 命令 / 描述符 / CQ 结构 ── */
@@ -368,6 +381,19 @@ _Static_assert(sizeof(fc_desc_s) == 20U, "fc_desc_s size changed");
 /* command->meta 的「本命令无已知 LBA」哨兵。0 是合法 LBA，不能当哨兵。 */
 #define FC_META_UNKNOWN (0xFFFFFFFFU)
 
+/* 命令的数据就绪状态（异步页拷贝流水）。
+ *
+ * NONE=无门（无数据 / CPU 拷贝）；PENDING=拷贝在飞，FC **不得 encode**；
+ * READY=拷贝完成，可 encode；ERROR=拷贝失败，按派发失败结算（命令 + 链尾）。
+ * 状态转移收在 fc_command_copy_state_set（唯一 setter）。 */
+typedef enum FC_CMD_COPY_STATE_E
+{
+    FC_CMD_COPY_NONE    = 0,
+    FC_CMD_COPY_PENDING = 1,
+    FC_CMD_COPY_READY   = 2,
+    FC_CMD_COPY_ERROR   = 3,
+} fc_cmd_copy_state_e;
+
 /* 命令上下文。身份/路由在前，配置/地址/参数在后。 */
 typedef struct FC_COMMAND_S
 {
@@ -381,7 +407,8 @@ typedef struct FC_COMMAND_S
     DWORD ch            : 2;
     DWORD ce            : 2;
     DWORD lun           : 4;
-    DWORD reserved      : 15; /* 位域补齐，必须为 0。 */
+    DWORD copy_state    : 2;  /* FC_CMD_COPY_*：异步页拷贝就绪门。 */
+    DWORD reserved      : 13; /* 位域补齐，必须为 0。 */
 
     fc_cmd_cfg_s config;
     DWORD        paa;
@@ -420,7 +447,11 @@ _Static_assert(offsetof(fc_cmd_status_s, param) == 4U, "param offset changed");
 #define FC_COMMAND_POOL_DEPTH    (64U)
 #define FC_DESCRIPTOR_POOL_DEPTH (256U)
 #define FC_BUFFER_POOL_DEPTH     (128U)
-#define FC_BUFFER_POOL_CW_SIZE   (CW_SIZE) /* 528B = 每 CW 缓冲大小（= NAND 侧 CW_SIZE） */
+#define FC_BUFFER_POOL_CW_SIZE   (CW_SIZE) /* 528B = 每 CW 逻辑数据大小（= NAND 侧 CW_SIZE） */
+/* 池元素步长：528 逻辑数据 + 16 padding，使每个 CW 元素 32B 对齐，供 DMA SG 直连。
+ * 传输长度仍以 CW_SIZE 为准（528 不是 32 的倍数 ⇒ 偏离 H17 长度对齐；buffer 全非缓存、
+ * MDMA 按 byte 传输，无 cache-line 维护需求）。 */
+#define FC_BUFFER_POOL_STRIDE (544U)
 
 /* 命令池 CRIT 预留：L2P demand load、L2P region 写回、Journal/CP/BBT/metadata 共用。
  * 这些操作是 host 写确认、dirty 行驱逐和掉电恢复的推进依赖，不能和 host 随机写/GC
@@ -472,7 +503,9 @@ typedef enum FC_CMD_CLASS_E
  */
 static inline BYTE fc_cw_flat(BYTE plane, BYTE cw)
 {
-    return (BYTE)((plane * CW_NUM) + cw);
+    const BYTE flat = (plane * CW_NUM) + cw;
+
+    return flat;
 }
 
 /**
@@ -523,8 +556,12 @@ static inline DWORD fc_command_plane_span_cw_bitmap(const fc_cmd_s *cmd)
     BYTE plane_first;
     BYTE plane_last;
 
-    (void)fc_command_plane_span(cmd, &plane_first, &plane_last);
-    return ((1U << ((plane_last - plane_first) * CW_NUM)) - 1U) << fc_cw_flat(plane_first, 0U);
+    SSD_DISCARD(fc_command_plane_span(cmd, &plane_first, &plane_last));
+
+    const DWORD span = (1U << ((plane_last - plane_first) * CW_NUM)) - 1U;
+    const DWORD mask = span << fc_cw_flat(plane_first, 0U);
+
+    return mask;
 }
 
 /**
@@ -615,7 +652,7 @@ BOOL fc_cw_bitmap_is_plane_symmetric(DWORD mask);
  *   → fc_submit(cmd_id) → fc_service()（后台推进）
  *   → fc_poll_completion() 取完成 → fc_command_release(cmd_id) 回收。
  *
- * 边界：FC = 硬件 FCC 的软件替身。**不含策略**——「访问哪些 CW」由 FTL 决定，
+ * 边界：FC = 硬件 FC 的软件替身。**不含策略**——「访问哪些 CW」由 FTL 决定，
  *   「数据搬运」由 FTL 做（fc_command_configure_descriptor + 自己的拷贝），FC 只提供槽位/描述符/队列/数据路径。
  */
 
@@ -835,6 +872,19 @@ extern "C"
      */
     void fc_command_release(fc_cmd_id_t cmd_id);
 
+    /**
+     * @brief 回滚尚未提交的「上层申请 buffer」命令：释放 desc/命令槽，**保留 buffer**。
+     *
+     * 只用于建链 / 提交前失败：调用者仍持有 buffer ID，下一轮可重新挂链。
+     * buffer 保持 OCCUPIED，owner 清回 FC_CMD_ID_INVALID；随后由上层重挂或
+     * `fc_buffer_release()` 归还。
+     *
+     * @param cmd_id 命令 ID；须 ALLOCATED 且 config.buf_own 带
+     *               FC_BUF_OWN_ALLOC_BY_UPPER。
+     * @note 提交后的命令不允许调用（release 也拒绝）。
+     */
+    void fc_command_release_keep_buffers(fc_cmd_id_t cmd_id);
+
     /* ═══════ ③ buffer 访问 ═══════ */
     /**
      * @brief 申请 Buffer（返回 ID），失败返回 FC_BUF_ID_INVALID。
@@ -843,6 +893,48 @@ extern "C"
      * @return buffer ID；buffer 池空时返回 FC_BUF_ID_INVALID。
      */
     fc_buf_id_t fc_buffer_alloc(void);
+
+    /**
+     * @brief 申请 count 个**连续 ID** 的 buffer（页级写用）。
+     *
+     * 用于 2D DMA 把 host 连续页填进 USER 区：连续 ID ⇒ 连续内存槽，目的 stride
+     * 固定为 FC_BUFFER_POOL_STRIDE。失败不产生副作用。
+     *
+     * @param out   输出：升序 buffer ID（count 个）
+     * @param count 1..FC_BUFFER_POOL_DEPTH
+     * @return true 成功；false 无连续空闲 / 额度不足。
+     * @note 与 fc_buffer_alloc 同一额度规则（BG 保留 CRIT 池）。
+     */
+    BOOL fc_buffer_alloc_run(fc_buf_id_t out[], BYTE count);
+
+    /**
+     * @brief 归还 fc_buffer_alloc_run 申请的一组 buffer（逐 ID fc_buffer_release）。
+     *
+     * @param ids   连续 buffer ID（升序）
+     * @param count 个数
+     */
+    void fc_buffer_release_run(const fc_buf_id_t ids[], BYTE count);
+
+    /**
+     * @brief 启动一次异步 2D 拷贝：host 连续页 → 一组连续 FC buffer 的 USER 区。
+     *
+     * @param ids   连续 buffer ID（升序；count 个，均已 OCCUPIED）
+     * @param src   源页（count × 512B 连续）
+     * @param count 1..CW_TOTAL_MAX
+     * @param owner 平台拷贝通道的归属 cookie（FTL 实例指针；完成/错误按它归因）
+     * @return true 已启动；false 参数非法 / ID 不连续 / 通道忙 / DMA 失败
+     * @note 异步；完成后由调用者查询/确认（平台 API）；FC 负责 USER 偏移。
+     */
+    BOOL fc_buffer_start_page_copy(const fc_buf_id_t ids[], const void *src, BYTE count, const void *owner);
+
+    /**
+     * @brief 设置命令的数据就绪状态（异步页拷贝流水唯一 setter）。
+     *
+     * @param cmd_id 命令 ID（ALLOCATED/QUEUED；池内）
+     * @param state  目标状态；合法转移 NONE→PENDING、PENDING→READY/ERROR
+     * @note 非法转移 debug ASSERT、release 拒绝（保持原状态）。
+     */
+    void fc_command_copy_state_set(fc_cmd_id_t cmd_id, fc_cmd_copy_state_e state);
 
     /**
      * @brief 释放上层预申请的 Buffer（尚未挂到命令上）。

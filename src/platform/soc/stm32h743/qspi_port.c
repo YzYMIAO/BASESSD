@@ -9,6 +9,7 @@
 
 #include "common.h"
 #include "qspi.h"
+#include "ssd_types.h"
 
 #include <string.h>
 
@@ -97,7 +98,7 @@ void HAL_QSPI_MspInit(QSPI_HandleTypeDef *hqspi)
     /* PLL1_Q=200 MHz；QSPI 分频值为1，实际 QSPI serial clock=200/(1+1)=100 MHz。 */
     peripheral_clocks.PeriphClockSelection = RCC_PERIPHCLK_QSPI;
     peripheral_clocks.QspiClockSelection   = RCC_QSPICLKSOURCE_PLL;
-    (void)HAL_RCCEx_PeriphCLKConfig(&peripheral_clocks);
+    SSD_DISCARD(HAL_RCCEx_PeriphCLKConfig(&peripheral_clocks));
 
     __HAL_RCC_QSPI_CLK_ENABLE();    /* 使能QSPI时钟 */
     QSPI_BK1_CLK_GPIO_CLK_ENABLE(); /* CLK时钟使能 */

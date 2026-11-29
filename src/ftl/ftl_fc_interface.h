@@ -43,9 +43,9 @@
  * 【命令身份】
  *   ⑨ ftl_cmd_id() — 命令指针 → FC 命令池 ID（读命令对象的 cmd_id，见 fc_interface.h）。
  *
- * 为什么这些在本层：FC 定位为**硬件 FCC 的软件替身**——只提供槽位/描述符/
+ * 为什么这些在本层：FC 定位为**硬件 FC 的软件替身**——只提供槽位/描述符/
  * 队列/数据路径，不含策略。而「访问哪些 CW」（掩码枚举）与「数据怎么搬」（拷贝）
- * 在行业里都是**固件侧**的事（硬件 FCC 既不提供「按掩码建链」寄存器，也不提供
+ * 在行业里都是**固件侧**的事（硬件 FC 既不提供「按掩码建链」寄存器，也不提供
  * 「数据拷贝」寄存器——描述符链是固件填的、数据是固件 DMA 填的），故落在本层。
  */
 
@@ -188,6 +188,21 @@ static inline BOOL ftl_fc_host_budget_ok(void)
     return ftl_fc_host_budget_ok_n(1U);
 }
 
+/**
+ * @brief wbuf flush 的预算：buffer 已由 wbuf 预申请，只额外算 padding
+ *
+ * @param extra_bufs page0 padding 需要新申请的 buffer 数（非 page0 传 0）
+ * @return true 余量足够
+ */
+static inline BOOL ftl_fc_host_budget_ok_write(DWORD extra_bufs)
+{
+    fc_resource_stats_s st;
+
+    fc_resource_stats_get(&st);
+
+    return (st.command_used + 1U + FTL_FC_HOST_RESERVED_CMDS <= FC_COMMAND_POOL_DEPTH) && (st.descriptor_used + FTL_LBA_PER_PAIR + FTL_FC_HOST_RESERVED_DESC <= FC_DESCRIPTOR_POOL_DEPTH) && (st.buffer_used + extra_bufs + FTL_FC_HOST_RESERVED_BUFS <= FC_BUFFER_POOL_DEPTH) && (st.sq_used + 1U + FTL_FC_HOST_RESERVED_SQ <= FC_SQ_DEPTH);
+}
+
 /* ── desc 链组装共用小工具 ──
  *   plane 段规则用 fc_interface.h 的 fc_command_plane_span（唯一一份定义，
  *   FC 的越段校验与 FTL 的掩码展开共用）。 */
@@ -224,7 +239,12 @@ static inline BOOL ftl_cmd_needs_desc_chain(const fc_cmd_s *cmd)
 {
     const BYTE op = cmd->config.operation;
 
-    return (nand_operation_has_data(op) != 0U) && (op != OP_SET_FEATURES) && (op != OP_GET_FEATURES);
+    const BOOL has_data   = (nand_operation_has_data(op) != 0U);
+    const BOOL not_set    = (op != OP_SET_FEATURES);
+    const BOOL not_get    = (op != OP_GET_FEATURES);
+    const BOOL needs_desc = has_data && not_set && not_get;
+
+    return needs_desc;
 }
 
 /* ── plane 数 → 命令头字段（读/写各一）──
@@ -251,7 +271,9 @@ static inline BOOL ftl_cmd_needs_desc_chain(const fc_cmd_s *cmd)
  */
 static inline BYTE ftl_plane_multi_field(BYTE nplanes)
 {
-    return ((nplanes > 1U) ? nplanes : 0U);
+    const BYTE field = (nplanes > 1U) ? nplanes : 0U;
+
+    return field;
 }
 
 /**
@@ -262,7 +284,9 @@ static inline BYTE ftl_plane_multi_field(BYTE nplanes)
  */
 static inline BYTE ftl_plane_read_op(BYTE nplanes)
 {
-    return ((nplanes > 1U) ? OP_READ_PAGE_MULTI_PLANE_WITH_DATA_OUT : OP_NORMAL_READ_PAGE_WITH_DATA_OUT);
+    const BYTE op = (nplanes > 1U) ? OP_READ_PAGE_MULTI_PLANE_WITH_DATA_OUT : OP_NORMAL_READ_PAGE_WITH_DATA_OUT;
+
+    return op;
 }
 
 /**
@@ -273,7 +297,9 @@ static inline BYTE ftl_plane_read_op(BYTE nplanes)
  */
 static inline BYTE ftl_plane_write_op(BYTE nplanes)
 {
-    return ((nplanes > 1U) ? OP_PROGRAM_PAGE_MULTI_PLANE : OP_NORMAL_PROGRAM_PAGE);
+    const BYTE op = (nplanes > 1U) ? OP_PROGRAM_PAGE_MULTI_PLANE : OP_NORMAL_PROGRAM_PAGE;
+
+    return op;
 }
 
 /**
@@ -443,7 +469,8 @@ ftl_status_e ftl_async_erase_block_multi_plane(fc_cmd_s **out_cmd, DWORD pba);
  * @brief 元数据镜像写（多 plane 同页同数据，不提交）。
  *
  * @note 只给**固定元数据池**用；两个 plane 的 page 必须都处于擦除态。
- *       `length < PAGE_MAIN_SIZE` 时用 0xFF 补齐到一页。
+ *       `length < PAGE_MAIN_SIZE` 时用 0xFF 补齐到一页；`length > PAGE_MAIN_SIZE`
+ *       或 `data == NULL` ⇒ `FTL_ERROR`（release 运行期拒绝）。
  */
 ftl_status_e ftl_async_write_page_mirror(fc_cmd_s **out_cmd, DWORD pba, const void *data, DWORD length, const ftl_page_cfg_s *cfg);
 
@@ -465,6 +492,14 @@ ftl_status_e ftl_async_write_page_cw(fc_cmd_s **out_cmd, DWORD pba, const BYTE *
  *       字节；两个 pba 必须同 ch/ce/lun；多 plane 链须覆盖每个 plane。
  */
 ftl_status_e ftl_async_write_pair_cmd(fc_cmd_s **out_cmd, const DWORD pba[PLANE_NUM], const BYTE *pair_buf, DWORD cw_bitmap, BYTE operation, const ftl_page_cfg_s *cfg);
+
+/**
+ * @brief 用上层已申请的 FC buffer 建 pair 写命令（零拷贝，不填数据）。
+ *
+ * @note 失败时已回滚 desc / 命令槽，**buffer 保留**给调用者重试或释放；
+ *       out_cmd 不被写入。
+ */
+ftl_status_e ftl_async_write_pair_cmd_with_buffers(fc_cmd_s **out_cmd, const DWORD pba[PLANE_NUM], const fc_buf_id_t cw_buf[], DWORD cw_bitmap, BYTE operation, const ftl_page_cfg_s *cfg);
 
 /** @brief 申请一个命令租约（构造期 class 额度）。 */
 BOOL ftl_cmd_lease_claim(ftl_cmd_lease_s *lease, fc_cmd_class_e cls);

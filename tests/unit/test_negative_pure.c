@@ -32,6 +32,7 @@
 #include "pending.h"
 #include "read_recovery.h"
 #include "ssd_compiler.h"
+#include "ssd_types.h"
 #include "timer.h"
 #include "wear_leveling.h"
 
@@ -42,8 +43,8 @@ static BOOL s_neg_pure_bg_saved;
 
 static void *neg_pure_setup(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ut_topology_init();
 
@@ -77,7 +78,7 @@ static void *neg_pure_setup(const MunitParameter params[], void *data)
 
 static void neg_pure_teardown(void *fixture)
 {
-    (void)fixture;
+    SSD_DISCARD(fixture);
 
     fi_reset();
     fi_wrap_reset();
@@ -93,8 +94,8 @@ static void neg_pure_teardown(void *fixture)
 
 static MunitResult test_journal_seq_serial_compare(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ut_trace_begin();
 
@@ -118,8 +119,8 @@ static MunitResult test_journal_seq_serial_compare(const MunitParameter params[]
 
 static MunitResult test_rr_ecc_monotonic(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     rr_ecc_track_s t;
 
@@ -128,7 +129,7 @@ static MunitResult test_rr_ecc_monotonic(const MunitParameter params[], void *da
 
     for (BYTE i = 0U; i < RR_ECC_RISING_THRESHOLD; i++)
     {
-        rr_record_ecc(&t, (BYTE)(i + 1U));
+        rr_record_ecc(&t, (i + 1U));
     }
     munit_assert_int(t.health, >=, RR_BLOCK_WARNING);
 
@@ -153,8 +154,8 @@ static MunitResult test_rr_ecc_monotonic(const MunitParameter params[], void *da
 
 static MunitResult test_iface_pair_cmd_guards(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ut_trace_begin();
 
@@ -182,8 +183,8 @@ static MunitResult test_iface_pair_cmd_guards(const MunitParameter params[], voi
 
 static MunitResult test_op_req_table_guard(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
 #if !defined(NDEBUG)
     return MUNIT_SKIP;
@@ -196,7 +197,7 @@ static MunitResult test_op_req_table_guard(const MunitParameter params[], void *
 
     munit_assert_uint16(base, ==, 0U); /* 前提：系统 idle，id 0 未被占用 */
 
-    munit_assert_int(ftl_op_req_add((WORD)FTL_OP_REQ_TABLE_SIZE, FTL_OP_HOST_IO, &dummy), ==, FTL_ERROR);
+    munit_assert_int(ftl_op_req_add(FTL_OP_REQ_TABLE_SIZE, FTL_OP_HOST_IO, &dummy), ==, FTL_ERROR);
 
     munit_assert_int(ftl_op_req_add(0U, FTL_OP_HOST_IO, &dummy), ==, FTL_OK);
     munit_assert_int(ftl_op_req_add(0U, FTL_OP_HOST_IO, &dummy), ==, FTL_OK);
@@ -219,8 +220,8 @@ static MunitResult test_op_req_table_guard(const MunitParameter params[], void *
 
 static MunitResult test_pend_table_guard(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
 #if !defined(NDEBUG)
     return MUNIT_SKIP;
@@ -229,8 +230,8 @@ static MunitResult test_pend_table_guard(const MunitParameter params[], void *da
 
     ftl_ut_trace_begin();
 
-    munit_assert_ptr_null(pend_find(table, (WORD)FC_COMMAND_POOL_DEPTH));
-    munit_assert_ptr_null(pend_alloc(table, (WORD)FC_COMMAND_POOL_DEPTH));
+    munit_assert_ptr_null(pend_find(table, FC_COMMAND_POOL_DEPTH));
+    munit_assert_ptr_null(pend_alloc(table, FC_COMMAND_POOL_DEPTH));
 
     pend_req_s *req = pend_alloc(table, 0U);
 
@@ -254,8 +255,8 @@ static MunitResult test_pend_table_guard(const MunitParameter params[], void *da
 
 static MunitResult test_alloc_rewind_underflow(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
 #if !defined(NDEBUG)
     return MUNIT_SKIP;
@@ -283,8 +284,8 @@ static MunitResult test_alloc_rewind_underflow(const MunitParameter params[], vo
 
 static MunitResult test_alloc_spare_skip_bad(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ut_ram_init();
 
@@ -318,8 +319,8 @@ static MunitResult test_alloc_spare_skip_bad(const MunitParameter params[], void
 
 static MunitResult test_wl_erase_resets_read_count(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ut_ram_init();
 
@@ -353,8 +354,8 @@ static MunitResult test_wl_erase_resets_read_count(const MunitParameter params[]
 
 static MunitResult test_wl_skip_bad_plane(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ut_ram_init();
 
@@ -362,7 +363,7 @@ static MunitResult test_wl_skip_bad_plane(const MunitParameter params[], void *d
 
     memset(&a->closed_sb_list[0], 0, sizeof(a->closed_sb_list[0]));
     a->closed_sb_list[0].is_open   = false;
-    a->closed_sb_list[0].next_page = (BYTE)PAGES_PER_BLOCK;
+    a->closed_sb_list[0].next_page = PAGES_PER_BLOCK;
     a->closed_sb_count             = 1U;
 
     for (BYTE p = 0U; p < PLANE_NUM; p++)
@@ -372,7 +373,7 @@ static MunitResult test_wl_skip_bad_plane(const MunitParameter params[], void *d
         const WORD g = ftl_gblock(p, 0U);
 
         a->blocks[g].state       = FTL_BLOCK_STATE_CLOSED;
-        a->blocks[g].valid_count = (WORD)FTL_CW_PER_BLOCK;
+        a->blocks[g].valid_count = FTL_CW_PER_BLOCK;
     }
 
     wl_victim_s victim;
@@ -398,8 +399,8 @@ static MunitResult test_wl_skip_bad_plane(const MunitParameter params[], void *d
 
 static MunitResult test_alloc_closed_list_full(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
 #if !defined(NDEBUG)
     return MUNIT_SKIP;
@@ -429,8 +430,8 @@ static MunitResult test_alloc_closed_list_full(const MunitParameter params[], vo
 
 static MunitResult test_alloc_closed_plane_bad_drop(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ut_ram_init();
 
@@ -466,8 +467,8 @@ static MunitResult test_alloc_closed_plane_bad_drop(const MunitParameter params[
 
 static MunitResult test_alloc_close_bad_pair_no_entry(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ut_ram_init();
 
@@ -497,8 +498,8 @@ static MunitResult test_alloc_close_bad_pair_no_entry(const MunitParameter param
 
 static MunitResult test_wl_destination_prepare_fail(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
 #if !defined(NDEBUG)
     return MUNIT_SKIP;
@@ -528,8 +529,8 @@ static MunitResult test_wl_destination_prepare_fail(const MunitParameter params[
 
 static MunitResult test_wl_snapshot_entry_trigger(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ut_ram_init();
 
@@ -542,7 +543,7 @@ static MunitResult test_wl_snapshot_entry_trigger(const MunitParameter params[],
 
     memset(&a->closed_sb_list[0], 0, sizeof(a->closed_sb_list[0]));
     a->closed_sb_list[0].is_open         = false;
-    a->closed_sb_list[0].next_page       = (BYTE)PAGES_PER_BLOCK;
+    a->closed_sb_list[0].next_page       = PAGES_PER_BLOCK;
     a->closed_sb_list[0].plane_blocks[0] = 6U;
     a->closed_sb_list[0].plane_blocks[1] = FTL_BLOCK_NO_PLANE;
     a->closed_sb_count                   = 1U;
@@ -551,7 +552,7 @@ static MunitResult test_wl_snapshot_entry_trigger(const MunitParameter params[],
 
     a->blocks[g].state       = FTL_BLOCK_STATE_CLOSED;
     a->blocks[g].erase_count = 100U;
-    a->blocks[g].valid_count = (WORD)FTL_CW_PER_BLOCK;
+    a->blocks[g].valid_count = FTL_CW_PER_BLOCK;
 
     DWORD max_free = 0U;
     DWORD min_used = 0U;
@@ -571,8 +572,8 @@ static MunitResult test_wl_snapshot_entry_trigger(const MunitParameter params[],
 
 static MunitResult test_rr_predictive_skip_bad_plane(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ut_ram_init();
 
@@ -620,8 +621,8 @@ static MunitResult test_rr_predictive_skip_bad_plane(const MunitParameter params
 
 static MunitResult test_mig_block_sub_valid_no_wrap(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     bst_block_s b;
 
@@ -655,8 +656,8 @@ static MunitResult test_mig_block_sub_valid_no_wrap(const MunitParameter params[
 
 static MunitResult test_read_column_fail_seam(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     const DWORD pba = pba_make(0U, 0U, 0U, 0U, 0U, 0U, 0U);
     BYTE        out[4];
@@ -681,8 +682,8 @@ static MunitResult test_read_column_fail_seam(const MunitParameter params[], voi
 
 static MunitResult test_cp_duplicate_completion_guard(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
 #if !defined(NDEBUG)
     return MUNIT_SKIP;
@@ -729,8 +730,8 @@ static MunitResult test_cp_duplicate_completion_guard(const MunitParameter param
 
 static MunitResult test_sync_timeout_late_completion(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s  *ftl = ftl_ut_live();
     const DWORD pba = pba_make(0U, 0U, 0U, 0U, 0U, 0U, 0U);
@@ -783,8 +784,8 @@ static MunitResult test_sync_timeout_late_completion(const MunitParameter params
 
 static MunitResult test_cache_pad_early_exit_releases(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s          *ftl = ftl_ut_live();
     fc_resource_stats_s before;
@@ -817,8 +818,8 @@ static MunitResult test_cache_pad_early_exit_releases(const MunitParameter param
 /* jrn_handle_busy_guard — job 在飞时 jrn_handle 不得同步刷页/二次编程（JN-04）。 */
 static MunitResult test_jrn_handle_busy_guard(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     l2p_jrn_s journal;
 
@@ -845,8 +846,8 @@ static MunitResult test_jrn_handle_busy_guard(const MunitParameter params[], voi
 
 static MunitResult test_mig_inflight_blocks_new_job(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s    *ftl = ftl_ut_live();
     mig_handle_s *m   = ftl->mig_handle;
@@ -880,8 +881,8 @@ static MunitResult test_mig_inflight_blocks_new_job(const MunitParameter params[
 /* l2p_orphan_dirty_bit — 孤儿实时脏位必须自愈并返回错误（L2P-19）。 */
 static MunitResult test_l2p_orphan_dirty_bit(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     l2p_cache_s *cache  = ftl_ut_live()->cache;
     const DWORD  region = 0U;
@@ -900,13 +901,13 @@ static MunitResult test_l2p_orphan_dirty_bit(const MunitParameter params[], void
         }
     }
 
-    cache->region_dirty_bitmap[region >> 5U] |= (1UL << (region & 31U));
-    cache->cmt_dirty_region_bitmap[region >> 5U] &= ~(1UL << (region & 31U));
+    cache->region_dirty_bitmap[region >> 5U] |= BIT(region & 31U);
+    cache->cmt_dirty_region_bitmap[region >> 5U] &= ~BIT(region & 31U);
 
     munit_assert_int(l2p_region_flush_kick(cache, region), ==, FTL_ERROR);
     munit_assert_false(l2p_cmt_region_dirty(cache, region));
 
-    cache->region_dirty_bitmap[region >> 5U] &= ~(1UL << (region & 31U));
+    cache->region_dirty_bitmap[region >> 5U] &= ~BIT(region & 31U);
 
     return MUNIT_OK;
 }
@@ -917,8 +918,8 @@ static MunitResult test_l2p_orphan_dirty_bit(const MunitParameter params[], void
  * 判据：release 两次后两份计数都为 0，不出现负值/静默分叉。 */
 static MunitResult test_l2p_cmt_dirty_double_release(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
 #if !defined(NDEBUG)
     return MUNIT_SKIP;
@@ -945,8 +946,8 @@ static MunitResult test_l2p_cmt_dirty_double_release(const MunitParameter params
 /* l2p_invalid_dir_pba — Directory 的坏 PBA 必须拒绝，不进入 FC 路由（L2P-21）。 */
 static MunitResult test_l2p_invalid_dir_pba(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s      *ftl    = ftl_ut_live();
     l2p_cache_s    *cache  = ftl->cache;
@@ -1000,7 +1001,7 @@ static MunitResult test_l2p_invalid_dir_pba(const MunitParameter params[], void 
     munit_assert_uint16(ftl_op_req_count(), ==, 0U);
 
     /* 清掉本用例制造的降级位/降级行：它们是 cache 级 RAM 状态，会污染后续用例。 */
-    cache->region_degraded_bitmap[region >> 5U] &= ~(1UL << (region & 31U));
+    cache->region_degraded_bitmap[region >> 5U] &= ~BIT(region & 31U);
     for (WORD i = 0U; i < L2P_CACHE_SIZE; i++)
     {
         l2p_line_info_s info;
@@ -1021,8 +1022,8 @@ static MunitResult test_l2p_invalid_dir_pba(const MunitParameter params[], void 
 /* bg_busy_cfg_single_source — BUSY 档的调度配置必须发布到唯一 cfg（BG-06）。 */
 static MunitResult test_bg_busy_cfg_single_source(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s  *ftl = ftl_ut_live();
     pend_ctx_s *t   = &ftl->pending;
@@ -1046,8 +1047,8 @@ static MunitResult test_bg_busy_cfg_single_source(const MunitParameter params[],
 /* bbt_metadata_pool_rebuild — 元数据池块 BAD 后候选池必须剔除并重建游标（BBT-12/15）。 */
 static MunitResult test_bbt_metadata_pool_rebuild(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     md_dir_cache_s *d = ftl_ut_ram_md();
     alc_s          *a = d->alloc;
@@ -1089,8 +1090,8 @@ static MunitResult test_bbt_metadata_pool_rebuild(const MunitParameter params[],
 /* l2p_fail_page_undo_precise — 失败页撤销只清该页 LBA，保留同 region 其他 dirty（L2P-15）。 */
 static MunitResult test_l2p_fail_page_undo_precise(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     l2p_cache_s *cache  = ftl_ut_live()->cache;
     const DWORD  region = lba_to_global_region(0U);
@@ -1131,7 +1132,7 @@ static MunitResult test_l2p_fail_page_undo_precise(const MunitParameter params[]
     memset(b, 0, sizeof(*b));
     cache->cmt_dirty_owner[die] = owner0;
     cache->stats.cmt_dirty      = dirty0;
-    cache->region_degraded_bitmap[region >> 5U] &= ~(1UL << (region & 31U));
+    cache->region_degraded_bitmap[region >> 5U] &= ~BIT(region & 31U);
 
     return MUNIT_OK;
 }
@@ -1139,8 +1140,8 @@ static MunitResult test_l2p_fail_page_undo_precise(const MunitParameter params[]
 /* l2p_replay_bypass_cmt — CMT 关闭时映射只写 line，不产生 dirty CMT（L2P-14）。 */
 static MunitResult test_l2p_replay_bypass_cmt(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     l2p_cache_s *cache  = ftl_ut_live()->cache;
     const DWORD  region = 1U;
@@ -1181,7 +1182,7 @@ static MunitResult test_l2p_replay_bypass_cmt(const MunitParameter params[], voi
     cache->tags[idx].state        = state0;
     cache->tags[idx].region_id    = rid0;
     cache->tags[idx].access_count = 0U;
-    cache->region_dirty_bitmap[region >> 5U] &= ~(1UL << (region & 31U));
+    cache->region_dirty_bitmap[region >> 5U] &= ~BIT(region & 31U);
     l2p_cmt_set_enabled(cache, enabled0);
 
     return MUNIT_OK;
@@ -1190,8 +1191,8 @@ static MunitResult test_l2p_replay_bypass_cmt(const MunitParameter params[], voi
 /* l2p_cmt_capacity_precheck — CMT set 全 DIRTY 时 ready 预判必须拒绝整批（L2P-16）。 */
 static MunitResult test_l2p_cmt_capacity_precheck(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     l2p_cache_s    *cache = ftl_ut_live()->cache;
     l2p_cmt_entry_s saved[L2P_CMT_WAYS];
@@ -1200,7 +1201,7 @@ static MunitResult test_l2p_cmt_capacity_precheck(const MunitParameter params[],
     {
         saved[w] = cache->cmt[0][w];
         memset(&cache->cmt[0][w], 0, sizeof(cache->cmt[0][w]));
-        cache->cmt[0][w].lba   = 1024UL * (DWORD)(w + 1U); /* set 0 */
+        cache->cmt[0][w].lba   = 1024UL * (w + 1U); /* set 0 */
         cache->cmt[0][w].pba   = 0x1000U + w;
         cache->cmt[0][w].state = L2P_CMT_DIRTY;
         cache->cmt[0][w].stamp = w;
@@ -1222,13 +1223,13 @@ static MunitResult test_l2p_cmt_capacity_precheck(const MunitParameter params[],
 /* md_victim_skips_reserved — 压缩 victim 选择必须跳过在飞槽位块（MD-19）。 */
 static MunitResult test_md_victim_skips_reserved(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     md_dir_cache_s *d  = ftl_ut_ram_md();
     alc_s          *a  = d->alloc;
-    const WORD      g1 = ftl_gblock(0U, (WORD)(L2P_LOG_BLOCK0 + 10U));
-    const WORD      g2 = ftl_gblock(0U, (WORD)(L2P_LOG_BLOCK0 + 11U));
+    const WORD      g1 = ftl_gblock(0U, L2P_LOG_BLOCK0 + 10U);
+    const WORD      g2 = ftl_gblock(0U, L2P_LOG_BLOCK0 + 11U);
 
     memset(d->slot_resv, 0xFF, sizeof(d->slot_resv)); /* 全 INVALID */
     for (BYTE p = 0U; p < PLANE_NUM; p++)
@@ -1260,8 +1261,8 @@ static MunitResult test_md_victim_skips_reserved(const MunitParameter params[], 
 /* md_compact_superseded_no_commit — 压缩 read→commit 间副本已移动必须丢弃新槽（MD-20）。 */
 static MunitResult test_md_compact_superseded_no_commit(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s      *live     = ftl_ut_live();
     md_dir_cache_s *d        = ftl_ut_ram_md();
@@ -1309,8 +1310,8 @@ static MunitResult test_md_compact_superseded_no_commit(const MunitParameter par
  * 备注：直接测 commit 契约，不驱动 md_handle 后续的异步写（RAM 夹具没有有效元数据池）。 */
 static MunitResult test_md_dir_ckpt_dirty_rewrite(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     md_dir_cache_s *d = ftl_ut_ram_md();
 
@@ -1339,13 +1340,13 @@ static MunitResult test_md_dir_ckpt_dirty_rewrite(const MunitParameter params[],
 /* md_compact_reserved_budget — 压缩启动必须给在飞写预留槽位（MD-02）。 */
 static MunitResult test_md_compact_reserved_budget(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     md_dir_cache_s *d      = ftl_ut_ram_md();
     alc_s          *a      = d->alloc;
-    const WORD      victim = ftl_gblock(0U, (WORD)(L2P_LOG_BLOCK0 + 12U));
-    const WORD      curblk = ftl_gblock(0U, (WORD)(L2P_LOG_BLOCK0 + 13U));
+    const WORD      victim = ftl_gblock(0U, L2P_LOG_BLOCK0 + 12U);
+    const WORD      curblk = ftl_gblock(0U, L2P_LOG_BLOCK0 + 13U);
 
     memset(d->slot_resv, 0xFF, sizeof(d->slot_resv));
     d->l2p_live[victim]     = 2U;
@@ -1357,7 +1358,7 @@ static MunitResult test_md_compact_reserved_budget(const MunitParameter params[]
     }
     d->cur.valid[0] = true;
     d->cur.block[0] = curblk;
-    d->cur.page[0]  = (BYTE)(PAGES_PER_BLOCK - 1U); /* 只剩 1 槽 */
+    d->cur.page[0]  = PAGES_PER_BLOCK - 1U; /* 只剩 1 槽 */
 
     munit_assert_int(md_test_compact_begin(d, a), ==, MD_COMPACT_NO_SLOTS);
 
@@ -1376,8 +1377,8 @@ static MunitResult test_md_compact_reserved_budget(const MunitParameter params[]
 /* cache_release_sees_inflight — 写序列在飞成员未完成时不得干净清除（CACHE-36）。 */
 static MunitResult test_cache_release_sees_inflight(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s       *ftl = ftl_ut_live();
     ftl_cache_seq_s *seq = &ftl->cache_stream.seq;
@@ -1406,8 +1407,8 @@ static MunitResult test_cache_release_sees_inflight(const MunitParameter params[
 /* cache_pad_skips_proven — pad 收尾不得把已证明未确认页判失败（CACHE-30）。 */
 static MunitResult test_cache_pad_skips_proven(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s       *ftl = ftl_ut_live();
     ftl_cache_seq_s *seq = &ftl->cache_stream.seq;
@@ -1447,8 +1448,8 @@ static MunitResult test_cache_pad_skips_proven(const MunitParameter params[], vo
 /* l2p_thrash_does_not_gate_flush — thrashing 不得挡住 CMT 必需写回（L2P-17）。 */
 static MunitResult test_l2p_thrash_does_not_gate_flush(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     l2p_cache_s *cache = ftl_ut_live()->cache;
     const BYTE   die   = 0U;
@@ -1482,15 +1483,15 @@ static MunitResult test_l2p_thrash_does_not_gate_flush(const MunitParameter para
 /* bbt_spare_refill_from_free — CP 快照并集 BAD 后 Spare 必须从 Free 补回（BBT-07）。 */
 static MunitResult test_bbt_spare_refill_from_free(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ut_ram_init();
     alc_s *a = ftl_ut_ram_alloc();
 
     /* 清空 Spare，Free 放足量好块。 */
     a->spare_count[0] = 0U;
-    for (WORD i = 0U; i < (WORD)(FTL_SPARE_POOL_PER_PLANE + 4U); i++)
+    for (WORD i = 0U; i < (FTL_SPARE_POOL_PER_PLANE + 4U); i++)
     {
         alc_free_push(a, i);
     }
@@ -1500,7 +1501,7 @@ static MunitResult test_bbt_spare_refill_from_free(const MunitParameter params[]
 
     /* Free 不足时只补到实际数量，不越界/不虚报。 */
     a->spare_count[0] = 0U;
-    for (WORD i = 0U; i < (WORD)(FTL_SPARE_POOL_PER_PLANE + 4U); i++)
+    for (WORD i = 0U; i < (FTL_SPARE_POOL_PER_PLANE + 4U); i++)
     {
         alc_free_remove(a, i);
         a->blocks[i].state = FTL_BLOCK_STATE_NONE;
@@ -1519,8 +1520,8 @@ static MunitResult test_bbt_spare_refill_from_free(const MunitParameter params[]
 /* gc_empty_victim_journal_gate — 空 victim 也必须先过 Journal 闸门，不能直接擦（GC-18）。 */
 static MunitResult test_gc_empty_victim_journal_gate(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s    *ftl = ftl_ut_live();
     mig_handle_s  m;
@@ -1535,7 +1536,7 @@ static MunitResult test_gc_empty_victim_journal_gate(const MunitParameter params
     memset(&sb, 0, sizeof(sb));
     mig_init(&m, ftl_ut_ram_alloc(), ftl->journal, ftl->cache, &writes);
 
-    sb.plane_blocks[0] = (WORD)(L2P_LOG_BLOCK0 + 20U);
+    sb.plane_blocks[0] = L2P_LOG_BLOCK0 + 20U;
     sb.next_page       = 0U;
 
     /* Journal 忙要在 job 起点之前置位：mig_job_start 末尾会立即 step 一次，
@@ -1558,8 +1559,8 @@ static MunitResult test_gc_empty_victim_journal_gate(const MunitParameter params
 /* rr_gate_ignores_hosted_read — RR 托管读不得让序列永久 draining（RR-06）。 */
 static MunitResult test_rr_gate_ignores_hosted_read(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s       *ftl   = ftl_ut_live();
     ftl_cache_seq_s *seq   = &ftl->cache_stream.seq;
@@ -1599,8 +1600,8 @@ static MunitResult test_rr_gate_ignores_hosted_read(const MunitParameter params[
 /* cache_pad_no_free_aborts — 盘满时 padding END 必须放弃序列而不是死锁（CACHE-15）。 */
 static MunitResult test_cache_pad_no_free_aborts(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s       *ftl = ftl_ut_live();
     ftl_cache_seq_s *seq = &ftl->cache_stream.seq;
@@ -1635,8 +1636,8 @@ static MunitResult test_cache_pad_no_free_aborts(const MunitParameter params[], 
 /* journal_truncate_commit_none — 本次未擦时 commit(NONE) 不得覆写 pre_erased（CP-01）。 */
 static MunitResult test_journal_truncate_commit_none(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     l2p_jrn_s *j    = ftl_ut_live()->journal;
     const BYTE pre0 = j->handle.state.pre_erased_block;
@@ -1656,48 +1657,68 @@ static MunitResult test_journal_truncate_commit_none(const MunitParameter params
     return MUNIT_OK;
 }
 
+/* 镜像写超长必须在分配命令 / 拷贝前拒绝：s_mirror_page 只有 PAGE_MAIN_SIZE 字节。 */
+static MunitResult test_mirror_oversize_guard(const MunitParameter params[], void *data)
+{
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
+
+    /* dummy 只提供非 NULL 指针；length 用常量，guard 必须在拷贝前拒绝。 */
+    BYTE dummy[16];
+
+    memset(dummy, 0xA5, sizeof(dummy));
+
+    fc_cmd_s   *cmd = NULL;
+    const DWORD pba = pba_make(0U, 0U, 0U, 0U, 0U, 0U, 0U);
+
+    munit_assert_int(ftl_async_write_page_mirror(&cmd, pba, dummy, PAGE_MAIN_SIZE + 1U, FTL_PAGE_CFG_META()), ==, FTL_ERROR);
+    munit_assert_ptr_null(cmd);
+    return MUNIT_OK;
+}
+
 MunitTest g_negative_pure_tests[] = {
-    {   (char *)"journal_truncate_commit_none",    test_journal_truncate_commit_none, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {       (char *)"cache_pad_no_free_aborts",        test_cache_pad_no_free_aborts, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {   (char *)"gc_empty_victim_journal_gate",    test_gc_empty_victim_journal_gate, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {    (char *)"rr_gate_ignores_hosted_read",     test_rr_gate_ignores_hosted_read, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {     (char *)"bbt_spare_refill_from_free",      test_bbt_spare_refill_from_free, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    { (char *)"l2p_thrash_does_not_gate_flush",  test_l2p_thrash_does_not_gate_flush, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {         (char *)"cache_pad_skips_proven",          test_cache_pad_skips_proven, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {    (char *)"cache_release_sees_inflight",     test_cache_release_sees_inflight, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {     (char *)"md_compact_reserved_budget",      test_md_compact_reserved_budget, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {      (char *)"md_dir_ckpt_dirty_rewrite",       test_md_dir_ckpt_dirty_rewrite, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {(char *)"md_compact_superseded_no_commit", test_md_compact_superseded_no_commit, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {       (char *)"md_victim_skips_reserved",        test_md_victim_skips_reserved, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {      (char *)"l2p_cmt_capacity_precheck",       test_l2p_cmt_capacity_precheck, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {          (char *)"l2p_replay_bypass_cmt",           test_l2p_replay_bypass_cmt, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {     (char *)"l2p_fail_page_undo_precise",      test_l2p_fail_page_undo_precise, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {      (char *)"bbt_metadata_pool_rebuild",       test_bbt_metadata_pool_rebuild, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {      (char *)"bg_busy_cfg_single_source",       test_bg_busy_cfg_single_source, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {   (char *)"l2p_cmt_dirty_double_release",    test_l2p_cmt_dirty_double_release, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {            (char *)"l2p_invalid_dir_pba",             test_l2p_invalid_dir_pba, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {           (char *)"l2p_orphan_dirty_bit",            test_l2p_orphan_dirty_bit, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {    (char *)"mig_inflight_blocks_new_job",     test_mig_inflight_blocks_new_job, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {          (char *)"jrn_handle_busy_guard",           test_jrn_handle_busy_guard, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {   (char *)"sync_timeout_late_completion",    test_sync_timeout_late_completion, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {  (char *)"cache_pad_early_exit_releases",   test_cache_pad_early_exit_releases, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {     (char *)"journal_seq_serial_compare",      test_journal_seq_serial_compare, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {               (char *)"rr_ecc_monotonic",                test_rr_ecc_monotonic, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {          (char *)"iface_pair_cmd_guards",           test_iface_pair_cmd_guards, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {          (char *)"read_column_fail_seam",           test_read_column_fail_seam, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {  (char *)"cp_duplicate_completion_guard",   test_cp_duplicate_completion_guard, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {             (char *)"op_req_table_guard",              test_op_req_table_guard, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {               (char *)"pend_table_guard",                test_pend_table_guard, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {         (char *)"alloc_rewind_underflow",          test_alloc_rewind_underflow, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {           (char *)"alloc_spare_skip_bad",            test_alloc_spare_skip_bad, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {     (char *)"wl_erase_resets_read_count",      test_wl_erase_resets_read_count, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {              (char *)"wl_skip_bad_plane",               test_wl_skip_bad_plane, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {         (char *)"alloc_closed_list_full",          test_alloc_closed_list_full, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {    (char *)"alloc_closed_plane_bad_drop",     test_alloc_closed_plane_bad_drop, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {  (char *)"alloc_close_bad_pair_no_entry",   test_alloc_close_bad_pair_no_entry, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {    (char *)"wl_destination_prepare_fail",     test_wl_destination_prepare_fail, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {      (char *)"wl_snapshot_entry_trigger",       test_wl_snapshot_entry_trigger, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {   (char *)"rr_predictive_skip_bad_plane",    test_rr_predictive_skip_bad_plane, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {    (char *)"mig_block_sub_valid_no_wrap",     test_mig_block_sub_valid_no_wrap, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {                                     NULL,                                 NULL,           NULL,              NULL,             MUNIT_TEST_OPTION_NONE, NULL},
+    {   "journal_truncate_commit_none",    test_journal_truncate_commit_none, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {       "cache_pad_no_free_aborts",        test_cache_pad_no_free_aborts, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {   "gc_empty_victim_journal_gate",    test_gc_empty_victim_journal_gate, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {    "rr_gate_ignores_hosted_read",     test_rr_gate_ignores_hosted_read, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {     "bbt_spare_refill_from_free",      test_bbt_spare_refill_from_free, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    { "l2p_thrash_does_not_gate_flush",  test_l2p_thrash_does_not_gate_flush, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {         "cache_pad_skips_proven",          test_cache_pad_skips_proven, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {    "cache_release_sees_inflight",     test_cache_release_sees_inflight, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {     "md_compact_reserved_budget",      test_md_compact_reserved_budget, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {      "md_dir_ckpt_dirty_rewrite",       test_md_dir_ckpt_dirty_rewrite, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {"md_compact_superseded_no_commit", test_md_compact_superseded_no_commit, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {       "md_victim_skips_reserved",        test_md_victim_skips_reserved, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {      "l2p_cmt_capacity_precheck",       test_l2p_cmt_capacity_precheck, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {          "l2p_replay_bypass_cmt",           test_l2p_replay_bypass_cmt, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {     "l2p_fail_page_undo_precise",      test_l2p_fail_page_undo_precise, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {      "bbt_metadata_pool_rebuild",       test_bbt_metadata_pool_rebuild, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {      "bg_busy_cfg_single_source",       test_bg_busy_cfg_single_source, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {   "l2p_cmt_dirty_double_release",    test_l2p_cmt_dirty_double_release, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {            "l2p_invalid_dir_pba",             test_l2p_invalid_dir_pba, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {           "l2p_orphan_dirty_bit",            test_l2p_orphan_dirty_bit, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {    "mig_inflight_blocks_new_job",     test_mig_inflight_blocks_new_job, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {          "jrn_handle_busy_guard",           test_jrn_handle_busy_guard, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {   "sync_timeout_late_completion",    test_sync_timeout_late_completion, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {  "cache_pad_early_exit_releases",   test_cache_pad_early_exit_releases, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {     "journal_seq_serial_compare",      test_journal_seq_serial_compare, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {               "rr_ecc_monotonic",                test_rr_ecc_monotonic, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {          "iface_pair_cmd_guards",           test_iface_pair_cmd_guards, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {          "read_column_fail_seam",           test_read_column_fail_seam, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {  "cp_duplicate_completion_guard",   test_cp_duplicate_completion_guard, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {             "op_req_table_guard",              test_op_req_table_guard, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {               "pend_table_guard",                test_pend_table_guard, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {         "alloc_rewind_underflow",          test_alloc_rewind_underflow, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {           "alloc_spare_skip_bad",            test_alloc_spare_skip_bad, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {     "wl_erase_resets_read_count",      test_wl_erase_resets_read_count, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {              "wl_skip_bad_plane",               test_wl_skip_bad_plane, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {          "mirror_oversize_guard",           test_mirror_oversize_guard, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {         "alloc_closed_list_full",          test_alloc_closed_list_full, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {    "alloc_closed_plane_bad_drop",     test_alloc_closed_plane_bad_drop, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {  "alloc_close_bad_pair_no_entry",   test_alloc_close_bad_pair_no_entry, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {    "wl_destination_prepare_fail",     test_wl_destination_prepare_fail, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {      "wl_snapshot_entry_trigger",       test_wl_snapshot_entry_trigger, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {   "rr_predictive_skip_bad_plane",    test_rr_predictive_skip_bad_plane, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {    "mig_block_sub_valid_no_wrap",     test_mig_block_sub_valid_no_wrap, neg_pure_setup, neg_pure_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {                             NULL,                                 NULL,           NULL,              NULL,             MUNIT_TEST_OPTION_NONE, NULL},
 };

@@ -27,6 +27,7 @@
 #include "fc_test_common.h" /* 只为证据打印原语 test_trace_*（本文件不碰 NAND / 池） */
 #include "munit.h"
 #include "onfi_1_0.h"
+#include "ssd_types.h"
 
 /*************************************************************************
  *  Part 1: fc_command 测试
@@ -53,8 +54,13 @@
  * -------------------------------------------------------------------- */
 static MunitResult test_command_validate_op_range(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+#if defined(NDEBUG)
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
+    return MUNIT_SKIP; /* ASSERT 已裁空，本用例在 release 无区分力 */
+#else
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     fc_cmd_s cmd;
 
@@ -75,6 +81,7 @@ static MunitResult test_command_validate_op_range(const MunitParameter params[],
     test_trace_summary("validate: op 0..%u 全部放行（desc_id=0 合法）", (OP_COUNT - 1U));
 
     return MUNIT_OK;
+#endif
 }
 
 /**
@@ -91,8 +98,13 @@ static MunitResult test_command_validate_op_range(const MunitParameter params[],
  * -------------------------------------------------------------------- */
 static MunitResult test_command_validate_set_get_no_desc(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+#if defined(NDEBUG)
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
+    return MUNIT_SKIP; /* ASSERT 已裁空，本用例在 release 无区分力 */
+#else
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     fc_cmd_s cmd;
 
@@ -112,6 +124,7 @@ static MunitResult test_command_validate_set_get_no_desc(const MunitParameter pa
     test_trace_summary("validate: SET/GET_FEATURES 在 desc_id=INVALID（0x%hX）时仍放行——数据走 param 内联段", FC_DESC_ID_INVALID);
 
     return MUNIT_OK;
+#endif
 }
 
 /*************************************************************************
@@ -138,8 +151,8 @@ static MunitResult test_command_validate_set_get_no_desc(const MunitParameter pa
  * -------------------------------------------------------------------- */
 static MunitResult test_queue_push_pop(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     test_trace_begin();
 
@@ -182,8 +195,8 @@ static MunitResult test_queue_push_pop(const MunitParameter params[], void *data
  * -------------------------------------------------------------------- */
 static MunitResult test_queue_wrap_around(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     test_trace_begin();
 
@@ -231,8 +244,8 @@ static MunitResult test_queue_wrap_around(const MunitParameter params[], void *d
  * -------------------------------------------------------------------- */
 static MunitResult test_queue_overflow(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     test_trace_begin();
 
@@ -274,8 +287,8 @@ static MunitResult test_queue_overflow(const MunitParameter params[], void *data
  * -------------------------------------------------------------------- */
 static MunitResult test_queue_peek(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     test_trace_begin();
 
@@ -312,8 +325,8 @@ static MunitResult test_queue_peek(const MunitParameter params[], void *data)
  * -------------------------------------------------------------------- */
 static MunitResult test_queue_peek_empty(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     test_trace_begin();
 
@@ -350,8 +363,8 @@ static MunitResult test_queue_peek_empty(const MunitParameter params[], void *da
  * -------------------------------------------------------------------- */
 static MunitResult test_cqueue_init(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     test_trace_begin();
 
@@ -380,8 +393,8 @@ static MunitResult test_cqueue_init(const MunitParameter params[], void *data)
  * -------------------------------------------------------------------- */
 static MunitResult test_cqueue_push_pop(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     test_trace_begin();
 
@@ -425,8 +438,8 @@ static MunitResult test_cqueue_push_pop(const MunitParameter params[], void *dat
  * -------------------------------------------------------------------- */
 static MunitResult test_cqueue_overflow(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     test_trace_begin();
 
@@ -493,8 +506,8 @@ static MunitResult test_onfi_parameter_page_decode(const MunitParameter params[]
     nand_onfi_param_info_s info;
     WORD                   i; /* 需装下 0..255 的整页计数（BYTE 会让 i<PAGE_SIZE 恒真） */
 
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     test_trace_begin();
 

@@ -20,6 +20,7 @@
 #include "allocator.h"
 
 #include "assertion.h"
+#include "bit_ops.h"
 #include "log.h"          /* LOGE：release 运行期拒绝要留日志 */
 #include "ssd_compiler.h" /* SRAM12_DATA / DTCM_DATA */
 
@@ -271,7 +272,9 @@ DWORD alc_free_erase_limit(const alc_s *alloc)
         }
     }
 
-    return (limit == UINT32_MAX) ? 0U : limit;
+    const DWORD result = (limit == UINT32_MAX) ? 0U : limit;
+
+    return result;
 }
 
 /* ── op ── */
@@ -728,7 +731,7 @@ BYTE alc_super_open_room_seq(const alc_s *alloc, BYTE temperature, BOOL page0_fr
         }
         // page0 屏障：page0 属于**别的写者**时必须等它成功；由本序列自己写的 page0
         // 可以继续（有序管线保证 page0 失败会中止其后所有页，不击穿 rebuild 捷径）。
-        if (((sb->page0_programmed & (BYTE)(1U << plane)) == 0U) && (page0_from_seq == false))
+        if ((bit_mask_any(sb->page0_programmed, BIT(plane)) == false) && (page0_from_seq == false))
         {
             return 0U;
         }
@@ -739,7 +742,9 @@ BYTE alc_super_open_room_seq(const alc_s *alloc, BYTE temperature, BOOL page0_fr
         }
     }
 
-    return (BYTE)(PAGES_PER_BLOCK - sb->next_page);
+    const BYTE remaining = (BYTE)(PAGES_PER_BLOCK - sb->next_page);
+
+    return remaining;
 }
 
 /**
@@ -791,7 +796,9 @@ alc_super_pba_state_e alc_super_open_pba_state(const alc_s *alloc, BYTE temperat
         return ALC_SUPER_PBA_NOT_OPEN; /* 旧 SB 的迟到命令 */
     }
 
-    return ((sb->page0_programmed & (BYTE)(1U << plane)) != 0U) ? ALC_SUPER_PBA_OPEN_PAGE0_DONE : ALC_SUPER_PBA_OPEN_PAGE0_PENDING;
+    const alc_super_pba_state_e state = (bit_mask_any(sb->page0_programmed, BIT(plane)) != false) ? ALC_SUPER_PBA_OPEN_PAGE0_DONE : ALC_SUPER_PBA_OPEN_PAGE0_PENDING;
+
+    return state;
 }
 
 /**
@@ -821,7 +828,7 @@ void alc_super_open_note_page_programmed(alc_s *alloc, BYTE temperature, DWORD p
         return;
     }
 
-    sb->page0_programmed |= (BYTE)(1U << plane);
+    sb->page0_programmed |= BIT(plane);
 }
 
 /**
@@ -885,7 +892,9 @@ BOOL alc_super_prepare_wl_destination(alc_s *alloc)
     }
 
     // 关不掉时 cold SB 仍 open ⇒ 调用者必须放弃本次 WL（否则续写普通块）。
-    return (alc_super_close_live(alloc, sb) != FTL_BLOCK_NO_SB);
+    const BOOL closed = (alc_super_close_live(alloc, sb) != FTL_BLOCK_NO_SB);
+
+    return closed;
 }
 
 /**
@@ -906,7 +915,9 @@ ftl_status_e alc_super_close(alc_s *alloc, BYTE temperature)
         return FTL_ERROR;
     }
 
-    return (alc_super_close_live(alloc, sb) == FTL_BLOCK_NO_SB) ? FTL_ERROR : FTL_OK;
+    const ftl_status_e status = (alc_super_close_live(alloc, sb) == FTL_BLOCK_NO_SB) ? FTL_ERROR : FTL_OK;
+
+    return status;
 }
 
 /**

@@ -31,6 +31,7 @@
 #include "fc_data_path.h"
 
 #include "assertion.h"
+#include "bit_ops.h"
 #include "fc_crc_engine.h"
 #include "fc_ecc_engine.h"
 #include "fc_interface.h"
@@ -67,7 +68,7 @@ static BOOL fc_data_path_cw_is_blank(const BYTE *cw)
 
     for (DWORD i = 0U; i < FC_BUFFER_POOL_CW_SIZE; i++)
     {
-        ones += (DWORD)__builtin_popcount((unsigned)cw[i]);
+        ones += hweight32(cw[i]);
     }
 
     return ((ones * 100U) >= (FC_BUFFER_POOL_CW_SIZE * 8U * FC_CW_BLANK_ONES_PCT));

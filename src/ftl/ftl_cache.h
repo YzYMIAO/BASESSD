@@ -28,6 +28,21 @@ typedef enum FTL_CACHE_SEQ_KIND_E
     FTL_CACHE_SEQ_WRITE,
 } ftl_cache_seq_kind_e;
 
+/* 异步页拷贝流水（cache program 窗口）：host 页 → FC 页 run。
+ * 拷贝在飞时命令 copy_state=PENDING，FC 不得 encode；完成后 READY。
+ * 环按 build 顺序；head 是在飞/下一笔；batch 用于整窗失败取消。 */
+#define FTL_CACHE_COPY_DEPTH (8U)
+/* 单页拷贝的墙钟上限：正常 ~µs；超时视为 DMA 挂死，abort + 整窗失败。 */
+#define FTL_CACHE_COPY_TIMEOUT_MS (100U)
+
+typedef struct FTL_CACHE_COPY_JOB_S
+{
+    fc_cmd_id_t cmd_id;
+    fc_buf_id_t ids[FTL_LBA_PER_PAIR];
+    const BYTE *src;
+    DWORD       batch;
+} ftl_cache_copy_job_s;
+
 /* 写序列的「已编程页表」（读序列不用）。
  *
  * 缓存程序是流水线：第 i 页的编程结论由**第 i+1 条命令**的 FAIL_CACHE 给出，
@@ -164,6 +179,14 @@ typedef struct FTL_CACHE_STREAM_S
 {
     /* 设备侧 cache 读写序列（单 LUN 同时一条；跨窗口 / 跨 chunk 保持）。 */
     ftl_cache_seq_s seq;
+
+    /* 异步页拷贝流水（见 ftl_cache_copy_job_s）。 */
+    ftl_cache_copy_job_s copy_job[FTL_CACHE_COPY_DEPTH];
+    BYTE                 copy_head;
+    BYTE                 copy_count;
+    BOOL                 copy_inflight;
+    DWORD                copy_start_ms; /* 在飞拷贝的启动时刻（0 = 时钟不可用） */
+    DWORD                copy_batch_next;
 
     /* confirm 依赖的 demand L2P 独立提交窗口（调度状态归 cache stream）。 */
     ftl_l2p_demand_window_s l2p_demand;

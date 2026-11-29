@@ -25,6 +25,7 @@
 #include "fc_nand_dispatch.h"
 
 #include "assertion.h"
+#include "bit_ops.h"
 #include "delay.h"
 #include "fc_interface.h"
 #include "fc_nand_engine.h"
@@ -61,7 +62,7 @@ typedef struct FC_NAND_DISPATCH_TASK_S
 {
     WORD  cmd_id;
     BYTE  operation;
-    BYTE  ch;            /* Channel — needed for page_buffer access. */
+    BYTE  ch;            /* Channel — needed for target routing. */
     BYTE  ce;            /* Chip-enable — needed for routing. */
     BYTE  lun;           /* LUN — needed for routing. */
     BYTE  page_type : 2; /* Copy from dispatch request; 当前无读者，LDPC decode threshold 预留。 */
@@ -93,6 +94,10 @@ typedef struct FC_NAND_DISPATCH_TASK_S
      *   物理 plane 由 n / CW_NUM 得出，CW 号由 n % CW_NUM 得出，只存一份。 */
     DWORD plane_paa[PLANE_NUM];     /* 各 plane 的行地址承载 PAA（CW 位被 paa_to_nand_row 丢弃）。 */
     BYTE *cw_buffers[CW_TOTAL_MAX]; /* [n]，仅 n ∈ cw_bitmap 有效。 */
+
+    /* 直接 SG：request.segs 指向本数组。 */
+    nand_data_seg_s data_segs[NAND_DATA_SEG_MAX];
+    BYTE            data_seg_count;
 
     /* ── 引擎上下文四件套（多 LUN 相位机）──
      * 全部随 task slot 常驻，跨多次 poll 调用存活；生产/消费阶段见各字段。 */
@@ -196,7 +201,7 @@ typedef void (*fc_nand_dispatch_completion_handler_fn_t)(fc_nand_dispatch_task_s
  * 本段函数按职责组织：
  *   Command issue  —— task_fc_start / task_start
  *   Per-LUN FSM    —— issued_advance / lun_drive / lun_step
- *   Data path      —— task_cw_chain / scatter_page_buffer
+ *   Data path      —— task_cw_chain / direct SG（FC buffer ↔ NAND）
  * ====================================================================== */
 
 /* ── 单 LUN 单步推进结果 ── */
@@ -257,15 +262,12 @@ static BYTE s_poll_next_channel;
  * fc.c 每轮 poll 后查询，转成控制器 fatal。 */
 static BOOL s_dispatch_fatal;
 
-/* 页缓冲固定在 AXI_NOCACHE（与基线一致）。
- * 板端实验：放到 DTCM 时 multi-plane program 的 handler 收到了正确的
- * bitmap/data，但 NAND 读回全 FF；回到 AXI_NOCACHE 后 format 正常。
- * DMA=1 时同样要求 noncacheable（DMA1/2 不能访问 DTCM）。
- * 按 (ch, ce, lun) 各持一块——同通道各 LUN 由 poll 轮流驱动，且 request.buffer
- * 指针会跨多次 poll 存活（如 program ISSUE 卡在 70h 忙轮询），共享一块会被后驱动的
- * LUN 覆盖（详见 fc_nand_dispatch.c 顶部注释）。
- * 多 plane 时拼接双页（plane stride = PAGE_SIZE），scatter 拆页依赖它。 */
-BYTE g_nand_channel_page_buffer[CH_NUM][CE_NUM][LUN_NUM][PAGE_BUFFER_SIZE] NONCACHEABLE_BUFFER;
+/* 直接 SG 的两个静态段：
+ *   ff_cw      —— 部分页 program 中未选 CW 的 0xFF 数据源（只读）；
+ *   scratch_cw —— 部分页 read 中未选 CW 的丢弃目的地（内容无意义）。
+ * 都按 32B 对齐；传输长度仍是 CW_SIZE（见 FC_BUFFER_POOL_STRIDE 的 H17 偏离说明）。 */
+static BYTE s_nand_ff_cw[CW_SIZE] NONCACHEABLE_BUFFER __attribute__((aligned(32)));
+static BYTE s_nand_scratch_cw[CW_SIZE] NONCACHEABLE_BUFFER __attribute__((aligned(32)));
 
 /* ── CW 掩码遍历 ──
  * flat CW 掩码（bit n = plane*CW_NUM + cw）是"哪些 CW 要访问"的唯一依据，
@@ -277,7 +279,7 @@ static inline BYTE fc_nand_dispatch_cw_next(DWORD cw_bitmap, BYTE n)
 {
     while (n < CW_TOTAL_MAX)
     {
-        if ((cw_bitmap & (1UL << n)) != 0UL)
+        if (bit_mask_any(cw_bitmap, BIT(n)))
         {
             return n;
         }
@@ -292,21 +294,27 @@ static inline BYTE fc_nand_dispatch_cw_first_or_zero(DWORD cw_bitmap)
 {
     BYTE n = fc_nand_dispatch_cw_next(cw_bitmap, 0U);
 
-    return (n < CW_TOTAL_MAX) ? n : 0U;
+    const BYTE slot = (n < CW_TOTAL_MAX) ? n : 0U;
+
+    return slot;
 }
 
 /* 单 plane 命令的完整页位图：该 plane 的全部 CW。 */
 static BOOL fc_nand_dispatch_bitmap_is_full_single(DWORD cw_bitmap, BYTE plane)
 {
-    const DWORD full = ((1UL << CW_NUM) - 1UL) << (plane * CW_NUM);
+    const DWORD full  = GENMASK(CW_NUM - 1U, 0U) << (plane * CW_NUM);
+    const BOOL  match = (cw_bitmap == full);
 
-    return (cw_bitmap == full);
+    return match;
 }
 
 /* 多 plane 命令的完整页位图：全部 plane × 全部 CW。 */
 static BOOL fc_nand_dispatch_bitmap_is_full_multi(DWORD cw_bitmap)
 {
-    return (cw_bitmap == ((1UL << (PLANE_NUM * CW_NUM)) - 1UL));
+    const DWORD full  = GENMASK((PLANE_NUM * CW_NUM) - 1U, 0U);
+    const BOOL  match = (cw_bitmap == full);
+
+    return match;
 }
 
 /* ======================================================================
@@ -363,13 +371,13 @@ static fc_nand_dispatch_start_outcome_e fc_nand_dispatch_task_fc_start(fc_nand_d
 
         if (acquire_result == NAND_RESULT_NOT_READY)
         {
-            *fc_result = (BYTE)NAND_RESULT_NOT_READY;
+            *fc_result = NAND_RESULT_NOT_READY;
             return NAND_DISPATCH_START_WAIT;
         }
         if (acquire_result != NAND_RESULT_OK)
         {
             task->transaction.engine.backend = NULL;
-            result                           = (BYTE)acquire_result;
+            result                           = acquire_result;
             task->started                    = 1U;
             queue->phase                     = (nand_operation_is_issue(task->operation) != 0U) ? LUN_PHASE_ISSUE : LUN_PHASE_FETCH;
             *fc_result                       = result;
@@ -379,7 +387,7 @@ static fc_nand_dispatch_start_outcome_e fc_nand_dispatch_task_fc_start(fc_nand_d
     }
 
     target_result = nand_target_get(task->ch, task->ce, &backend);
-    result        = (BYTE)target_result;
+    result        = target_result;
     target_ok     = (target_result == NAND_RESULT_OK);
 
     // 共享总线板卡：任务开始前一次取得「通路 + backend」。
@@ -407,7 +415,9 @@ static fc_nand_dispatch_start_outcome_e fc_nand_dispatch_task_fc_start(fc_nand_d
     {
         return NAND_DISPATCH_START_SYNC;
     }
-    return (result == NAND_RESULT_NOT_READY) ? NAND_DISPATCH_START_ASYNC : NAND_DISPATCH_START_SYNC;
+    const fc_nand_dispatch_start_outcome_e start = (result == NAND_RESULT_NOT_READY) ? NAND_DISPATCH_START_ASYNC : NAND_DISPATCH_START_SYNC;
+
+    return start;
 }
 
 /**
@@ -428,44 +438,45 @@ static fc_nand_dispatch_start_outcome_e fc_nand_dispatch_task_start(fc_nand_disp
 }
 
 /**
- * @brief 是否为「页已加载进页缓冲」的 op
+ * @brief 是否为「页已加载（30h 完成）」的 op
  *
  * @param operation OP_*
  * @return 1 是；0 否
  */
 static BYTE fc_nand_dispatch_is_load_complete_op(BYTE operation)
 {
-    return ((operation == OP_NORMAL_READ_PAGE_WITHOUT_DATA_OUT) || (operation == OP_READ_PAGE_MULTI_PLANE_WITHOUT_DATA_OUT) || (operation == OP_READ_PAGE_WAIT)) ? 1U : 0U;
+    const BOOL normal  = (operation == OP_NORMAL_READ_PAGE_WITHOUT_DATA_OUT);
+    const BOOL multi   = (operation == OP_READ_PAGE_MULTI_PLANE_WITHOUT_DATA_OUT);
+    const BOOL wait    = (operation == OP_READ_PAGE_WAIT);
+    const BOOL matched = normal || multi || wait;
+    const BYTE result  = matched ? 1U : 0U;
+
+    return result;
 }
 
 /**
- * @brief 是否为「从页缓冲逐 CW 取数」的 op
+ * @brief 是否为「从 NAND cache 逐 CW 取数」的 op
  *
  * @param operation OP_*
  * @return 1 是；0 否
  */
 static BYTE fc_nand_dispatch_is_fetch_op(BYTE operation)
 {
-    return ((operation == OP_RANDOM_DATA_READ) || (operation == OP_RANDOM_DATA_READ_MULTI_PLANE)) ? 1U : 0U;
+    const BOOL random = (operation == OP_RANDOM_DATA_READ);
+    const BOOL multi  = (operation == OP_RANDOM_DATA_READ_MULTI_PLANE);
+    const BOOL fetch  = random || multi;
+    const BYTE result = fetch ? 1U : 0U;
+
+    return result;
 }
 
 /* ======================================================================
  * 命令 handler：request 构建 + completion 策略
  * ====================================================================== */
 
-/* --------------------------------------------------------------------
- * 全局变量 g_nand_channel_page_buffer
- *   页缓冲，物理位置在 noncacheable_buffer 段（DMA 直接访问，
- *   DCache 关闭）。FC 侧 data path 与 NAND 引擎共用。
- *   按 (ch, ce, lun) 各持一块：同一通道的多个 LUN 由 Phase 1 轮流驱动
- *   （fc_nand_dispatch_poll 的 ce/lun 双层循环），而 request.buffer 一旦指向本缓冲
- *   就跨多次 poll 存活（如 program ISSUE 先被 70h 忙轮询挡下，数据已 memcpy
- *   进缓冲却要等下一轮才 DATA_IN）。若全通道共用一块，后驱动的 LUN 会把先
- *   驱动的 LUN 尚未搬走的数据覆盖掉——故必须带 ce/lun 维度。
- *   多 plane 操作时保存双页数据（PAGE_BUFFER_SIZE = 2112×2），
- *   由 req_* 拼接写入 / poll 拆回各 CW buffer。
- *   本文件定义并在 req_* / poll 中引用。
- * -------------------------------------------------------------------- */
+/* 页数据不再经过整页 bounce buffer：dispatch 为 program/read/cache/multi-plane
+ * 构造 data_segs（指向 FC buffer 池），NAND 数据阶段直接按段搬运。
+ * 未选 CW 的数据源/目的地由 s_nand_ff_cw / s_nand_scratch_cw 提供。 */
 
 /**
  * @brief 清零 request 并填非行地址字段
@@ -486,6 +497,48 @@ static void fc_nand_dispatch_req_init(fc_nand_dispatch_task_s *task, WORD column
 }
 
 /**
+ * @brief 填直接 SG 段表（单 plane 4 段 / 双 plane 8 段）
+ *
+ * 选中的 CW 指向 FC buffer；未选中的 CW 指向调用者给的静态段：
+ * program 用 0xFF 源，read 用 scratch 目的。段表按 NAND 数据阶段的
+ * plane/CW 顺序排列，UOP operand 在 handler 里裁剪。
+ *
+ * @param task       当前任务（request 已由 req_init 初始化）
+ * @param planes     1 = 单 plane，PLANE_NUM = 多 plane
+ * @param unselected 未选 CW 使用的静态缓冲（CW_SIZE）
+ */
+static void fc_nand_dispatch_data_segs_fill(fc_nand_dispatch_task_s *task, BYTE planes, BYTE *unselected)
+{
+    BYTE count = 0U;
+
+    ASSERT((planes == 1U) || (planes == PLANE_NUM));
+    ASSERT(unselected != NULL);
+
+    for (BYTE plane = 0U; plane < planes; plane++)
+    {
+        for (BYTE cw = 0U; cw < CW_NUM; cw++)
+        {
+            const BYTE flat = (planes == 1U) ? (task->plane * CW_NUM + cw) : (plane * CW_NUM + cw);
+            BYTE      *buf  = unselected;
+
+            if (bit_mask_any(task->cw_bitmap, 1UL << flat) != false)
+            {
+                ASSERT(task->cw_buffers[flat] != NULL);
+                buf = task->cw_buffers[flat];
+            }
+
+            task->data_segs[count].buf = buf;
+            task->data_segs[count].len = CW_SIZE;
+            count++;
+        }
+    }
+
+    task->data_seg_count    = count;
+    task->request.segs      = task->data_segs;
+    task->request.seg_count = count;
+}
+
+/**
  * @brief 仅标记当前处理的 CW（逐 CW 取数链）
  *
  * @param task           正在收尾的任务
@@ -501,16 +554,15 @@ static void fc_nand_dispatch_completion_per_cw(fc_nand_dispatch_task_s *task, BY
 /**
  * @brief 构建单 plane CACHE 读请求
  *
- * 整页读入 page_buffer（data_length = PAGE_SIZE），随后由 poll 拆回各 CW。
+ * 段表直接指向各 CW buffer；未选 CW 写入 scratch。
  *
  * @param task 预解析完成的任务
  */
 static void fc_nand_dispatch_req_cache_read(fc_nand_dispatch_task_s *task)
 {
-    BYTE *page_buffer = g_nand_channel_page_buffer[task->ch][task->ce][task->lun];
-
-    memset(page_buffer, 0x00, PAGE_SIZE);
-    fc_nand_dispatch_req_init(task, 0U, page_buffer, PAGE_SIZE);
+    /* 整页读到各 CW buffer；未选 CW 的目的地是 scratch，完成阶段不再 scatter。 */
+    fc_nand_dispatch_req_init(task, 0U, NULL, PAGE_SIZE);
+    fc_nand_dispatch_data_segs_fill(task, 1U, s_nand_scratch_cw);
     task->request.row[0] = paa_to_nand_row(task->plane_paa[task->plane]);
 }
 
@@ -596,7 +648,7 @@ static void fc_nand_dispatch_req_single(fc_nand_dispatch_task_s *task)
 }
 
 /**
- * @brief 构建页缓冲随机读请求（05h-E0h / 06h-E0h）
+ * @brief 构建随机 CW 读请求（05h-E0h / 06h-E0h，直达 cw_buffer）
  *
  * 列地址 = (n % CW_NUM) * CW_SIZE；行地址取 plane_paa[n / CW_NUM]。
  *
@@ -650,25 +702,37 @@ static BYTE fc_nand_dispatch_select_read_op(BYTE operation, DWORD cw_bitmap, BYT
     switch (operation)
     {
         case OP_NORMAL_READ_PAGE_WITH_DATA_OUT:
+        {
             if ((LUN_NUM == 1U) && (fc_nand_dispatch_bitmap_is_full_single(cw_bitmap, plane) == true))
             {
                 return operation;
             }
-            return (LUN_NUM > 1U) ? OP_READ_PAGE_LOAD : OP_NORMAL_READ_PAGE_WITHOUT_DATA_OUT;
+            const BYTE load_op = (LUN_NUM > 1U) ? OP_READ_PAGE_LOAD : OP_NORMAL_READ_PAGE_WITHOUT_DATA_OUT;
+
+            return load_op;
+        }
 
         case OP_READ_PAGE_MULTI_PLANE_WITH_DATA_OUT:
+        {
             if ((LUN_NUM == 1U) && (plane_count > 0U) && (fc_nand_dispatch_bitmap_is_full_multi(cw_bitmap) == true))
             {
                 return operation;
             }
-            return (LUN_NUM > 1U) ? OP_READ_PAGE_MULTI_PLANE_LOAD : OP_READ_PAGE_MULTI_PLANE_WITHOUT_DATA_OUT;
+            const BYTE load_op = (LUN_NUM > 1U) ? OP_READ_PAGE_MULTI_PLANE_LOAD : OP_READ_PAGE_MULTI_PLANE_WITHOUT_DATA_OUT;
+
+            return load_op;
+        }
 
         case OP_OTP_DATA_READ:
+        {
             if ((LUN_NUM == 1U) && (fc_nand_dispatch_bitmap_is_full_single(cw_bitmap, plane) == true))
             {
                 return operation;
             }
-            return (LUN_NUM > 1U) ? OP_READ_PAGE_LOAD : OP_NORMAL_READ_PAGE_WITHOUT_DATA_OUT;
+            const BYTE load_op = (LUN_NUM > 1U) ? OP_READ_PAGE_LOAD : OP_NORMAL_READ_PAGE_WITHOUT_DATA_OUT;
+
+            return load_op;
+        }
 
         default:
             return operation;
@@ -693,7 +757,7 @@ static void fc_nand_dispatch_task_complete(fc_nand_dispatch_task_s *task, BYTE r
 
     if (fi_take_ex(FI_FC_ENGINE_FAIL, task->operation, &result_arg) == true)
     {
-        effective = (result_arg != 0U) ? (BYTE)result_arg : (BYTE)NAND_RESULT_OPERATION_FAILED;
+        effective = (result_arg != 0U) ? (BYTE)result_arg : NAND_RESULT_OPERATION_FAILED;
     }
 #endif
 
@@ -712,7 +776,7 @@ static void fc_nand_dispatch_task_complete(fc_nand_dispatch_task_s *task, BYTE r
 
         if (fi_take_ex(FI_PLANE_STATUS, p, &arg) == true)
         {
-            const BYTE st = (arg != 0U) ? (BYTE)arg : (BYTE)FC_CW_STATUS_FAIL;
+            const BYTE st = (arg != 0U) ? (BYTE)arg : FC_CW_STATUS_FAIL;
 
             for (BYTE n = 0U; n < CW_TOTAL_MAX; n++)
             {
@@ -742,6 +806,7 @@ static void fc_nand_dispatch_task_load(fc_nand_dispatch_task_s *task, const fc_n
     /* 事务状态整体清零：task slot 会被后续命令复用，target 校验失败时
      * fc_nand_start 不会被调用，不能让上一条命令的 completion/active 残留下来。 */
     memset(&task->transaction, 0, sizeof(task->transaction));
+    task->data_seg_count                = 0U;
     task->cmd_id                        = request->cmd_id;
     task->ch                            = request->ch;
     task->ce                            = request->ce;
@@ -968,7 +1033,7 @@ static fc_nand_dispatch_lun_outcome_e fc_nand_dispatch_lun_drive(fc_nand_dispatc
 }
 
 /**
- * @brief CW 级链式推进：加载进页缓冲后逐 CW 取数
+ * @brief CW 级链式推进：加载完成后逐 CW 取数
  *
  * @param ctx 单 LUN 上下文
  * @return CW_ASYNC / CW_DONE
@@ -990,7 +1055,7 @@ static fc_nand_dispatch_cw_outcome_e fc_nand_dispatch_task_cw_chain(fc_nand_disp
 
         if (fc_nand_dispatch_is_load_complete_op(task->operation) != 0U)
         {
-            /* 加载完成：数据已在页缓冲，从掩码最低位起取 */
+            /* 加载完成：从掩码最低位起逐 CW 取数 */
             n = fc_nand_dispatch_cw_next(task->cw_bitmap, 0U);
             if (n == CW_TOTAL_MAX)
             {
@@ -1036,41 +1101,10 @@ static fc_nand_dispatch_cw_outcome_e fc_nand_dispatch_task_cw_chain(fc_nand_disp
         ctx->nand_completion.pre_status       = task->transaction.completion.pre_status;
     }
 
-    ctx->result = result;
-    return (result == NAND_RESULT_NOT_READY) ? NAND_DISPATCH_CW_ASYNC : NAND_DISPATCH_CW_DONE;
-}
+    ctx->result                                 = result;
+    const fc_nand_dispatch_cw_outcome_e outcome = (result == NAND_RESULT_NOT_READY) ? NAND_DISPATCH_CW_ASYNC : NAND_DISPATCH_CW_DONE;
 
-/**
- * @brief 把页缓冲整页数据拆回各 CW buffer
- *
- * 只遍历掩码内的置位；单 plane / 双 plane 的 offset 规则不同。
- *
- * @param task 已完成任务
- */
-static void fc_nand_dispatch_scatter_page_buffer(const fc_nand_dispatch_task_s *task)
-{
-    BYTE *page_buffer = g_nand_channel_page_buffer[task->ch][task->ce][task->lun];
-    BYTE  n;
-
-    if ((task->operation == OP_NORMAL_READ_PAGE_WITH_DATA_OUT) || (task->operation == OP_OTP_DATA_READ) || (task->operation == OP_READ_PAGE_CACHE_START_SEQ) || (task->operation == OP_READ_PAGE_CACHE_SEQ) || (task->operation == OP_READ_PAGE_CACHE_RANDOM) || (task->operation == OP_READ_PAGE_CACHE_LAST))
-    {
-        for (n = fc_nand_dispatch_cw_next(task->cw_bitmap, 0U); n < CW_TOTAL_MAX; n = fc_nand_dispatch_cw_next(task->cw_bitmap, (n + 1U)))
-        {
-            BYTE cw_num = (n % CW_NUM);
-            memcpy(task->cw_buffers[n], &page_buffer[cw_num * CW_SIZE], CW_SIZE);
-        }
-    }
-
-    if ((task->operation == OP_READ_PAGE_MULTI_PLANE_WITH_DATA_OUT) || (task->operation == OP_READ_PAGE_CACHE_START_SEQ_MP) || (task->operation == OP_READ_PAGE_CACHE_SEQ_MP) || (task->operation == OP_READ_PAGE_CACHE_LAST_MP))
-    {
-        for (n = fc_nand_dispatch_cw_next(task->cw_bitmap, 0U); n < CW_TOTAL_MAX; n = fc_nand_dispatch_cw_next(task->cw_bitmap, (n + 1U)))
-        {
-            BYTE  plane  = (n / CW_NUM);
-            BYTE  cw_num = (n % CW_NUM);
-            BYTE *src    = &page_buffer[plane * PAGE_SIZE + cw_num * CW_SIZE];
-            memcpy(task->cw_buffers[n], src, CW_SIZE);
-        }
-    }
+    return outcome;
 }
 
 /**
@@ -1105,13 +1139,6 @@ static fc_nand_dispatch_lun_outcome_e fc_nand_dispatch_lun_step(fc_nand_dispatch
     if (fc_nand_dispatch_task_cw_chain(ctx) == NAND_DISPATCH_CW_ASYNC)
     {
         return NAND_DISPATCH_LUN_WAIT;
-    }
-
-    /* 失败时 page buffer 可能是半页/未初始化数据，不往 CW buffer 搬；
-     * 完成状态已经由 task_complete 标成失败。 */
-    if (ctx->result == NAND_RESULT_OK)
-    {
-        fc_nand_dispatch_scatter_page_buffer(task);
     }
 
     /* 队头命令的所有 NAND 事务已结束：释放 target/bank ownership。 */
@@ -1178,7 +1205,7 @@ static void fc_nand_dispatch_completion_load(fc_nand_dispatch_task_s *task, BYTE
  * ====================================================================== */
 
 /**
- * @brief 把各 CW buffer 拼进页缓冲，构建单 plane 页写请求
+ * @brief 构建单 plane 页写请求（段表直连各 CW buffer）
  *
  * 拼接偏移 = cw * CW_SIZE；未填充 CW 保持 0xFF 擦除态。
  *
@@ -1186,17 +1213,8 @@ static void fc_nand_dispatch_completion_load(fc_nand_dispatch_task_s *task, BYTE
  */
 static void fc_nand_dispatch_req_program_page(fc_nand_dispatch_task_s *task)
 {
-    BYTE  n;
-    BYTE *page_buffer = g_nand_channel_page_buffer[task->ch][task->ce][task->lun];
-
-    memset(page_buffer, 0xFF, PAGE_SIZE);
-    for (n = fc_nand_dispatch_cw_next(task->cw_bitmap, 0U); n < CW_TOTAL_MAX; n = fc_nand_dispatch_cw_next(task->cw_bitmap, (n + 1U)))
-    {
-        /* 页缓冲内的偏移 = CW 号 × CW_SIZE；CW 号就是 n % CW_NUM
-         * （未写到的 CW 保持上面的 0xFF 擦除态）。 */
-        memcpy(&page_buffer[(n % CW_NUM) * CW_SIZE], task->cw_buffers[n], CW_SIZE);
-    }
-    fc_nand_dispatch_req_init(task, 0U, page_buffer, PAGE_SIZE);
+    fc_nand_dispatch_req_init(task, 0U, NULL, PAGE_SIZE);
+    fc_nand_dispatch_data_segs_fill(task, 1U, s_nand_ff_cw);
     task->request.row[0] = paa_to_nand_row(task->plane_paa[task->plane]);
 }
 
@@ -1212,12 +1230,11 @@ static void fc_nand_dispatch_req_read_page(fc_nand_dispatch_task_s *task)
 {
     BYTE *cw_buffer;
 
-    /* 非稀疏单 LUN 的整页 direct：整页 Dout 到 page buffer，完成后再 scatter。 */
+    /* 非稀疏单 LUN 的整页 direct：直接分段到各 CW buffer，完成阶段不再 scatter。 */
     if ((task->operation == OP_NORMAL_READ_PAGE_WITH_DATA_OUT) || (task->operation == OP_OTP_DATA_READ))
     {
-        BYTE *page_buffer = g_nand_channel_page_buffer[task->ch][task->ce][task->lun];
-
-        fc_nand_dispatch_req_init(task, 0U, page_buffer, PAGE_SIZE);
+        fc_nand_dispatch_req_init(task, 0U, NULL, PAGE_SIZE);
+        fc_nand_dispatch_data_segs_fill(task, 1U, s_nand_scratch_cw);
         task->request.row[0] = paa_to_nand_row(task->plane_paa[task->plane]);
         return;
     }
@@ -1241,20 +1258,18 @@ static void fc_nand_dispatch_req_read_page(fc_nand_dispatch_task_s *task)
 /**
  * @brief 构建多 plane 整页加载请求
  *
- * row[] 按 plane 填 PLANE_NUM 个行地址；数据落各自 plane 页缓冲。
+ * row[] 按 plane 填 PLANE_NUM 个行地址；段表按 plane0 4 CW + plane1 4 CW 排列。
  *
  * @param task 预解析完成的任务
  */
 static void fc_nand_dispatch_req_multi_plane_read(fc_nand_dispatch_task_s *task)
 {
-    BYTE  plane;
-    BYTE *page_buffer = g_nand_channel_page_buffer[task->ch][task->ce][task->lun];
-
-    memset(page_buffer, 0x00, PAGE_BUFFER_SIZE);
+    BYTE plane;
 
     /* 每次 DATA_OUT 只读 1 个 Plane（PAGE_SIZE）；第二个 Plane 由 06h-E0h +
-     * DATA_OUT operand=PAGE_SIZE 分两次读取。 */
-    fc_nand_dispatch_req_init(task, 0U, page_buffer, PAGE_SIZE);
+     * DATA_OUT operand=PAGE_SIZE 分两次读取。段表按 plane0 4 CW + plane1 4 CW 排列。 */
+    fc_nand_dispatch_req_init(task, 0U, NULL, PAGE_SIZE);
+    fc_nand_dispatch_data_segs_fill(task, PLANE_NUM, s_nand_scratch_cw);
 
     /* ⚠ 上界写死 PLANE_NUM，不看 task->plane_count：本 handler 只由 multi-plane OP
      *   选中，那条路径上 plane_count 恒 = PLANE_NUM。改 plane 语义时两处要一起动。
@@ -1275,18 +1290,13 @@ static void fc_nand_dispatch_req_multi_plane_read(fc_nand_dispatch_task_s *task)
  */
 static void fc_nand_dispatch_req_multi_plane_program(fc_nand_dispatch_task_s *task)
 {
-    BYTE  n, plane;
-    BYTE *page_buffer = g_nand_channel_page_buffer[task->ch][task->ce][task->lun];
-
-    memset(page_buffer, 0xFF, PAGE_BUFFER_SIZE);
-    for (n = fc_nand_dispatch_cw_next(task->cw_bitmap, 0U); n < CW_TOTAL_MAX; n = fc_nand_dispatch_cw_next(task->cw_bitmap, (n + 1U)))
-    {
-        memcpy(&page_buffer[(n / CW_NUM) * PAGE_SIZE + (n % CW_NUM) * CW_SIZE], task->cw_buffers[n], CW_SIZE);
-    }
+    BYTE plane;
 
     /* 每次 DATA_IN 只发 1 个 Plane（PAGE_SIZE），第二个 Plane 由 DATA_IN
-     * operand=PAGE_SIZE 偏移读取。 */
-    fc_nand_dispatch_req_init(task, 0U, page_buffer, PAGE_SIZE);
+     * operand=PAGE_SIZE 偏移读取。段表按 plane0 4 CW + plane1 4 CW 排列，
+     * 未选 CW 段指向 0xFF 源。 */
+    fc_nand_dispatch_req_init(task, 0U, NULL, PAGE_SIZE);
+    fc_nand_dispatch_data_segs_fill(task, PLANE_NUM, s_nand_ff_cw);
 
     /* ⚠ 上界写死 PLANE_NUM，理由同上。row[PLANE_NUM..] 由 fc_nand_dispatch_req_init 的 memset 零填充。 */
     for (plane = 0U; plane < PLANE_NUM; plane++)
@@ -1326,7 +1336,7 @@ const fc_nand_dispatch_completion_handler_fn_t g_fc_nand_dispatch_completion_tab
     [OP_READ_META]                              = fc_nand_dispatch_completion_all_cws,
     [OP_NORMAL_READ_PAGE_WITH_DATA_OUT]         = fc_nand_dispatch_completion_all_cws,
     [OP_NORMAL_READ_PAGE_WITHOUT_DATA_OUT]      = fc_nand_dispatch_completion_load,
-    /* 单 plane cache 读同样整页读入 page_buffer 后 scatter 到所有选中 CW；
+    /* 单 plane cache 读同样按段表直接到各选中 CW；未选 CW 写 scratch；
      * 完成状态必须覆盖整组 CW，不能只标最低位那一个。 */
     [OP_READ_PAGE_CACHE_SEQ]                    = fc_nand_dispatch_completion_all_cws,
     [OP_READ_PAGE_CACHE_RANDOM]                 = fc_nand_dispatch_completion_all_cws,
@@ -1372,9 +1382,9 @@ const fc_nand_dispatch_completion_handler_fn_t g_fc_nand_dispatch_completion_tab
  *   每个 OP 的 request 构建策略选择依据：
  *     - fc_nand_dispatch_req_no_data        ：纯地址操作，无数据传输
  *     - fc_nand_dispatch_req_single         ：固定长度数据（长度查 g_nand_operation_map）
- *     - fc_nand_dispatch_req_random_read    ：页缓冲随机读单 CW（列地址 = paa_to_cw(PAA)×CW_SIZE）
+ *     - fc_nand_dispatch_req_random_read    ：随机读单 CW（列地址 = paa_to_cw(PAA)×CW_SIZE）
  *     - fc_nand_dispatch_req_read_page      ：读 CW0 到 cw_buffer（后续 CW 走 RANDOM_DATA_READ chaining）
- *     - fc_nand_dispatch_req_cache_read     ：START_SEQ/SEQ/RANDOM/LAST 单 plane 全页读入 page_buffer
+ *     - fc_nand_dispatch_req_cache_read     ：START_SEQ/SEQ/RANDOM/LAST 单 plane 页读，段表直达 CW buffer
  *     - fc_nand_dispatch_req_program_page   ：单 plane 多 CW 拼接后一次写
  *     - fc_nand_dispatch_req_multi_plane_read/program/erase：双 plane 行地址 / 双 plane 拼接写
  *     - fc_nand_dispatch_req_feature        ：SET/GET_FEATURES（column=feature_addr, 4B）
@@ -1452,7 +1462,8 @@ void fc_nand_dispatch_init(void)
     memset(g_fc_nand_dispatch_queues, 0, sizeof(g_fc_nand_dispatch_queues));
     /* DTCM/非缓存段都不由启动代码清零；各 builder 虽会先 memset，这里仍显式清零，
      * 避免任何未来路径读到上电残留。 */
-    memset(g_nand_channel_page_buffer, 0, sizeof(g_nand_channel_page_buffer));
+    memset(s_nand_ff_cw, 0xFF, sizeof(s_nand_ff_cw));
+    memset(s_nand_scratch_cw, 0, sizeof(s_nand_scratch_cw));
     nand_board_ownership_reset();
     fc_nand_engine_set_armed(0U);
     s_poll_next_channel = 0U;
@@ -1480,7 +1491,9 @@ BOOL fc_nand_dispatch_fatal(void)
 BYTE fc_nand_dispatch_lun_free(BYTE ch, BYTE ce, BYTE lun)
 {
     // route 合法性由唯一生产调用者 fc_poll_fill_queue 在入口断言。
-    return (NAND_DISPATCH_CHAIN_DEPTH - g_fc_nand_dispatch_queues[ch][ce][lun].count);
+    const BYTE remaining = NAND_DISPATCH_CHAIN_DEPTH - g_fc_nand_dispatch_queues[ch][ce][lun].count;
+
+    return remaining;
 }
 
 /**
@@ -1494,7 +1507,7 @@ BYTE fc_nand_dispatch_lun_free(BYTE ch, BYTE ce, BYTE lun)
 BYTE fc_nand_dispatch_lun_used(BYTE ch, BYTE ce, BYTE lun)
 {
     // 诊断查询；调用点使用固定 (0,0,0) 或已验证 route。
-    return (BYTE)g_fc_nand_dispatch_queues[ch][ce][lun].count;
+    return g_fc_nand_dispatch_queues[ch][ce][lun].count;
 }
 
 /**
@@ -1555,7 +1568,7 @@ DWORD fc_nand_dispatch_poll(fc_nand_dispatch_sink_fn_t sink, void *ctx)
     /* 通道 round-robin：从上次有完成的通道的下一个开始，避免 CH0 永久优先。 */
     for (BYTE ch_offset = 0U; ch_offset < CH_NUM; ch_offset++)
     {
-        const BYTE channel = (BYTE)((start_channel + ch_offset) % CH_NUM);
+        const BYTE channel = ((start_channel + ch_offset) % CH_NUM);
 
         for (BYTE ce = 0U; ce < CE_NUM; ce++)
         {
@@ -1581,7 +1594,7 @@ DWORD fc_nand_dispatch_poll(fc_nand_dispatch_sink_fn_t sink, void *ctx)
                 {
                     sink(&completion, ctx);
                     delivered++;
-                    s_poll_next_channel = (BYTE)((channel + 1U) % CH_NUM);
+                    s_poll_next_channel = ((channel + 1U) % CH_NUM);
                 }
                 if (s_dispatch_fatal == true)
                 {
@@ -1607,7 +1620,7 @@ void fc_nand_dispatch_test_completion(BYTE operation, DWORD cw_bitmap, BYTE cw_s
         cw_status[i] = FC_CW_STATUS_UNUSED;
     }
 
-    g_fc_nand_dispatch_completion_table[operation](&task, (BYTE)NAND_RESULT_OPERATION_FAILED);
+    g_fc_nand_dispatch_completion_table[operation](&task, NAND_RESULT_OPERATION_FAILED);
 
     memcpy(cw_status, task.completion.cw_status, sizeof(task.completion.cw_status));
 }

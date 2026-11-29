@@ -72,7 +72,7 @@
  * ftl_cmd_resolve_cw_bitmap 的越段断言当场炸，而不是静默访问错的 plane。
  *
  * 要访问**离散** CW（如 RANDOM_DATA_READ 只读某个 cw）的用例直接调 test_cmd_build，
- * 自己传该 CW 的 flat 绝对位 `(DWORD)1U << ((DWORD)plane * CW_NUM + cw)`
+ * 自己传该 CW 的 flat 绝对位 `BIT(plane * CW_NUM + cw)`
  * （⚠ 不是 `1U << cw`——那是 plane 盲的，plane 1 会越段）。
  *
  * ══════════════════════════════════════════════════════════════════════
@@ -150,8 +150,8 @@
 
 /* ── 测试用几何常量 ── */
 
-#define TEST_PLANE_BM(p)  ((BYTE)(1U << (p)))
-#define TEST_PLANE_BM_ALL ((BYTE)((1U << PLANE_NUM) - 1U))
+#define TEST_PLANE_BM(p)  ((BYTE)BIT(p))
+#define TEST_PLANE_BM_ALL ((BYTE)GENMASK(PLANE_NUM - 1U, 0U))
 
 #define TEST_BLOCK      (100U) /* 主测试块（与 lifecycle 的 BLOCK_TEST 一致） */
 #define TEST_BLOCK_DEST (102U) /* 内部搬移 / 目标块 */
@@ -168,7 +168,7 @@ static inline BYTE *test_source_slot(BYTE plane, BYTE cw)
 {
     ASSERT(g_source_data != NULL);
     ASSERT((plane < PLANE_NUM) && (cw < CW_NUM));
-    return &g_source_data[((DWORD)plane * CW_NUM + (DWORD)cw) * FC_BUFFER_USER_SIZE];
+    return &g_source_data[(plane * CW_NUM + cw) * FC_BUFFER_USER_SIZE];
 }
 
 /* ── setup / teardown（逐用例挂到 MunitTest 的 setup / tear_down 槽） ──

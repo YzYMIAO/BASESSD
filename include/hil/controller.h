@@ -191,7 +191,7 @@ BOOL ssd_controller_host_write_admit(const ssd_ctl_s *controller, QWORD lba);
  */
 static inline DWORD ssd_controller_host_lba_max(const ssd_ctl_s *controller)
 {
-    return ((controller != NULL) && (controller->host_lba_max != 0U)) ? controller->host_lba_max : (DWORD)FTL_LBA_MAX;
+    return ((controller != NULL) && (controller->host_lba_max != 0U)) ? controller->host_lba_max : FTL_LBA_MAX;
 }
 
 /**

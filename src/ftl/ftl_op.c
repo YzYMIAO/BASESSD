@@ -27,6 +27,7 @@
 #include "lifetime.h"         /* lifetime_note_*（终身计数） */
 #include "log.h"
 #include "onfi_1_0.h" /* nand_operation_is_page_*（终身计数分类） */
+#include "ssd_types.h"
 #include "stats.h"
 #include "timer.h" /* platform_now_ms（后台让行超时） */
 
@@ -540,7 +541,7 @@ BOOL ftl_op_is_in_dispatch(void)
  */
 static void ftl_sync_wait_op_callback(ftl_ctx_s *ftl, const fc_cmd_status_s *completion, void *ctx)
 {
-    (void)ftl; /* 同步等待与实例无关（waiter 由调用者持栈） */
+    SSD_DISCARD(ftl); /* 同步等待与实例无关（waiter 由调用者持栈） */
 
     ftl_sync_waiter_s *waiter = (ftl_sync_waiter_s *)ctx;
 
@@ -672,7 +673,7 @@ void ftl_op_init(void)
     memset(g_op_route, 0, sizeof(g_op_route));
 #if SSD_STATS_ENABLE
     memset(&s_stats_ftl_op, 0, sizeof(s_stats_ftl_op));
-    (void)stats_register("ftl.op", STATS_INST_NONE, &s_stats_ftl_op, s_stats_ftl_op_names, STATS_ENTRY_COUNT(s_stats_ftl_op_names));
+    stats_register("ftl.op", STATS_INST_NONE, &s_stats_ftl_op, s_stats_ftl_op_names, STATS_ENTRY_COUNT(s_stats_ftl_op_names));
 #endif
 }
 

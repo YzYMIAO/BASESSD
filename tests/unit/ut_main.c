@@ -32,6 +32,10 @@ uint32_t munit_platform_seed(void)
 #    include "test_hil.h"
 #endif
 
+#if defined(UT_PLATFORM_ENABLE)
+#    include "test_platform.h"
+#endif
+
 #if defined(UT_FC_ENABLE)
 
 /* ── FC-NAND（HIL/FC 层，src/controller + src/fc） ── */
@@ -86,26 +90,26 @@ extern MunitTest g_speed_tests[];
  * 子套件漏了就会打印成 "/fc-nand/lifecycleblock_multi_plane"，且过滤串
  * "/fc-nand/lifecycle/…" 一条都匹配不上（用例名不带前导斜杠）。 */
 static MunitSuite g_ut_root_suite = {
-    (char *)"",
+    "",
     NULL,
     (MunitSuite[]){
 #if defined(UT_FC_ENABLE)
                    /* ══ FC-NAND 根 ══ */
                    {
-                   (char *)"/fc-nand/",
+                   "/fc-nand/",
                    NULL,
                    (MunitSuite[]){
                    /* pure */
-                   {(char *)"pure/", g_fc_pure_tests, NULL, 1, MUNIT_SUITE_OPTION_NONE},
+                   {"pure/", g_fc_pure_tests, NULL, 1, MUNIT_SUITE_OPTION_NONE},
 
                    /* data_path */
-                   {(char *)"data_path/", g_fc_data_path_tests, NULL, 1, MUNIT_SUITE_OPTION_NONE},
+                   {"data_path/", g_fc_data_path_tests, NULL, 1, MUNIT_SUITE_OPTION_NONE},
 
                    /* lifecycle */
-                   {(char *)"lifecycle/", g_fc_lifecycle_tests, NULL, 1, MUNIT_SUITE_OPTION_NONE},
+                   {"lifecycle/", g_fc_lifecycle_tests, NULL, 1, MUNIT_SUITE_OPTION_NONE},
 
                    /* 负例 */
-                   {(char *)"negative/", g_fc_negative_tests, NULL, 1, MUNIT_SUITE_OPTION_NONE},
+                   {"negative/", g_fc_negative_tests, NULL, 1, MUNIT_SUITE_OPTION_NONE},
 
                    {NULL, NULL, NULL, 0, MUNIT_SUITE_OPTION_NONE},
                    },
@@ -117,46 +121,46 @@ static MunitSuite g_ut_root_suite = {
 #if defined(UT_FTL_ENABLE)
                    /* ══ FTL 根 ══ */
                    {
-                   (char *)"/ftl/",
+                   "/ftl/",
                    NULL,
                    (MunitSuite[]){
                    {
-                   (char *)"pure/",
+                   "pure/",
                    NULL,
                    (MunitSuite[]){
-                   {(char *)"mem/", g_ftl_pure_mem_tests, NULL, 1, MUNIT_SUITE_OPTION_NONE},
-                   {(char *)"md/", g_ftl_pure_md_tests, NULL, 1, MUNIT_SUITE_OPTION_NONE},
-                   {(char *)"host/", g_ftl_pure_host_tests, NULL, 1, MUNIT_SUITE_OPTION_NONE},
-                   {(char *)"io/", g_ftl_pure_io_tests, NULL, 1, MUNIT_SUITE_OPTION_NONE},
+                   {"mem/", g_ftl_pure_mem_tests, NULL, 1, MUNIT_SUITE_OPTION_NONE},
+                   {"md/", g_ftl_pure_md_tests, NULL, 1, MUNIT_SUITE_OPTION_NONE},
+                   {"host/", g_ftl_pure_host_tests, NULL, 1, MUNIT_SUITE_OPTION_NONE},
+                   {"io/", g_ftl_pure_io_tests, NULL, 1, MUNIT_SUITE_OPTION_NONE},
                    {NULL, NULL, NULL, 0, MUNIT_SUITE_OPTION_NONE},
                    },
                    1,
                    MUNIT_SUITE_OPTION_NONE,
                    },
                    {
-                   (char *)"media/",
+                   "media/",
                    NULL,
                    (MunitSuite[]){
-                   {(char *)"e2e/", g_ftl_media_e2e_tests, NULL, 1, MUNIT_SUITE_OPTION_NONE},
+                   {"e2e/", g_ftl_media_e2e_tests, NULL, 1, MUNIT_SUITE_OPTION_NONE},
                    {NULL, NULL, NULL, 0, MUNIT_SUITE_OPTION_NONE},
                    },
                    1,
                    MUNIT_SUITE_OPTION_NONE,
                    },
                    {
-                   (char *)"negative/",
+                   "negative/",
                    NULL,
                    (MunitSuite[]){
-                   {(char *)"pure/", g_negative_pure_tests, NULL, 1, MUNIT_SUITE_OPTION_NONE},
+                   {"pure/", g_negative_pure_tests, NULL, 1, MUNIT_SUITE_OPTION_NONE},
                    {
-                   (char *)"media/",
+                   "media/",
                    NULL,
                    (MunitSuite[]){
-                   {(char *)"gc/", g_negative_media_gc_tests, NULL, 1, MUNIT_SUITE_OPTION_NONE},
-                   {(char *)"l2p/", g_negative_media_l2p_tests, NULL, 1, MUNIT_SUITE_OPTION_NONE},
-                   {(char *)"meta/", g_negative_media_meta_tests, NULL, 1, MUNIT_SUITE_OPTION_NONE},
-                   {(char *)"boot/", g_negative_media_boot_tests, NULL, 1, MUNIT_SUITE_OPTION_NONE},
-                   {(char *)"if/", g_negative_media_if_tests, NULL, 1, MUNIT_SUITE_OPTION_NONE},
+                   {"gc/", g_negative_media_gc_tests, NULL, 1, MUNIT_SUITE_OPTION_NONE},
+                   {"l2p/", g_negative_media_l2p_tests, NULL, 1, MUNIT_SUITE_OPTION_NONE},
+                   {"meta/", g_negative_media_meta_tests, NULL, 1, MUNIT_SUITE_OPTION_NONE},
+                   {"boot/", g_negative_media_boot_tests, NULL, 1, MUNIT_SUITE_OPTION_NONE},
+                   {"if/", g_negative_media_if_tests, NULL, 1, MUNIT_SUITE_OPTION_NONE},
                    {NULL, NULL, NULL, 0, MUNIT_SUITE_OPTION_NONE},
                    },
                    1,
@@ -177,11 +181,11 @@ static MunitSuite g_ut_root_suite = {
 #if defined(UT_HIL_ENABLE)
                    /* ══ HIL 板端（真 NAND/FTL，破坏性）══ */
                    {
-                   (char *)"/hil/",
+                   "/hil/",
                    NULL,
                    (MunitSuite[]){
-                   {(char *)"contract/", g_hil_contract_tests, NULL, 1, MUNIT_SUITE_OPTION_NONE},
-                   {(char *)"io/", g_hil_io_tests, NULL, 1, MUNIT_SUITE_OPTION_NONE},
+                   {"contract/", g_hil_contract_tests, NULL, 1, MUNIT_SUITE_OPTION_NONE},
+                   {"io/", g_hil_io_tests, NULL, 1, MUNIT_SUITE_OPTION_NONE},
                    {NULL, NULL, NULL, 0, MUNIT_SUITE_OPTION_NONE},
                    },
                    1,
@@ -189,9 +193,23 @@ static MunitSuite g_ut_root_suite = {
                    },
 #endif /* UT_HIL_ENABLE */
 
+#if defined(UT_PLATFORM_ENABLE)
+                   /* ══ 平台层（真 NAND 单页 DMA 实验，破坏性）══ */
+                   {
+                   "/platform/",
+                   NULL,
+                   (MunitSuite[]){
+                   {"dma/", g_platform_dma_tests, NULL, 1, MUNIT_SUITE_OPTION_NONE},
+                   {NULL, NULL, NULL, 0, MUNIT_SUITE_OPTION_NONE},
+                   },
+                   1,
+                   MUNIT_SUITE_OPTION_NONE,
+                   },
+#endif /* UT_PLATFORM_ENABLE */
+
 #if defined(UT_FC_ENABLE) || defined(UT_FTL_ENABLE)
                    /* 板端速度测试（破坏性；两条用例按 UT 范围出现） */
-                   {(char *)"/bench/speed/", g_speed_tests, NULL, 1, MUNIT_SUITE_OPTION_NONE},
+                   {"/bench/speed/", g_speed_tests, NULL, 1, MUNIT_SUITE_OPTION_NONE},
 #endif
                    {NULL, NULL, NULL, 0, MUNIT_SUITE_OPTION_NONE},
                    },

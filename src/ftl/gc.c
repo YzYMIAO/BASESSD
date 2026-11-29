@@ -19,6 +19,7 @@
 #include "gc.h"
 
 #include "assertion.h"
+#include "bit_ops.h"
 #include "fc_interface.h"
 #include "ftl_fc_interface.h"
 #include "log.h"
@@ -348,7 +349,7 @@ gc_select_e gc_select_victim(const alc_s *alloc, gc_benefit_mode_e mode, gc_sele
         DWORD vr = (valid_cw * 1000U) / total_cw;
         DWORD er = (((QWORD)st.erase_max * 1000U) / max_erase);
         DWORD cp = (sb->temperature == FTL_TEMP_HOT) ? 0U : 1000U;
-        DWORD yp = 1000U - (((max_pe_ts > st.pe_min) ? (((QWORD)(max_pe_ts - st.pe_min) * 1000U) / max_pe_ts) : 0U));
+        DWORD yp = 1000U - (((max_pe_ts > st.pe_min) ? ((((QWORD)(max_pe_ts - st.pe_min) * (1000U))) / max_pe_ts) : 0U));
 
         DWORD cost = (GC_WEIGHT_VALID * vr) + (GC_WEIGHT_ERASE * er) + (GC_WEIGHT_TEMP * cp) + (GC_WEIGHT_AGE * yp);
 

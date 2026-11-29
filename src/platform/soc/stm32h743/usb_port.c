@@ -9,8 +9,9 @@
  *   - USB 内核时钟由 sys_port_clock_init 的 RCC_PERIPHCLK_USB 统一选择
  *     （HSI48 = 48 MHz）；本文件只初始化控制器，不改时钟树。
  *   - VBUS sensing 关闭（include/tusb_config.h）：PA9 同时是 USART1_TX。
- *   - DWC2 用 slave/PIO 模式（CFG_TUD_DWC2_DMA_ENABLE=0），不碰 D-Cache；
- *     端点 FIFO 由 CPU 搬运，缓冲仍在普通 .bss。
+ *   - DWC2 优先 internal DMA（CFG_TUD_DWC2_DMA_ENABLE=1），同时保留 slave
+ *     fallback；GHWCFG2.arch 不是 internal DMA 时 TinyUSB 自动走 slave/PIO。
+ *     DMA 与 D-Cache 并存，端点缓冲由 TinyUSB 按 32B cache line 维护。
  *
  * implements usb.h（端口适配：本文件实现抽象头的 port 接口）。
  */
@@ -64,8 +65,13 @@ BOOL usb_device_init(void)
     /* dcd_init 内部会打开 NVIC 并使能全局中断。 */
     const BOOL ok = tusb_rhport_init(USB_PORT_RHPORT, &rh_init);
 
-    /* GHWCFG2.arch[2:0]：0 = slave-only，1 = external DMA，2 = internal DMA。
-     * 本仓走 slave/PIO；架构值属器件常量，不再逐 boot 打印。 */
+    /* GHWCFG2.arch[4:3]：0 = slave-only，1 = external DMA，2 = internal DMA。
+     * TinyUSB 只在 arch==2 时启用 DMA；其余自动回退 slave/PIO。开机打印一次，
+     * 避免“以为走了 DMA、实际 slave”的静默偏差。 */
+    const DWORD ghwcfg2 = USB_OTG_FS->GHWCFG2;
+    const DWORD arch    = (ghwcfg2 >> 3U) & 0x3U;
+
+    LOGI("[USB ] GHWCFG2=0x%08lX arch=%lu (%s)\r\n", ghwcfg2, arch, (arch == 2U) ? "internal DMA" : "slave/external");
 
     return ok;
 }

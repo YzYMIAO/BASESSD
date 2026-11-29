@@ -50,6 +50,7 @@
  *   ssd> test --seed 0x<上一轮打印的> /fc-nand/lifecycle/            # 复现同一组地址
  */
 
+#include "bit_ops.h"
 #include "fault_inject.h"
 #include "fc_interface.h"
 #include "fc_nand_engine.h"
@@ -62,6 +63,7 @@
 #include "nand_config.h"
 #include "nand_device.h"
 #include "onfi_1_0.h"
+#include "ssd_types.h"
 
 #include <string.h>
 
@@ -105,8 +107,8 @@
  * ⚠ 窗口只保证避开**固定**区：跑 UT 时 FTL 是活的（src/main.c 无条件 ssd_ftl_boot_all()，
  *   test 命令从主循环的 uart_service_poll() 进来），free / OP / spare 池覆盖整片 device
  *   ⇒ **动态** L2P region 块（≥32 的任意块）与 FTL 用户数据块**拦不住**。 */
-#define L3_BLOCK_LO ((WORD)(BLOCKS_PER_PLANE * 30U / 100U)) /* 2048 ⇒ 614 */
-#define L3_BLOCK_HI ((WORD)(BLOCKS_PER_PLANE * 70U / 100U)) /* 2048 ⇒ 1433 */
+#define L3_BLOCK_LO (BLOCKS_PER_PLANE * 30U / 100U) /* 2048 ⇒ 614 */
+#define L3_BLOCK_HI (BLOCKS_PER_PLANE * 70U / 100U) /* 2048 ⇒ 1433 */
 
 _Static_assert(L3_BLOCK_LO < L3_BLOCK_HI, "随机窗口为空");
 _Static_assert(L3_BLOCK_HI < BLOCKS_PER_PLANE, "随机窗口越过本 plane 块数");
@@ -120,9 +122,9 @@ _Static_assert(L3_BLOCK_HI < BLOCKS_PER_PLANE, "随机窗口越过本 plane 块�
  * 每条命令一张文件级 const 表（H47 允许初始化列表），[0] = CRC 开、[1] = CRC 关；
  * 用例按 `L3_CFG(表名, FC_CRC_*)` 取地址。
  * ⚠ cache helper 只取本 config 的模式位，operation 被逐步覆盖（填什么都行）。 */
-#define L3_CFG_ROW(operation_, crc_)                                                                                                            \
-    {                                                                                                                                           \
-        .operation = (DWORD)(operation_), .crc = (crc_), .random = FC_RANDOM_DISABLE, .ldpc = FC_ECC_MODE_LDPC_RAW, .raid = FC_RAID_MODE_NORMAL \
+#define L3_CFG_ROW(operation_, crc_)                                                                                                     \
+    {                                                                                                                                    \
+        .operation = (operation_), .crc = (crc_), .random = FC_RANDOM_DISABLE, .ldpc = FC_ECC_MODE_LDPC_RAW, .raid = FC_RAID_MODE_NORMAL \
     }
 
 #define L3_CFG(table_, crc_) (&(table_)[((crc_) == FC_CRC_ENABLE) ? 0U : 1U])
@@ -217,7 +219,7 @@ static DWORD l3_hash(const char *s)
 
     for (; *s != '\0'; s++)
     {
-        h = (h << 5U) + h + (BYTE)*s;
+        h = (h << 5U) + h + *s;
     }
 
     return h;
@@ -236,7 +238,7 @@ static WORD l3_block_in_window(const char *test, const char *tag)
 {
     const DWORD span = (L3_BLOCK_HI - L3_BLOCK_LO) + 1U;
 
-    return (WORD)(L3_BLOCK_LO + (WORD)(l3_rand(test, tag) % span));
+    return (L3_BLOCK_LO + (l3_rand(test, tag) % span));
 }
 
 static WORD l3_block_draw(const char *test)
@@ -247,7 +249,7 @@ static WORD l3_block_draw(const char *test)
 /** 抽一个 plane。 */
 static BYTE l3_plane_draw(const char *test)
 {
-    return (BYTE)(l3_rand(test, "plane") % PLANE_NUM);
+    return (l3_rand(test, "plane") % PLANE_NUM);
 }
 
 /** 抽内部搬移的目标块：同窗口，撞上源块就**环移一格**（不额外抽 ⇒ 抽样次数固定，
@@ -258,7 +260,7 @@ static WORD l3_dest_draw(const char *test, WORD src)
 
     if (dest == src)
     {
-        dest = (WORD)((dest >= L3_BLOCK_HI) ? L3_BLOCK_LO : (dest + 1U));
+        dest = (dest >= L3_BLOCK_HI) ? L3_BLOCK_LO : (dest + 1U);
     }
 
     return dest;
@@ -288,7 +290,7 @@ static BYTE l3_arr_contains(const BYTE *arr, BYTE n, BYTE v)
 
 static BYTE l3_pages_draw(const char *test, BYTE pages[L3_PAGES_MAX])
 {
-    const BYTE n = (BYTE)(L3_PAGES_MIN + (l3_rand(test, "npages") % (L3_PAGES_MAX - L3_PAGES_MIN + 1U)));
+    const BYTE n = (L3_PAGES_MIN + (l3_rand(test, "npages") % (L3_PAGES_MAX - L3_PAGES_MIN + 1U)));
 
     for (BYTE i = 0U; i < n; i++)
     {
@@ -296,7 +298,7 @@ static BYTE l3_pages_draw(const char *test, BYTE pages[L3_PAGES_MAX])
 
         do
         {
-            page = (BYTE)(l3_rand(test, "page") % PAGES_PER_BLOCK);
+            page = (l3_rand(test, "page") % PAGES_PER_BLOCK);
         } while (l3_arr_contains(pages, i, page) != 0U);
 
         pages[i] = page;
@@ -307,7 +309,7 @@ static BYTE l3_pages_draw(const char *test, BYTE pages[L3_PAGES_MAX])
 
 static BYTE l3_cws_draw(const char *test, BYTE cws[L3_CWS_MAX])
 {
-    const BYTE n = (BYTE)(L3_CWS_MIN + (l3_rand(test, "ncws") % (L3_CWS_MAX - L3_CWS_MIN + 1U)));
+    const BYTE n = (L3_CWS_MIN + (l3_rand(test, "ncws") % (L3_CWS_MAX - L3_CWS_MIN + 1U)));
 
     for (BYTE i = 0U; i < n; i++)
     {
@@ -315,7 +317,7 @@ static BYTE l3_cws_draw(const char *test, BYTE cws[L3_CWS_MAX])
 
         do
         {
-            cw = (BYTE)(l3_rand(test, "cw") % CW_NUM);
+            cw = (l3_rand(test, "cw") % CW_NUM);
         } while (l3_arr_contains(cws, i, cw) != 0U);
 
         cws[i] = cw;
@@ -388,7 +390,7 @@ static BYTE verify_cw_status_erased(const fc_cmd_s *cmd)
         {
             char stbuf[32];
 
-            (void)fc_cw_status_str(desc->status, stbuf, sizeof(stbuf));
+            SSD_DISCARD(fc_cw_status_str(desc->status, stbuf, sizeof(stbuf)));
             munit_errorf("chain[%hhu] plane=%hhu cw=%hhu status=%s: erased-page read has unexpected error bits (allowed CRC|META|EMPTY)", idx, paa_to_plane(desc->paa), paa_to_cw(desc->paa), stbuf);
             all_ok = 0U;
         }
@@ -415,7 +417,7 @@ static void read_page_verify(WORD block, WORD page, BYTE plane_bitmap, BYTE eras
     cmd = test_cmd_build(&addr, test_plane_cw_bitmap(plane_bitmap), meta, config);
 
     test_memset_read_buffer(cmd);
-    (void)test_submit_wait(cmd);
+    SSD_DISCARD(test_submit_wait(cmd));
 
     if (erased != 0U)
     {
@@ -485,8 +487,8 @@ static MunitResult test_init_sequence(const MunitParameter params[], void *data)
     BYTE sig_bytes[4]  = {0U, 0U, 0U, 0U};
     BYTE uid_bytes[16] = {0U};
 
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     L3_SKIP_IF_HIGH_SPEED();
 
@@ -496,7 +498,7 @@ static MunitResult test_init_sequence(const MunitParameter params[], void *data)
     {
         fc_cmd_s *cmd = test_cmd_build(&s_l3_zero_addr, 0U, 0U, L3_CFG(s_l3_cfg_reset, FC_CRC_ENABLE));
 
-        (void)test_submit_wait(cmd);
+        SSD_DISCARD(test_submit_wait(cmd));
         fc_command_release(cmd->cmd_id);
     }
 
@@ -505,7 +507,7 @@ static MunitResult test_init_sequence(const MunitParameter params[], void *data)
     {
         fc_cmd_s *cmd = test_cmd_build(&s_l3_zero_addr, 0x01U, 0U, L3_CFG(s_l3_cfg_read_id, FC_CRC_ENABLE));
 
-        (void)test_submit_wait(cmd);
+        SSD_DISCARD(test_submit_wait(cmd));
 
         /* 验证 CW 状态正常 */
         munit_assert_uint8(test_verify_cw_status_all_success(cmd), ==, 1U);
@@ -530,7 +532,7 @@ static MunitResult test_init_sequence(const MunitParameter params[], void *data)
     {
         fc_cmd_s *cmd = test_cmd_build(&s_l3_zero_addr, 0x01U, 0U, L3_CFG(s_l3_cfg_read_parameter_page, FC_CRC_ENABLE));
 
-        (void)test_submit_wait(cmd);
+        SSD_DISCARD(test_submit_wait(cmd));
 
         /* 验证参数页前 4 字节含 ONFI 签名 "ONFI"（0x4F 0x4E 0x46 0x49）
          * 数据由 PIO 写入 USER 区域（fc_buffer_get_user_data 指向的位置）。 */
@@ -591,7 +593,7 @@ static MunitResult test_init_sequence(const MunitParameter params[], void *data)
     {
         fc_cmd_s *cmd = test_cmd_build(&s_l3_zero_addr, 0x01U, 0U, L3_CFG(s_l3_cfg_read_unique_id, FC_CRC_ENABLE));
 
-        (void)test_submit_wait(cmd);
+        SSD_DISCARD(test_submit_wait(cmd));
 
         munit_assert_uint8(test_verify_cw_status_all_success(cmd), ==, 1U);
 
@@ -709,8 +711,8 @@ static MunitResult test_feature_write_read(const MunitParameter params[], void *
     BYTE               readback[4];
     BYTE               restored[4];
 
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     L3_SKIP_IF_HIGH_SPEED();
 
@@ -841,7 +843,7 @@ static void l3_prio_drain(void)
     {
         fc_cmd_status_s completion;
 
-        (void)fc_service();
+        SSD_DISCARD(fc_service());
 
         while (fc_poll_completion(&completion) == FC_STATUS_OK)
         {
@@ -886,8 +888,8 @@ static MunitResult test_chain_priority_lock(const MunitParameter params[], void 
     BYTE              hsq_out;
     BYTE              sq_get;
 
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     L3_SKIP_IF_HIGH_SPEED();
 
@@ -899,7 +901,7 @@ static MunitResult test_chain_priority_lock(const MunitParameter params[], void 
 
     /* ── Step 1：SQ 单命令基线 ── */
     l3_prio_reset();
-    (void)l3_prio_submit(OP_SET_FEATURES, L3_FEATURE_TIMING_MODE, x, 0U, FC_CHAIN_END);
+    SSD_DISCARD(l3_prio_submit(OP_SET_FEATURES, L3_FEATURE_TIMING_MODE, x, 0U, FC_CHAIN_END));
     sq_get = l3_prio_submit(OP_GET_FEATURES, L3_FEATURE_TIMING_MODE, NULL, 0U, FC_CHAIN_END);
     l3_prio_drain();
     munit_assert_uint8(g_l3_prio_slots[sq_get].out[0], ==, x[0]);
@@ -907,9 +909,9 @@ static MunitResult test_chain_priority_lock(const MunitParameter params[], void 
 
     /* ── Step 2：HSQ 真会插队（set1(y) 抢在 SQ 的 set0(x) 之前落盘） ── */
     l3_prio_reset();
-    (void)l3_prio_submit(OP_SET_FEATURES, L3_FEATURE_TIMING_MODE, x, 0U, FC_CHAIN_END);
+    SSD_DISCARD(l3_prio_submit(OP_SET_FEATURES, L3_FEATURE_TIMING_MODE, x, 0U, FC_CHAIN_END));
     sq_get = l3_prio_submit(OP_GET_FEATURES, L3_FEATURE_TIMING_MODE, NULL, 0U, FC_CHAIN_END);
-    (void)l3_prio_submit(OP_SET_FEATURES, L3_FEATURE_TIMING_MODE, y, 1U, FC_CHAIN_END);
+    SSD_DISCARD(l3_prio_submit(OP_SET_FEATURES, L3_FEATURE_TIMING_MODE, y, 1U, FC_CHAIN_END));
     l3_prio_drain();
     munit_assert_uint8(g_l3_prio_slots[sq_get].out[0], ==, x[0]); /* y 先落、被 x 覆盖 ⇒ 读回 x */
     l3_feature_get(L3_FEATURE_TIMING_MODE, final);
@@ -924,19 +926,19 @@ static MunitResult test_chain_priority_lock(const MunitParameter params[], void 
 
         if ((k % 2U) == 0U)
         {
-            (void)l3_prio_submit(OP_SET_FEATURES, L3_FEATURE_TIMING_MODE, x, 0U, chain_bit);
+            SSD_DISCARD(l3_prio_submit(OP_SET_FEATURES, L3_FEATURE_TIMING_MODE, x, 0U, chain_bit));
         }
         else
         {
-            (void)l3_prio_submit(OP_GET_FEATURES, L3_FEATURE_TIMING_MODE, NULL, 0U, chain_bit);
+            SSD_DISCARD(l3_prio_submit(OP_GET_FEATURES, L3_FEATURE_TIMING_MODE, NULL, 0U, chain_bit));
         }
     }
 
     /* 一次 fc_service()：前 4 条进 per-LUN FIFO（chain_owner 转 SQ），后 4 条留在 SQ。 */
-    (void)fc_service();
+    SSD_DISCARD(fc_service());
 
     /* 链没结束就往 HSQ 投同 LUN 的 set(y)/get(y) —— 链锁必须把它们挡到链尾之后。 */
-    (void)l3_prio_submit(OP_SET_FEATURES, L3_FEATURE_TIMING_MODE, y, 1U, FC_CHAIN_END);
+    SSD_DISCARD(l3_prio_submit(OP_SET_FEATURES, L3_FEATURE_TIMING_MODE, y, 1U, FC_CHAIN_END));
     hsq_get = l3_prio_submit(OP_GET_FEATURES, L3_FEATURE_TIMING_MODE, NULL, 1U, FC_CHAIN_END);
 
     l3_prio_drain();
@@ -978,8 +980,8 @@ static MunitResult test_status_query(const MunitParameter params[], void *data)
     static const BYTE status_ops[2]  = {OP_READ_STATUS, OP_READ_STATUS_ENHANCED};
     static const BYTE status_cmds[2] = {NAND_CMD_READ_STATUS, NAND_CMD_READ_STATUS_ENHANCED};
 
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     test_trace_begin();
 
@@ -1043,7 +1045,7 @@ static fc_cmd_status_s l3_submit_with_disarmed_engine(fc_cmd_s *cmd)
 
     for (DWORD i = 0U; i < TEST_SERVICE_LOOP_MAX; i++)
     {
-        (void)fc_service();
+        SSD_DISCARD(fc_service());
 
         if (fc_poll_completion(&completion) == FC_STATUS_OK)
         {
@@ -1064,8 +1066,8 @@ static MunitResult test_fail_cw_attribution(const MunitParameter params[], void 
     nand_addr_s  addr;
     fc_cmd_cfg_s config;
 
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     test_trace_begin();
 
@@ -1155,8 +1157,8 @@ static MunitResult test_fail_cw_attribution(const MunitParameter params[], void 
 
 static MunitResult test_internal_data_move(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
     const BYTE plane = l3_plane_draw("internal_data_move");
     const WORD block = l3_block_draw("internal_data_move");
     const WORD dest  = l3_dest_draw("internal_data_move", block);
@@ -1194,7 +1196,7 @@ static MunitResult test_internal_data_move(const MunitParameter params[], void *
 
             cmd = test_cmd_build(&src, test_plane_cw_bitmap(TEST_PLANE_BM(plane)), meta, L3_CFG(s_l3_cfg_read_for_internal_data_move, FC_CRC_ENABLE));
 
-            (void)test_submit_wait(cmd);
+            SSD_DISCARD(test_submit_wait(cmd));
             fc_command_release(cmd->cmd_id);
         }
 
@@ -1218,7 +1220,7 @@ static MunitResult test_internal_data_move(const MunitParameter params[], void *
 
             cmd = test_cmd_build(&dest_addr, test_plane_cw_bitmap(TEST_PLANE_BM(plane)), meta, L3_CFG(s_l3_cfg_program_for_internal_data_move, FC_CRC_ENABLE));
 
-            (void)test_submit_wait(cmd);
+            SSD_DISCARD(test_submit_wait(cmd));
             fc_command_release(cmd->cmd_id);
         }
     }
@@ -1274,8 +1276,8 @@ static MunitResult test_internal_data_move(const MunitParameter params[], void *
 
 static MunitResult test_block_write_read(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
     const BYTE plane = l3_plane_draw("block_write_read");
     const WORD block = l3_block_draw("block_write_read");
 
@@ -1313,8 +1315,8 @@ static MunitResult test_block_write_read(const MunitParameter params[], void *da
 
 static MunitResult test_block_erase_verify(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
     const BYTE plane = l3_plane_draw("block_erase_verify");
     const WORD block = l3_block_draw("block_erase_verify");
 
@@ -1355,8 +1357,8 @@ static MunitResult test_block_erase_verify(const MunitParameter params[], void *
 
 static MunitResult test_block_cache_ops(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
     const BYTE plane = l3_plane_draw("block_cache_ops");
     const WORD block = l3_block_draw("block_cache_ops");
 
@@ -1423,8 +1425,8 @@ static MunitResult test_block_cache_ops(const MunitParameter params[], void *dat
  */
 static MunitResult test_block_cache_multi_plane_cross_block(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     WORD blocks[PLANE_NUM];
 
@@ -1446,8 +1448,8 @@ static MunitResult test_block_cache_multi_plane_cross_block(const MunitParameter
 
 static MunitResult test_block_cache_multi_plane(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
     const WORD block = l3_block_draw("block_cache_multi_plane");
 
     test_trace_begin();
@@ -1481,8 +1483,8 @@ static MunitResult test_block_cache_multi_plane(const MunitParameter params[], v
 
 static MunitResult test_block_multi_plane(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
     const WORD block = l3_block_draw("block_multi_plane");
 
     test_trace_begin();
@@ -1529,8 +1531,8 @@ static MunitResult test_block_multi_plane(const MunitParameter params[], void *d
 
 static MunitResult test_block_random_data(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
     const BYTE plane = l3_plane_draw("block_random_data");
     const WORD block = l3_block_draw("block_random_data");
     BYTE       pages[L3_PAGES_MAX];
@@ -1561,7 +1563,7 @@ static MunitResult test_block_random_data(const MunitParameter params[], void *d
              * ⚠ 也不能写死 0x01U（= 只取 CW0）而让期望值按抽样 cw 算：链是按掩码位
              *   枚举 cw 的（cmd->paa 的 cw 字段会被枚举值覆盖），desc 会落在 CW0，
              *   期望值却取 CW1/CW3，两者对不上。 */
-            const DWORD cw_bit = (DWORD)1U << ((DWORD)plane * CW_NUM + cw);
+            const DWORD cw_bit = BIT(plane * CW_NUM + cw);
             nand_addr_s addr;
             DWORD       meta;
             fc_cmd_s   *cmd;
@@ -1579,7 +1581,7 @@ static MunitResult test_block_random_data(const MunitParameter params[], void *d
             test_trace_detail("probe page=%hu cw=%hhu cw_bitmap=0x%08lX (flat = plane*CW_NUM + cw)", page, cw, cw_bit);
 
             test_memset_read_buffer(cmd);
-            (void)test_submit_wait(cmd);
+            SSD_DISCARD(test_submit_wait(cmd));
 
             munit_assert_uint8(test_verify_cw_status_all_success(cmd), ==, 1U);
             munit_assert_uint8(test_cw_count(cmd), ==, 1U); /* 掩码只选中 1 个 CW */
@@ -1604,17 +1606,17 @@ static MunitResult test_block_random_data(const MunitParameter params[], void *d
         {
             if (pages[i] < 32U)
             {
-                page_mask_lo |= (DWORD)1U << pages[i];
+                page_mask_lo |= BIT(pages[i]);
             }
             else
             {
-                page_mask_hi |= (DWORD)1U << (pages[i] - 32U);
+                page_mask_hi |= BIT(pages[i] - 32U);
             }
         }
 
         for (BYTE i = 0U; i < n_cws; i++)
         {
-            cw_mask |= (DWORD)1U << ((DWORD)plane * CW_NUM + cws[i]);
+            cw_mask |= BIT(plane * CW_NUM + cws[i]);
         }
 
         {
@@ -1657,8 +1659,8 @@ static MunitResult test_block_random_data(const MunitParameter params[], void *d
 
 static MunitResult test_block_load_fetch(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
     const BYTE plane    = l3_plane_draw("block_load_fetch");
     const WORD block    = l3_block_draw("block_load_fetch");
     const WORD block_mp = l3_block_in_window("block_load_fetch", "block_mp");
@@ -1701,7 +1703,7 @@ static MunitResult test_block_load_fetch(const MunitParameter params[], void *da
  * op 11 / op 42 的结果都经 `completion.param.value` 回，字节序是协议约定，统一走这里。 */
 static DWORD l3_le_word(const BYTE bytes[4])
 {
-    return (DWORD)bytes[0] | ((DWORD)bytes[1] << 8U) | ((DWORD)bytes[2] << 16U) | ((DWORD)bytes[3] << 24U);
+    return get_unaligned_le32(bytes);
 }
 
 /**************************************************************************
@@ -1726,8 +1728,8 @@ static DWORD l3_le_word(const BYTE bytes[4])
 
 static MunitResult test_block_read_meta(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
     const BYTE plane = l3_plane_draw("block_read_meta");
     const WORD block = l3_block_draw("block_read_meta");
 
@@ -1752,7 +1754,7 @@ static MunitResult test_block_read_meta(const MunitParameter params[], void *dat
 
         for (BYTE cw = 0U; cw < CW_NUM; cw += 2U) /* CW0 与 CW2：不同 CW ⇒ 不同 META */
         {
-            const DWORD expected = (base & ~PLANE_CW_MASK) | ((DWORD)plane << PLANE_CW_SHIFT) | cw;
+            const DWORD expected = (base & ~PLANE_CW_MASK) | ((DWORD)(plane) << (PLANE_CW_SHIFT)) | cw;
             DWORD       got_meta;
 
             test_read_meta(block, plane, page, cw, got);
@@ -1784,7 +1786,7 @@ static MunitResult test_block_read_meta(const MunitParameter params[], void *dat
 
             for (BYTE cw = 0U; cw < CW_NUM; cw += 2U) /* CW0 与 CW2 */
             {
-                const DWORD expected = (base & ~PLANE_CW_MASK) | ((DWORD)plane << PLANE_CW_SHIFT) | cw;
+                const DWORD expected = (base & ~PLANE_CW_MASK) | ((DWORD)(plane) << (PLANE_CW_SHIFT)) | cw;
                 BYTE       *meta_ptr = fc_buffer_get_meta(cmd->cmd_id, cw);
                 DWORD       got_meta;
 
@@ -1838,7 +1840,7 @@ static MunitResult test_block_read_meta(const MunitParameter params[], void *dat
  * 偏移只占低 9 bit（0..508），与 cw 字段不重叠。 */
 static DWORD l3_user_pattern_word(WORD cw, WORD user_offset)
 {
-    return 0xA5C00000UL | ((DWORD)cw << 16U) | (DWORD)user_offset;
+    return 0xA5C00000UL | ((DWORD)(cw) << (16U)) | user_offset;
 }
 
 /** 编程一页，各 CW 的 USER 区按 4 字节槽填 l3_user_pattern_word。
@@ -1864,7 +1866,7 @@ static fc_cmd_status_s l3_prog_page_pattern(WORD block, BYTE plane, WORD page)
     memset(&addr, 0, sizeof(addr));
     addr.block = block;
     addr.plane = plane;
-    addr.page  = (BYTE)page;
+    addr.page  = page;
 
     cmd = test_cmd_build(&addr, test_plane_cw_bitmap(TEST_PLANE_BM(plane)), pba_from_addr(&addr), &config);
 
@@ -1907,7 +1909,7 @@ static void l3_read_column(WORD block, BYTE plane, WORD page, WORD column, BYTE 
     memset(&addr, 0, sizeof(addr));
     addr.block = block;
     addr.plane = plane;
-    addr.page  = (BYTE)page;
+    addr.page  = page;
 
     /* 无 desc 链：cw_bitmap = 0 走 ftl_cmd_needs_desc_chain 短路。 */
     cmd = test_cmd_build(&addr, 0U, 0U, &config);
@@ -1930,7 +1932,7 @@ static MunitResult test_read_column(const MunitParameter params[], void *data)
 {
     const BYTE      plane = l3_plane_draw("read_column");
     const WORD      block = l3_block_draw("read_column");
-    const BYTE      page  = (BYTE)(l3_rand("read_column", "page") % PAGES_PER_BLOCK);
+    const BYTE      page  = (l3_rand("read_column", "page") % PAGES_PER_BLOCK);
     BYTE            got[4];
     fc_cmd_status_s completion;
     DWORD           erased_word;
@@ -1939,8 +1941,8 @@ static MunitResult test_read_column(const MunitParameter params[], void *data)
     DWORD           cw3_word;
     DWORD           cw3_next;
 
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     test_trace_begin();
 
@@ -2035,8 +2037,8 @@ static MunitResult test_block_lock_ops(const MunitParameter params[], void *data
     BYTE            raw_locked;
     BYTE            raw_after;
 
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     const BYTE plane = l3_plane_draw("block_lock_ops");
     const WORD block = l3_block_draw("block_lock_ops");
@@ -2115,7 +2117,7 @@ static MunitResult test_block_lock_ops(const MunitParameter params[], void *data
  *  抽样：base block 抽一次；ch/ce/lun/page 全遍历（顺序固定 ⇒ 即复现契约）。
  **************************************************************************/
 
-#define L3_STRESS_BATCH      ((WORD)(CH_NUM * CE_NUM * LUN_NUM))
+#define L3_STRESS_BATCH      (CH_NUM * CE_NUM * LUN_NUM)
 #define L3_STRESS_SLOTS      (FC_COMMAND_POOL_DEPTH) /* 在途上限不可能超过命令池 */
 #define L3_STRESS_BUDGET     (TEST_SERVICE_LOOP_MAX)
 #define L3_STRESS_POLL_EVERY (4U) /* 每成功下发几条命令做一次 polling + 取 CQ */
@@ -2199,7 +2201,7 @@ static WORD l3_stress_reap(void)
     WORD            n = 0U;
     WORD            j;
 
-    (void)fc_poll_completions(buf, L3_STRESS_BATCH, &n);
+    SSD_DISCARD(fc_poll_completions(buf, L3_STRESS_BATCH, &n));
     for (j = 0U; j < n; j++)
     {
         l3_stress_slot_s *slot = l3_stress_slot_find(buf[j].cmd_id);
@@ -2284,7 +2286,7 @@ static void l3_stress_stream(BYTE operation, WORD block)
                          * 完成项不断被处理、资源不断回流 */
                         if ((sent == 0U) || (since_poll >= L3_STRESS_POLL_EVERY))
                         {
-                            (void)fc_service();
+                            SSD_DISCARD(fc_service());
                             drained += l3_stress_reap();
                             since_poll = 0U;
                             polled     = 1U;
@@ -2314,7 +2316,7 @@ static void l3_stress_stream(BYTE operation, WORD block)
     /* 退出循环后：剩余 CQ 一起处理完（本 phase 提交的必须全部完成） */
     while (drained < submitted)
     {
-        (void)fc_service();
+        SSD_DISCARD(fc_service());
         drained += l3_stress_reap();
         munit_assert_uint32(++guard, <, (L3_STRESS_BUDGET * 4U));
     }
@@ -2331,8 +2333,8 @@ static void l3_stress_stream(BYTE operation, WORD block)
 
 static MunitResult test_mixed_pipeline(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     const WORD block = l3_block_draw("mixed_pipeline");
 
@@ -2409,8 +2411,8 @@ static fc_cmd_s *l3_buf_own_build_upper(fc_buf_id_t buffer_id, BYTE buf_own)
 
 static MunitResult test_buf_own_release(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     test_trace_begin();
 
@@ -2421,7 +2423,7 @@ static MunitResult test_buf_own_release(const MunitParameter params[], void *dat
         fc_cmd_s *cmd = test_cmd_build(&s_l3_zero_addr, 0x01U, 0U, L3_CFG(s_l3_cfg_read_id, FC_CRC_ENABLE));
 
         munit_assert_uint32(l3_buf_used(), ==, (base + 1U)); /* 建链即申请 */
-        (void)test_submit_wait(cmd);
+        SSD_DISCARD(test_submit_wait(cmd));
         munit_assert_uint32(l3_buf_used(), ==, (base + 1U)); /* 00 完成不自动归还 */
         fc_command_release(cmd->cmd_id);
         munit_assert_uint32(l3_buf_used(), ==, base); /* release 归还 */
@@ -2438,7 +2440,7 @@ static MunitResult test_buf_own_release(const MunitParameter params[], void *dat
         cmd          = test_cmd_build(&s_l3_zero_addr, 0x01U, 0U, &conf);
 
         munit_assert_uint32(l3_buf_used(), ==, (base + 1U));
-        (void)test_submit_wait(cmd);
+        SSD_DISCARD(test_submit_wait(cmd));
         munit_assert_uint32(l3_buf_used(), ==, base); /* 01 完成即归还 */
         fc_command_release(cmd->cmd_id);
         munit_assert_uint32(l3_buf_used(), ==, base); /* 幂等：不双重归还 */
@@ -2453,7 +2455,7 @@ static MunitResult test_buf_own_release(const MunitParameter params[], void *dat
         munit_assert_uint32(l3_buf_used(), ==, (base + 1U));
 
         cmd = l3_buf_own_build_upper(ubuf, FC_BUF_OWN_UPPER_ALLOC_FC_FREE);
-        (void)test_submit_wait(cmd);
+        SSD_DISCARD(test_submit_wait(cmd));
         munit_assert_uint32(l3_buf_used(), ==, base); /* 11 完成即由 FC 归还上层的 buffer */
         fc_command_release(cmd->cmd_id);
         munit_assert_uint32(l3_buf_used(), ==, base);
@@ -2468,7 +2470,7 @@ static MunitResult test_buf_own_release(const MunitParameter params[], void *dat
         munit_assert_uint32(l3_buf_used(), ==, (base + 1U));
 
         cmd = l3_buf_own_build_upper(ubuf, FC_BUF_OWN_UPPER_ALLOC_UPPER_FREE);
-        (void)test_submit_wait(cmd);
+        SSD_DISCARD(test_submit_wait(cmd));
         munit_assert_uint32(l3_buf_used(), ==, (base + 1U)); /* 10 完成不归还 */
         fc_command_release(cmd->cmd_id);
         munit_assert_uint32(l3_buf_used(), ==, base); /* release 恒归还链上未归还的 buffer */
@@ -2518,7 +2520,29 @@ static MunitResult test_buf_own_release(const MunitParameter params[], void *dat
         munit_assert_uint32(l3_buf_used(), ==, base);
     }
 
-    test_trace_summary("buf_own_release base=%hu: 00 上层释放 / 01 FC释放 / 10 上层申请+释放 / 11 上层申请+FC释放 —— 四档账目全部闭合", base);
+    /* ── Step 7：未提交的上层 buffer 命令回滚 —— desc/命令槽释放，buffer 保留 ── */
+    {
+        fc_buf_id_t ubuf = fc_buffer_alloc();
+        fc_cmd_s   *cmd;
+
+        munit_assert_uint32(ubuf, !=, FC_BUF_ID_INVALID);
+        munit_assert_uint32(l3_buf_used(), ==, (base + 1U));
+
+        cmd = l3_buf_own_build_upper(ubuf, FC_BUF_OWN_UPPER_ALLOC_FC_FREE);
+        fc_command_release_keep_buffers(cmd->cmd_id);
+        munit_assert_uint32(l3_buf_used(), ==, (base + 1U)); /* buffer 保留 */
+
+        /* 命令槽位已释放：再申请一条命令应成功。 */
+        fc_cmd_s *next = fc_command_alloc();
+
+        munit_assert_not_null(next);
+        fc_command_release(next->cmd_id);
+
+        fc_buffer_release(ubuf);
+        munit_assert_uint32(l3_buf_used(), ==, base);
+    }
+
+    test_trace_summary("buf_own_release base=%hu: 00 上层释放 / 01 FC释放 / 10 上层申请+释放 / 11 上层申请+FC释放 / keep-buffers 回滚 —— 账目全部闭合", base);
 
     return MUNIT_OK;
 }
@@ -2571,8 +2595,8 @@ static MunitResult test_buf_own_release(const MunitParameter params[], void *dat
 
 static MunitResult test_sparse_data_out_read(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     const BYTE plane     = l3_plane_draw("sparse_data_out_read");
     const WORD block     = l3_block_draw("sparse_data_out_read");
@@ -2645,8 +2669,8 @@ static MunitResult test_sparse_data_out_read(const MunitParameter params[], void
 
 static MunitResult test_completion_late_delivered(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     fc_cmd_cfg_s conf;
 
@@ -2679,8 +2703,8 @@ static MunitResult test_completion_late_delivered(const MunitParameter params[],
 
 static MunitResult test_engine_fail_all_cws(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     const BYTE plane = l3_plane_draw("engine_fail_all_cws");
     const WORD block = l3_block_draw("engine_fail_all_cws");
@@ -2719,7 +2743,7 @@ static MunitResult test_engine_fail_all_cws(const MunitParameter params[], void 
 
     /* 本用例构造的是**单 plane** 命令（cw bitmap 只覆盖抽中的 plane）：
      * 链上只有该 plane 的 CW_NUM 条 desc。要覆盖两 plane 需另建 multi-plane 命令。 */
-    munit_assert_uint8(checked, ==, (BYTE)CW_NUM);
+    munit_assert_uint8(checked, ==, CW_NUM);
 
     fc_command_release(cmd->cmd_id);
 
@@ -2736,8 +2760,8 @@ static MunitResult test_engine_fail_all_cws(const MunitParameter params[], void 
 
 static MunitResult test_completion_drop_bounded(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     fc_cmd_cfg_s conf;
 
@@ -2758,7 +2782,7 @@ static MunitResult test_completion_drop_bounded(const MunitParameter params[], v
         fc_cmd_status_s completion;
 
         memset(&completion, 0, sizeof(completion));
-        (void)fc_service();
+        SSD_DISCARD(fc_service());
 
         if ((fc_poll_completion(&completion) == FC_STATUS_OK) && (completion.cmd_id == cmd->cmd_id))
         {
@@ -2780,8 +2804,8 @@ static MunitResult test_completion_drop_bounded(const MunitParameter params[], v
 /* engine_timeout_sets_status — NAND TIMEOUT 必须进入命令状态（IF-08）。 */
 static MunitResult test_engine_timeout_sets_status(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     const BYTE plane = l3_plane_draw("engine_timeout_sets_status");
     const WORD block = l3_block_draw("engine_timeout_sets_status");
@@ -2810,8 +2834,8 @@ static MunitResult test_engine_timeout_sets_status(const MunitParameter params[]
 /* engine_fail_param_page — 参数页读 FAIL 必须让命令失败（DP-21）。 */
 static MunitResult test_engine_fail_param_page(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     fc_cmd_cfg_s conf;
 
@@ -2833,8 +2857,8 @@ static MunitResult test_engine_fail_param_page(const MunitParameter params[], vo
 /* engine_fail_random_read — 多 CW random read 中间失败必须上报（DP-18）。 */
 static MunitResult test_engine_fail_random_read(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     const BYTE plane = l3_plane_draw("engine_fail_random_read");
     const WORD block = l3_block_draw("engine_fail_random_read");
@@ -2868,8 +2892,8 @@ static MunitResult test_engine_fail_random_read(const MunitParameter params[], v
  *       后续 IO 仍走低速。 */
 static MunitResult test_timing_rollback_on_set_timing_fail(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     const DWORD hits0 = fi_hits(FI_NAND_TIMING_FAIL);
 
@@ -2896,32 +2920,32 @@ static MunitResult test_timing_rollback_on_set_timing_fail(const MunitParameter 
 }
 
 MunitTest g_fc_lifecycle_tests[] = {
-    {(char *)"timing_rollback_on_set_timing_fail",  test_timing_rollback_on_set_timing_fail, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {        (char *)"engine_timeout_sets_status",          test_engine_timeout_sets_status, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {            (char *)"engine_fail_param_page",              test_engine_fail_param_page, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {           (char *)"engine_fail_random_read",             test_engine_fail_random_read, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {                             "init_sequence",                       test_init_sequence, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {                        "feature_write_read",                  test_feature_write_read, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {                       "chain_priority_lock",                 test_chain_priority_lock, test_setup, test_tear_down,             MUNIT_TEST_OPTION_NONE, NULL},
-    {                              "status_query",                        test_status_query, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {           (char *)"completion_drop_bounded",             test_completion_drop_bounded, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {         (char *)"completion_late_delivered",           test_completion_late_delivered, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {                       "fail_cw_attribution",                 test_fail_cw_attribution, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {               (char *)"engine_fail_all_cws",                 test_engine_fail_all_cws, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {                        "internal_data_move",                  test_internal_data_move, test_setup, test_tear_down,             MUNIT_TEST_OPTION_NONE, NULL},
-    {                        "block_erase_verify",                  test_block_erase_verify, test_setup, test_tear_down,             MUNIT_TEST_OPTION_NONE, NULL},
-    {                          "block_write_read",                    test_block_write_read, test_setup, test_tear_down,             MUNIT_TEST_OPTION_NONE, NULL},
-    {                           "block_cache_ops",                     test_block_cache_ops, test_setup, test_tear_down,             MUNIT_TEST_OPTION_NONE, NULL},
-    {              (char *)"sparse_data_out_read",                test_sparse_data_out_read, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {                   "block_cache_multi_plane",             test_block_cache_multi_plane, test_setup, test_tear_down,             MUNIT_TEST_OPTION_NONE, NULL},
-    {       "block_cache_multi_plane_cross_block", test_block_cache_multi_plane_cross_block, test_setup, test_tear_down,             MUNIT_TEST_OPTION_NONE, NULL},
-    {                         "block_multi_plane",                   test_block_multi_plane, test_setup, test_tear_down,             MUNIT_TEST_OPTION_NONE, NULL},
-    {                         "block_random_data",                   test_block_random_data, test_setup, test_tear_down,             MUNIT_TEST_OPTION_NONE, NULL},
-    {                          "block_load_fetch",                    test_block_load_fetch, test_setup, test_tear_down,             MUNIT_TEST_OPTION_NONE, NULL},
-    {                           "block_read_meta",                     test_block_read_meta, test_setup, test_tear_down,             MUNIT_TEST_OPTION_NONE, NULL},
-    {                               "read_column",                         test_read_column, test_setup, test_tear_down,             MUNIT_TEST_OPTION_NONE, NULL},
-    {                            "block_lock_ops",                      test_block_lock_ops, test_setup, test_tear_down,             MUNIT_TEST_OPTION_NONE, NULL},
-    {                            "mixed_pipeline",                      test_mixed_pipeline, test_setup, test_tear_down,             MUNIT_TEST_OPTION_NONE, NULL},
-    {                           "buf_own_release",                     test_buf_own_release, test_setup, test_tear_down,             MUNIT_TEST_OPTION_NONE, NULL},
-    {                                        NULL,                                     NULL,       NULL,           NULL,             MUNIT_TEST_OPTION_NONE, NULL},
+    { "timing_rollback_on_set_timing_fail",  test_timing_rollback_on_set_timing_fail, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {         "engine_timeout_sets_status",          test_engine_timeout_sets_status, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {             "engine_fail_param_page",              test_engine_fail_param_page, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {            "engine_fail_random_read",             test_engine_fail_random_read, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {                      "init_sequence",                       test_init_sequence, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {                 "feature_write_read",                  test_feature_write_read, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {                "chain_priority_lock",                 test_chain_priority_lock, test_setup, test_tear_down,             MUNIT_TEST_OPTION_NONE, NULL},
+    {                       "status_query",                        test_status_query, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {            "completion_drop_bounded",             test_completion_drop_bounded, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {          "completion_late_delivered",           test_completion_late_delivered, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {                "fail_cw_attribution",                 test_fail_cw_attribution, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {                "engine_fail_all_cws",                 test_engine_fail_all_cws, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {                 "internal_data_move",                  test_internal_data_move, test_setup, test_tear_down,             MUNIT_TEST_OPTION_NONE, NULL},
+    {                 "block_erase_verify",                  test_block_erase_verify, test_setup, test_tear_down,             MUNIT_TEST_OPTION_NONE, NULL},
+    {                   "block_write_read",                    test_block_write_read, test_setup, test_tear_down,             MUNIT_TEST_OPTION_NONE, NULL},
+    {                    "block_cache_ops",                     test_block_cache_ops, test_setup, test_tear_down,             MUNIT_TEST_OPTION_NONE, NULL},
+    {               "sparse_data_out_read",                test_sparse_data_out_read, test_setup, test_tear_down, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {            "block_cache_multi_plane",             test_block_cache_multi_plane, test_setup, test_tear_down,             MUNIT_TEST_OPTION_NONE, NULL},
+    {"block_cache_multi_plane_cross_block", test_block_cache_multi_plane_cross_block, test_setup, test_tear_down,             MUNIT_TEST_OPTION_NONE, NULL},
+    {                  "block_multi_plane",                   test_block_multi_plane, test_setup, test_tear_down,             MUNIT_TEST_OPTION_NONE, NULL},
+    {                  "block_random_data",                   test_block_random_data, test_setup, test_tear_down,             MUNIT_TEST_OPTION_NONE, NULL},
+    {                   "block_load_fetch",                    test_block_load_fetch, test_setup, test_tear_down,             MUNIT_TEST_OPTION_NONE, NULL},
+    {                    "block_read_meta",                     test_block_read_meta, test_setup, test_tear_down,             MUNIT_TEST_OPTION_NONE, NULL},
+    {                        "read_column",                         test_read_column, test_setup, test_tear_down,             MUNIT_TEST_OPTION_NONE, NULL},
+    {                     "block_lock_ops",                      test_block_lock_ops, test_setup, test_tear_down,             MUNIT_TEST_OPTION_NONE, NULL},
+    {                     "mixed_pipeline",                      test_mixed_pipeline, test_setup, test_tear_down,             MUNIT_TEST_OPTION_NONE, NULL},
+    {                    "buf_own_release",                     test_buf_own_release, test_setup, test_tear_down,             MUNIT_TEST_OPTION_NONE, NULL},
+    {                                 NULL,                                     NULL,       NULL,           NULL,             MUNIT_TEST_OPTION_NONE, NULL},
 };

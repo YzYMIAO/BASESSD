@@ -11,6 +11,8 @@
 
 #include "watchdog.h"
 
+#include "ssd_types.h"
+
 #include <string.h>
 
 /* 长操作显式喂狗的节流间隔：远小于 scheduler 域超时（100 ms），又避免同步泵的
@@ -84,7 +86,7 @@ static void storage_wdg_latch_fault(wdg_domain_e domain, wdg_fault_e fault)
     {
         s_storage_wdg_status.recovery_attempts[domain]++;
         /* 局部恢复仅用于隔离和采集；不会重新开始喂 IWDG。 */
-        (void)s_storage_wdg_recovery_hook(domain, fault);
+        SSD_DISCARD(s_storage_wdg_recovery_hook(domain, fault));
     }
 }
 
@@ -216,8 +218,8 @@ void storage_wdg_kick(void)
 
 void storage_watchdog_task(void *context, DWORD now_ms)
 {
-    (void)context;
-    (void)now_ms;
+    SSD_DISCARD(context);
+    SSD_DISCARD(now_ms);
 
     /*
      * 这是看门狗模块自己的调度器适配层。调度器只负责“到期调用”，

@@ -25,6 +25,7 @@
 #include "munit.h"
 #include "platform.h"
 #include "ssd_compiler.h"
+#include "ssd_types.h"
 #include "timer.h"
 
 #include <stdarg.h>
@@ -73,14 +74,14 @@ static void hil_trace_emit(MunitLogLevel level, const char *tag, const char *for
 
     if (!s_hil_trace_line_started)
     {
-        (void)fputc('\n', MUNIT_OUTPUT_FILE);
+        SSD_DISCARD(fputc('\n', MUNIT_OUTPUT_FILE));
         s_hil_trace_line_started = 1U;
     }
 
-    (void)fputs(tag, MUNIT_OUTPUT_FILE);
-    (void)vfprintf(MUNIT_OUTPUT_FILE, format, ap);
-    (void)fputc('\n', MUNIT_OUTPUT_FILE);
-    (void)fflush(MUNIT_OUTPUT_FILE);
+    SSD_DISCARD(fputs(tag, MUNIT_OUTPUT_FILE));
+    SSD_DISCARD(vfprintf(MUNIT_OUTPUT_FILE, format, ap));
+    SSD_DISCARD(fputc('\n', MUNIT_OUTPUT_FILE));
+    SSD_DISCARD(fflush(MUNIT_OUTPUT_FILE));
 }
 
 MUNIT_PRINTF(1, 2)
@@ -233,8 +234,8 @@ static void hil_quiesce(void)
 
 static void *hil_setup(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     munit_assert_int(g_ctrl.state, ==, SSD_CONTROLLER_READY);
     munit_assert_not_null(g_ctrl.ftl[0]);
@@ -244,7 +245,7 @@ static void *hil_setup(const MunitParameter params[], void *data)
 
 static void hil_teardown(void *fixture)
 {
-    (void)fixture;
+    SSD_DISCARD(fixture);
     hil_quiesce();
 }
 
@@ -270,8 +271,8 @@ static void hil_req_init(ssd_req_s *req, ssd_req_opcode_e opcode, QWORD lba, DWO
 
 static MunitResult test_hil_state_machine(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ssd_ctl_s c;
 
@@ -310,8 +311,8 @@ static MunitResult test_hil_state_machine(const MunitParameter params[], void *d
 
 static MunitResult test_hil_init_ready(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ssd_ctl_s c;
 
@@ -333,8 +334,8 @@ static MunitResult test_hil_init_ready(const MunitParameter params[], void *data
 
 static MunitResult test_hil_init_missing_slot(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ssd_ctl_s  c;
     ftl_ctx_s *route[FTL_DIE_MAX];
@@ -360,8 +361,8 @@ static MunitResult test_hil_init_missing_slot(const MunitParameter params[], voi
 
 static MunitResult test_hil_init_topo_mismatch(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ssd_ctl_s  c;
     ftl_ctx_s *route[FTL_DIE_MAX];
@@ -391,8 +392,8 @@ static MunitResult test_hil_init_topo_mismatch(const MunitParameter params[], vo
 
 static MunitResult test_hil_host_queue(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ssd_host_queue_s  q;
     ssd_host_entry_s *entries[SSD_HOST_QUEUE_DEPTH];
@@ -441,8 +442,8 @@ static MunitResult test_hil_host_queue(const MunitParameter params[], void *data
 
 static MunitResult test_hil_lba_range_ok(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     const DWORD max = ssd_controller_host_lba_max(&g_ctrl);
 
@@ -471,8 +472,8 @@ static MunitResult test_hil_lba_range_ok(const MunitParameter params[], void *da
 
 static MunitResult test_hil_submit_not_ready(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ssd_ctl_s c;
     ssd_req_s req;
@@ -503,8 +504,8 @@ static MunitResult test_hil_submit_not_ready(const MunitParameter params[], void
 
 static MunitResult test_hil_submit_edges(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ssd_req_s req;
     BYTE     *buf = s_hil_edge_buf;
@@ -550,8 +551,8 @@ static MunitResult test_hil_submit_edges(const MunitParameter params[], void *da
 
 static MunitResult test_hil_is_complete(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ssd_req_s req;
 
@@ -579,8 +580,8 @@ static MunitResult test_hil_is_complete(const MunitParameter params[], void *dat
 
 static MunitResult test_hil_write_read_roundtrip(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ssd_req_s   req;
     const DWORD lba = hil_lba_base();
@@ -616,8 +617,8 @@ static MunitResult test_hil_write_read_roundtrip(const MunitParameter params[], 
 
 static MunitResult test_hil_write_flush_readback(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ssd_req_s   req;
     const DWORD lba = hil_lba_base();
@@ -658,8 +659,8 @@ static MunitResult test_hil_write_flush_readback(const MunitParameter params[], 
 
 static MunitResult test_hil_flush_job(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ssd_req_s req;
 
@@ -682,8 +683,8 @@ static MunitResult test_hil_flush_job(const MunitParameter params[], void *data)
 
 static MunitResult test_hil_flush_busy(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ssd_req_s req1;
     ssd_req_s req2;
@@ -713,8 +714,8 @@ static MunitResult test_hil_flush_busy(const MunitParameter params[], void *data
 
 static MunitResult test_hil_trim_edges(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ssd_req_s req;
 
@@ -743,8 +744,8 @@ static MunitResult test_hil_trim_edges(const MunitParameter params[], void *data
 
 static MunitResult test_hil_trim_job(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ssd_req_s   req;
     const DWORD lba = hil_lba_base();
@@ -785,8 +786,8 @@ static MunitResult test_hil_trim_job(const MunitParameter params[], void *data)
 
 static MunitResult test_hil_trim_busy(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ssd_req_s   req1;
     ssd_req_s   req2;
@@ -831,8 +832,8 @@ static MunitResult test_hil_request_timeout_tombstone(const MunitParameter param
     ssd_req_s  *req = &s_hil_timeout_req;
     const DWORD lba = hil_lba_base();
 
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     hil_trace_begin();
 
@@ -870,8 +871,8 @@ static MunitResult test_hil_request_timeout_flush(const MunitParameter params[],
 {
     ssd_req_s *req = &s_hil_timeout_req;
 
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     hil_trace_begin();
 
@@ -905,8 +906,8 @@ static MunitResult test_hil_request_timeout_trim(const MunitParameter params[], 
     ssd_req_s  *req = &s_hil_timeout_req;
     const DWORD lba = hil_lba_base();
 
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     hil_trace_begin();
 
@@ -938,8 +939,8 @@ static MunitResult test_hil_request_timeout_trim(const MunitParameter params[], 
 /* hil_uart_dma_init_returns — UART TX DMA 初始化返回值语义必须正确。 */
 static MunitResult test_hil_uart_dma_init_returns(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     munit_assert_int(dma_port_usart_tx_init(), ==, FUNC_STATUS_SUCCESS);
     return MUNIT_OK;
@@ -979,12 +980,12 @@ static MunitResult test_hil_request_timeout_boundary(const MunitParameter params
     };
     ssd_req_s req;
 
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     hil_trace_begin();
 
-    for (BYTE i = 0U; i < (BYTE)(sizeof(timeout_cases) / sizeof(timeout_cases[0])); i++)
+    for (BYTE i = 0U; i < (sizeof(timeout_cases) / sizeof(timeout_cases[0])); i++)
     {
         munit_assert_int(ssd_request_expired(timeout_cases[i].start_ms, timeout_cases[i].now_ms), ==, timeout_cases[i].expect);
     }
@@ -1009,8 +1010,8 @@ static MunitResult test_hil_request_timeout_boundary(const MunitParameter params
  * release UT 验证返回 FTL_ERROR 且不破坏已在跑的实例。 */
 static MunitResult test_hil_instance_init_twice(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
 #if !defined(NDEBUG)
     return MUNIT_SKIP; /* debug：ASSERT 停机，无法用 munit 断言 */
@@ -1032,31 +1033,31 @@ static MunitResult test_hil_instance_init_twice(const MunitParameter params[], v
 }
 
 MunitTest g_hil_contract_tests[] = {
-    {   (char *)"uart_dma_init_returns",    test_hil_uart_dma_init_returns, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {           (char *)"state_machine",            test_hil_state_machine, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {              (char *)"init_ready",               test_hil_init_ready, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {       (char *)"init_missing_slot",        test_hil_init_missing_slot, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {      (char *)"init_topo_mismatch",       test_hil_init_topo_mismatch, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {              (char *)"host_queue",               test_hil_host_queue, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {            (char *)"lba_range_ok",             test_hil_lba_range_ok, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {        (char *)"submit_not_ready",         test_hil_submit_not_ready, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {            (char *)"submit_edges",             test_hil_submit_edges, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {             (char *)"is_complete",              test_hil_is_complete, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {(char *)"request_timeout_boundary", test_hil_request_timeout_boundary, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {     (char *)"instance_init_twice",      test_hil_instance_init_twice, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {                              NULL,                              NULL,      NULL,         NULL,             MUNIT_TEST_OPTION_NONE, NULL},
+    {   "uart_dma_init_returns",    test_hil_uart_dma_init_returns, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {           "state_machine",            test_hil_state_machine, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {              "init_ready",               test_hil_init_ready, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {       "init_missing_slot",        test_hil_init_missing_slot, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {      "init_topo_mismatch",       test_hil_init_topo_mismatch, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {              "host_queue",               test_hil_host_queue, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {            "lba_range_ok",             test_hil_lba_range_ok, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {        "submit_not_ready",         test_hil_submit_not_ready, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {            "submit_edges",             test_hil_submit_edges, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {             "is_complete",              test_hil_is_complete, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {"request_timeout_boundary", test_hil_request_timeout_boundary, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {     "instance_init_twice",      test_hil_instance_init_twice, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {                      NULL,                              NULL,      NULL,         NULL,             MUNIT_TEST_OPTION_NONE, NULL},
 };
 
 MunitTest g_hil_io_tests[] = {
-    {     (char *)"write_read_roundtrip",      test_hil_write_read_roundtrip, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {     (char *)"write_flush_readback",      test_hil_write_flush_readback, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {                (char *)"flush_job",                 test_hil_flush_job, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {               (char *)"flush_busy",                test_hil_flush_busy, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {                 (char *)"trim_job",                  test_hil_trim_job, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {               (char *)"trim_edges",                test_hil_trim_edges, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {                (char *)"trim_busy",                 test_hil_trim_busy, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {(char *)"request_timeout_tombstone", test_hil_request_timeout_tombstone, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {    (char *)"request_timeout_flush",     test_hil_request_timeout_flush, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {     (char *)"request_timeout_trim",      test_hil_request_timeout_trim, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {                               NULL,                               NULL,      NULL,         NULL,             MUNIT_TEST_OPTION_NONE, NULL},
+    {     "write_read_roundtrip",      test_hil_write_read_roundtrip, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {     "write_flush_readback",      test_hil_write_flush_readback, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {                "flush_job",                 test_hil_flush_job, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {               "flush_busy",                test_hil_flush_busy, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {                 "trim_job",                  test_hil_trim_job, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {               "trim_edges",                test_hil_trim_edges, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {                "trim_busy",                 test_hil_trim_busy, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {"request_timeout_tombstone", test_hil_request_timeout_tombstone, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {    "request_timeout_flush",     test_hil_request_timeout_flush, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {     "request_timeout_trim",      test_hil_request_timeout_trim, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {                       NULL,                               NULL,      NULL,         NULL,             MUNIT_TEST_OPTION_NONE, NULL},
 };

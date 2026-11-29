@@ -35,6 +35,7 @@ ftl_status_e __real_ftl_async_read_page_leased(fc_cmd_s **out_cmd, ftl_cmd_lease
 ftl_status_e __real_ftl_async_write_page(fc_cmd_s **out_cmd, DWORD pba, const void *data, DWORD length, const ftl_page_cfg_s *cfg);
 ftl_status_e __real_ftl_async_write_page_cw(fc_cmd_s **out_cmd, DWORD pba, const BYTE *page_buf, DWORD cw_bitmap, const ftl_page_cfg_s *cfg);
 ftl_status_e __real_ftl_async_write_pair_cmd(fc_cmd_s **out_cmd, const DWORD pba[PLANE_NUM], const BYTE *pair_buf, DWORD cw_bitmap, BYTE operation, const ftl_page_cfg_s *cfg);
+ftl_status_e __real_ftl_async_write_pair_cmd_with_buffers(fc_cmd_s **out_cmd, const DWORD pba[PLANE_NUM], const fc_buf_id_t cw_buf[], DWORD cw_bitmap, BYTE operation, const ftl_page_cfg_s *cfg);
 ftl_status_e __real_ftl_async_write_page_mirror(fc_cmd_s **out_cmd, DWORD pba, const void *data, DWORD length, const ftl_page_cfg_s *cfg);
 ftl_status_e __real_ftl_sync_write_page_mirror(DWORD pba, const void *data, DWORD length, const ftl_page_cfg_s *cfg);
 ftl_status_e __real_ftl_sync_read_page_status(DWORD pba, void *buffer, DWORD length, const ftl_page_cfg_s *cfg, fc_cmd_status_s *completion_out);
@@ -213,6 +214,22 @@ ftl_status_e __wrap_ftl_async_write_pair_cmd(fc_cmd_s **out_cmd, const DWORD pba
     }
 
     return __real_ftl_async_write_pair_cmd(out_cmd, pba, pair_buf, cw_bitmap, operation, cfg);
+}
+
+ftl_status_e __wrap_ftl_async_write_pair_cmd_with_buffers(fc_cmd_s **out_cmd, const DWORD pba[PLANE_NUM], const fc_buf_id_t cw_buf[], DWORD cw_bitmap, BYTE operation, const ftl_page_cfg_s *cfg)
+{
+    if (fi_data_page(cfg) == true)
+    {
+        for (BYTE p = 0U; p < PLANE_NUM; p++)
+        {
+            if (fi_take_at(FI_MIG_WRITE_FAIL, p) == true)
+            {
+                return FTL_ERROR; /* host 写 / cache program 批次（wbuf 零拷贝 pair 页） */
+            }
+        }
+    }
+
+    return __real_ftl_async_write_pair_cmd_with_buffers(out_cmd, pba, cw_buf, cw_bitmap, operation, cfg);
 }
 
 ftl_status_e __wrap_ftl_async_write_page_mirror(fc_cmd_s **out_cmd, DWORD pba, const void *data, DWORD length, const ftl_page_cfg_s *cfg)
@@ -427,7 +444,7 @@ static void fi_fc_status_apply(fc_cmd_status_s *completion)
     /* 按命令目标 PBA 精确注入：多 plane/后台并发时只命中指定块（如 Journal 换块擦）。 */
     if (cmd != NULL)
     {
-        const DWORD pba = paa_to_pba((BYTE)cmd->ch, (BYTE)cmd->ce, cmd->paa);
+        const DWORD pba = paa_to_pba(cmd->ch, cmd->ce, cmd->paa);
 
         inj = 0U;
         if (fi_take_ex(FI_FC_STATUS_PBA, pba, &inj) == true)

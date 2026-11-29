@@ -71,6 +71,18 @@ bool tud_msc_async_io_done(int32_t bytes_io, bool in_isr);
 int32_t tud_msc_read10_cb (uint8_t lun, uint32_t lba, uint32_t offset, void* buffer, uint32_t bufsize);
 int32_t tud_msc_write10_cb (uint8_t lun, uint32_t lba, uint32_t offset, uint8_t* buffer, uint32_t bufsize);
 
+// 【本仓补丁】chunk 数据 buffer 提供（应用实现，多缓冲；默认用内部 epbuf）。
+//   get: 协议栈每个 READ10/WRITE10 数据 chunk 先取一块 ≥ size 的可 DMA 缓冲；
+//        返回 NULL = 暂无空闲 buffer，协议栈稍后重试。
+//   put: IN（READ10）传输完成后由协议栈归还。
+//   OUT（WRITE10）chunk 一旦应用回调返回 ASYNC/正长度，所有权归应用；
+//   应用消费完自行归还，不经过 put。
+TU_ATTR_WEAK void* tud_msc_xfer_buf_get_cb(uint32_t size);
+TU_ATTR_WEAK void  tud_msc_xfer_buf_put_cb(void* buf);
+
+// 【本仓补丁】应用归还 chunk buffer 后调用：若数据阶段正因无缓冲暂停，恢复该 chunk。
+void tud_msc_xfer_buf_available(void);
+
 // 【本仓补丁】CBW info hook (application-implemented): command start total.
 TU_ATTR_WEAK void tud_msc_cbw_info_cb(uint8_t lun, uint32_t lba, uint16_t block_count, bool fua);
 

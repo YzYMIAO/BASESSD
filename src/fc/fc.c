@@ -18,15 +18,17 @@
  *
  * 服务主循环（fc_service）：
  *   ① fc_nand_dispatch_poll() 推进 NAND 层全部 LUN，每完成经 sink 当场 fc_nand_completion_finish()
- *   ② 同一轮继续 fc_poll_fill()（有完成也不提前返回）：一次扫描 HSQ/SQ，按 LUN 保序把能放下的命令（含链）
- *      提交进 NAND per-LUN FIFO（分派 fc_poll_dispatch_single() /
- *      fc_poll_dispatch_chain()；后者内部构建 request → submit/submit_chain，
- *      raid=ENCODE 走 fc_stripe_submit）
+ *   ② 同一轮继续 fc_poll_fill()（有完成也不提前返回）：一次扫描 HSQ/SQ，按 LUN 保序把能放下的命令
+ *      逐条提交进 NAND per-LUN FIFO（fc_poll_dispatch_single()：encode → build → submit，
+ *      raid=ENCODE 走 fc_stripe_submit）。每个 LUN 每轮只派发一条：cache 链的下一员
+ *      在引擎执行上一员时再做 encode，编码与 DMA/编程重叠。
  *
  * 状态机：FREE → ALLOCATED → QUEUED → ACTIVE → COMPLETED。
  */
 
 #include "assertion.h"
+#include "bit_ops.h"
+#include "delay.h" /* delay_time_now_us（fc.read.decode_us 直方图） */
 #include "fc_crc_engine.h"
 #include "fc_data_path.h"
 #include "fc_ecc_engine.h"
@@ -39,6 +41,7 @@
 #include "fc_random_engine.h"
 #include "log.h"
 #include "ssd_compiler.h"
+#include "ssd_types.h"
 #include "stats.h"
 
 #include <stddef.h>
@@ -126,6 +129,32 @@ static const stats_name_s s_stats_fc_poll_names[] = {
 #    define FC_POLL_STATS_CHECK(field, width, kind) STATS_CHECK_FIELD(fc_poll_stats_s, field, width);
 FC_POLL_STATS_LIST(FC_POLL_STATS_CHECK)
 #    undef FC_POLL_STATS_CHECK
+
+/* 读数据路径（解码）延迟：NAND 完成 → fc_data_path_process_read 返回。 */
+typedef struct FC_READ_STATISTICS_S
+{
+    DWORD        decodes;
+    stats_hist_s decode_us;
+} fc_read_stats_s;
+
+static fc_read_stats_s s_stats_fc_read;
+
+#    define FC_READ_STATS_LIST(X) X(decodes, STATS_U32, STATS_COUNTER)
+#    define FC_READ_STATS_NAME(field, width, kind) \
+        {STATS_NAME_STR(field), STATS_OFFSET(fc_read_stats_s, field), width, kind},
+static const stats_name_s s_stats_fc_read_names[] = {
+    FC_READ_STATS_LIST(FC_READ_STATS_NAME)};
+#    undef FC_READ_STATS_NAME
+#    define FC_READ_STATS_CHECK(field, width, kind) STATS_CHECK_FIELD(fc_read_stats_s, field, width);
+FC_READ_STATS_LIST(FC_READ_STATS_CHECK)
+#    undef FC_READ_STATS_CHECK
+
+#    define FC_READ_STATS_HIST_LIST(X)     X(decode_us)
+#    define FC_READ_STATS_HIST_NAME(field) {STATS_NAME_STR(field), STATS_OFFSET(fc_read_stats_s, field)},
+static const stats_hist_name_s s_stats_fc_read_hist_names[] = {
+    FC_READ_STATS_HIST_LIST(FC_READ_STATS_HIST_NAME)};
+#    undef FC_READ_STATS_HIST_NAME
+STATS_CHECK_HIST_FIELD(fc_read_stats_s, decode_us);
 #endif /* SSD_STATS_ENABLE */
 
 /* ══════════════════════════════════════════════════════════
@@ -334,7 +363,7 @@ static fc_status_e fc_stripe_submit(fc_ctl_s *controller, fc_cmd_id_t data_cmd_i
         mp_req.plane_paa[p] = paa_with_plane(data_cmd->paa, p);
         for (cw = 0U; cw < cw_count; cw++)
         {
-            mp_req.cw_bitmap |= (1UL << fc_cw_flat(p, cw));
+            mp_req.cw_bitmap |= BIT(fc_cw_flat(p, cw));
         }
     }
 
@@ -507,7 +536,23 @@ static fc_status_e fc_nand_completion_finish(fc_ctl_s *controller, fc_nand_dispa
     // 不要进 ECC 解码路径，直接按失败 completion 上报。
     if ((nand_operation_is_page_read(cmd->config.operation) == true) && (nand_completion->execution_status != NAND_RESULT_NOT_READY))
     {
+#if SSD_STATS_ENABLE
+        DWORD      decode_start_us = 0U;
+        const BOOL decode_timed    = delay_time_now_us(&decode_start_us);
+#endif
         const fc_status_e data_result = fc_data_path_process_read(cmd->cmd_id);
+#if SSD_STATS_ENABLE
+        if (decode_timed != false)
+        {
+            DWORD decode_end_us = 0U;
+
+            if (delay_time_now_us(&decode_end_us) != false)
+            {
+                STATS_INC(s_stats_fc_read.decodes);
+                stats_hist_observe(&s_stats_fc_read.decode_us, decode_end_us - decode_start_us);
+            }
+        }
+#endif
 
         // process_read 失败（UNC / ECC 引擎不可用 / buffer 缺失 / 链损坏）都必须
         // 反映到命令级状态，不能只看 desc->status 是否被填过。
@@ -684,7 +729,7 @@ static fc_status_e fc_nand_completion_finish(fc_ctl_s *controller, fc_nand_dispa
  * fc_poll_*：失败兜底
  *
  * request 构建失败 / submit 失败统一走 fc_poll_fail_command 注 NAND_FAIL 完成项；
- * fc_poll_dispatch_abort 对整条链逐条兜底。
+ * 链成员失败时，fc_poll_chain_fail_tail 把本链仍在队列里的成员一起结算。
  * ══════════════════════════════════════════════════════════ */
 
 /**
@@ -715,7 +760,7 @@ static void fc_poll_fail_command(fc_ctl_s *controller, fc_cmd_id_t cmd_id)
     {
         for (BYTE n = 0U; n < CW_TOTAL_MAX; n++)
         {
-            if ((cw_bitmap & (1UL << n)) != 0U)
+            if (bit_mask_any(cw_bitmap, BIT(n)))
             {
                 fail_comp.cw_status[n] = FC_CW_STATUS_FAIL;
             }
@@ -729,20 +774,29 @@ static void fc_poll_fail_command(fc_ctl_s *controller, fc_cmd_id_t cmd_id)
 }
 
 /**
- * @brief 下发失败兜底：链上每条命令都注 NAND_FAIL 完成项并返回 IO_ERROR。
+ * @brief 一条 cache 链在派发失败后的尾巴收尾：把本链仍在队列里的成员全部注 NAND_FAIL。
+ *
+ * 链成员在队列里连续且排在链头之后（见 fc_poll_fill_queue 的顺序保持）；
+ * `need` 是派发前算出的整链长度（含已弹出的链头），因此本次只需弹 `need-1` 条。
  *
  * @param controller FC 控制器
- * @param chain 失败链；单命令路径的 count 恒为 1
- * @return 恒为 FC_STATUS_IO_ERROR
+ * @param queue      命令所在提交队列
+ * @param need       派发前算出的链长（含链头）
  */
-static fc_status_e fc_poll_dispatch_abort(fc_ctl_s *controller, const fc_sched_chain_s *chain)
+static void fc_poll_chain_fail_tail(fc_ctl_s *controller, fc_sub_queue_s *queue, BYTE need)
 {
-    for (BYTE i = 0U; i < chain->count; i++)
+    for (BYTE i = 1U; i < need; i++)
     {
-        const fc_cmd_id_t cmd_id = chain->ids[i];
-        fc_poll_fail_command(controller, cmd_id);
+        fc_cmd_id_t tail_id = FC_CMD_ID_INVALID;
+
+        if (fc_queue_submission_pop(queue, &tail_id) != FC_STATUS_OK)
+        {
+            break; /* 队列短于预留链长：属于不变量破坏，剩余成员由后续轮独立结算 */
+        }
+        /* 完成状态机只允许 ACTIVE → COMPLETED：尾巴成员还是 QUEUED，先取所有权。 */
+        fc_pool_command_state_set(controller, tail_id, FC_COMMAND_STATE_ACTIVE);
+        fc_poll_fail_command(controller, tail_id);
     }
-    return FC_STATUS_IO_ERROR;
 }
 
 /* ══════════════════════════════════════════════════════════
@@ -804,7 +858,7 @@ static fc_status_e fc_request_data_planes_build(const fc_ctl_s *controller, fc_c
             return FC_STATUS_INVALID_ARGUMENT;
         }
 
-        request->cw_bitmap |= (1UL << n);
+        request->cw_bitmap |= BIT(n);
         // Page read/write 用 CW 基址（ECC 处理完整 528B）；非 page 用 USER 区。
         request->cw_buffers[n]    = need_cw_base ? fc_buffer_get_base(desc->buffer_id) : fc_buffer_get_user_data(desc->buffer_id);
         // 行地址 per-plane：同一 plane 的 desc 已由 chain_validate 保证行一致，
@@ -860,7 +914,7 @@ static void fc_request_use_staging(fc_nand_dispatch_req_s *request, BYTE plane, 
     ASSERT(cw0 < CW_TOTAL_MAX);
 
     request->plane           = plane;
-    request->cw_bitmap       = (1UL << cw0);
+    request->cw_bitmap       = BIT(cw0);
     request->cw_buffers[cw0] = g_fc_return_staging[cmd_id];
 }
 
@@ -1005,7 +1059,7 @@ static fc_status_e fc_dispatch_request_build(fc_ctl_s *controller, fc_cmd_id_t c
         // ⚠ 必须有这一支：否则位图空集 ⇒ task_load 不搬 cw_buffers[] ⇒ DATA_OUT 写野地址。
         fc_request_use_staging(request, paa_to_plane(cmd->paa), cmd_id);
         request->plane_paa[request->plane] = cmd->paa;
-        request->column                    = (WORD)((WORD)cmd->param.parameter0 | ((WORD)cmd->param.parameter1 << 8U));
+        request->column                    = get_unaligned_le16(&cmd->param.parameter0);
         memset(g_fc_return_staging[cmd_id], 0, 4U);
     }
     else if ((cmd->config.operation == OP_BLOCK_UNLOCK_LOW) || (cmd->config.operation == OP_BLOCK_UNLOCK_HIGH) || (cmd->config.operation == OP_BLOCK_LOCK) || (cmd->config.operation == OP_BLOCK_LOCK_TIGHT) || (cmd->config.operation == OP_BLOCK_LOCK_STATUS))
@@ -1055,21 +1109,17 @@ static fc_status_e fc_dispatch_request_build(fc_ctl_s *controller, fc_cmd_id_t c
 /* ══════════════════════════════════════════════════════════
  * fc_poll_*：下发 / 填充
  *
- * 服务主循环 fc_service 的两条提交路径拆成独立 helper：
- *   fc_poll_dispatch_single — 单命令（count==1）
- *   fc_poll_dispatch_chain  — 链式（count>=2）
- * 两者共用 fc_dispatch_request_build 构建 request；
- * 失败兜底统一走 fc_poll_fail_command。
- *
- * 行为不对称（既有，勿统一）：
- *   - 链式路径构建失败时从循环体内直接返回，放弃整条链。
+ * 每条命令（含 cache 链成员）都走 fc_poll_dispatch_single：encode → build → submit。
+ * 填充轮次每个 LUN 只派发一条（见 fc_poll_fill_queue 的 served），链的下一员在
+ * 下一轮才 encode；失败兜底统一走 fc_poll_fail_command，链尾由
+ * fc_poll_chain_fail_tail 结算。
  * ══════════════════════════════════════════════════════════ */
 
 /**
- * @brief 提交调度器选出的单条命令（encode → 可选 RAID → build → submit）。
+ * @brief 提交调度器选出的一条命令（encode → 可选 RAID → build → submit）。
  *
  * @param controller FC 控制器
- * @param chain 调度器链（count==1）。
+ * @param cmd_id     已出队的命令 ID。
  *
  * @return FC_STATUS_OK；FC_STATUS_IO_ERROR（encode/build/submit 失败，命令已注 NAND_FAIL）。
  *
@@ -1079,11 +1129,10 @@ static fc_status_e fc_dispatch_request_build(fc_ctl_s *controller, fc_cmd_id_t c
  * - raid=ENCODE：走 fc_stripe_submit（Multi-Plane），由它内部处理成功/失败。
  * - 其余：build request → fc_nand_dispatch_submit。
  * - 只负责占用目标 LUN；完成由后续 fc_service() 推进。
- * - 单命令路径；FTL 的 cache run 走 fc_poll_dispatch_chain。
+ * - cache 链也逐条走本函数：链的下一员在引擎执行上一员时才 encode。
  */
-static fc_status_e fc_poll_dispatch_single(fc_ctl_s *controller, const fc_sched_chain_s *chain)
+static fc_status_e fc_poll_dispatch_single(fc_ctl_s *controller, fc_cmd_id_t cmd_id)
 {
-    const fc_cmd_id_t      cmd_id = chain->ids[0U];
     fc_nand_dispatch_req_s request;
 
     /* ── 1. 取得所有权：QUEUED → ACTIVE ──
@@ -1092,6 +1141,14 @@ static fc_status_e fc_poll_dispatch_single(fc_ctl_s *controller, const fc_sched_
     fc_pool_command_state_set(controller, cmd_id, FC_COMMAND_STATE_ACTIVE);
     fc_cmd_s *cmd = &controller->command_pool[cmd_id];
     ASSERT(cmd->cmd_id == cmd_id);
+
+    /* 兜底（H14 判据 9）：异步拷贝未完成绝不允许 encode，否则读到半页数据。
+     * fill 已拦截；走到这里属竞态/编程错误，按派发失败结算。 */
+    if (cmd->copy_state == (DWORD)FC_CMD_COPY_PENDING)
+    {
+        fc_poll_fail_command(controller, cmd_id);
+        return FC_STATUS_IO_ERROR;
+    }
 
     const BOOL is_write = nand_operation_is_page_write(cmd->config.operation) == true;
 
@@ -1103,7 +1160,8 @@ static fc_status_e fc_poll_dispatch_single(fc_ctl_s *controller, const fc_sched_
         if (encode_result != FC_STATUS_OK)
         {
             LOGW("fc: data path encode failed for op=%hhu cmd_id=%hu status=%d\r\n", cmd->config.operation, cmd_id, encode_result);
-            return fc_poll_dispatch_abort(controller, chain);
+            fc_poll_fail_command(controller, cmd_id);
+            return FC_STATUS_IO_ERROR;
         }
     }
 
@@ -1120,7 +1178,8 @@ static fc_status_e fc_poll_dispatch_single(fc_ctl_s *controller, const fc_sched_
     if (build_result != FC_STATUS_OK)
     {
         LOGW("fc: build request failed for op=%hhu cmd_id=%hu status=%d\r\n", cmd->config.operation, cmd_id, build_result);
-        return fc_poll_dispatch_abort(controller, chain);
+        fc_poll_fail_command(controller, cmd_id);
+        return FC_STATUS_IO_ERROR;
     }
 
     const BYTE submit_result = fc_nand_dispatch_submit(&request);
@@ -1130,76 +1189,8 @@ static fc_status_e fc_poll_dispatch_single(fc_ctl_s *controller, const fc_sched_
     if (submit_result != NAND_RESULT_OK)
     {
         LOGW("fc: fc_nand_dispatch_submit failed for op=%hhu cmd_id=%hu cw_bitmap=0x%02lX plane_count=%hhu\r\n", cmd->config.operation, cmd_id, request.cw_bitmap, request.plane_count);
-        return fc_poll_dispatch_abort(controller, chain);
-    }
-
-    return FC_STATUS_OK; /* 只占用 LUN；完成由后续 fc_service() 推进。 */
-}
-
-/**
- * @brief 提交调度器选出的链式命令（逐条 encode + build → submit_chain）。
- *
- * @param controller FC 控制器
- * @param chain 调度器链（count>=2）。
- *
- * @return FC_STATUS_OK；FC_STATUS_IO_ERROR（任一步失败，整链已注 NAND_FAIL）。
- *
- * @note 整链先统一置 ACTIVE，再逐条 encode/build；全部构建完成后一次 submit_chain。
- * 任一步失败都把整链注 NAND_FAIL 并返回 IO_ERROR，不留下「前缀 ACTIVE、后缀 QUEUED」
- * 的半状态。使用者：FTL 的 cache read / cache program run（同一 (ch,ce,lun)）。
- */
-static fc_status_e fc_poll_dispatch_chain(fc_ctl_s *controller, const fc_sched_chain_s *chain)
-{
-    const BYTE             chain_count = chain->count;
-    fc_nand_dispatch_req_s reqs[FC_SCHEDULER_CHAIN_MAX];
-    BYTE                   i;
-
-    /* ── 1. 整链统一取得所有权：QUEUED → ACTIVE ──
-     * 链成员 ID 范围已在组链时（fc_poll_chain_length → fc_command_lookup）
-     * 校验；转移合法性由 setter 的转移表唯一判定，这里不重复断言。 */
-    for (i = 0U; i < chain_count; i++)
-    {
-        const fc_cmd_id_t cmd_id = chain->ids[i];
-
-        fc_pool_command_state_set(controller, cmd_id, FC_COMMAND_STATE_ACTIVE);
-    }
-
-    /* ── 2. 逐条 encode + 构建 request ── */
-    for (i = 0U; i < chain_count; i++)
-    {
-        const fc_cmd_id_t cmd_id = chain->ids[i];
-        fc_cmd_s         *cmd    = &controller->command_pool[cmd_id];
-        ASSERT(cmd->cmd_id == cmd_id);
-        const BOOL is_write = nand_operation_is_page_write(cmd->config.operation) == true;
-
-        if (is_write == true)
-        {
-            const fc_status_e encode_result = fc_data_path_encode(cmd_id);
-
-            if (encode_result != FC_STATUS_OK)
-            {
-                LOGW("fc: data path encode failed for cmd_id=%hu (chain %hhu/%hhu) status=%d\r\n", cmd_id, i, chain_count, encode_result);
-                return fc_poll_dispatch_abort(controller, chain);
-            }
-        }
-
-        const fc_status_e build_result = fc_dispatch_request_build(controller, cmd_id, &reqs[i]);
-        if (build_result != FC_STATUS_OK)
-        {
-            LOGW("fc: build request failed for cmd_id=%hu (chain %hhu/%hhu) status=%d\r\n", cmd_id, i, chain_count, build_result);
-            return fc_poll_dispatch_abort(controller, chain);
-        }
-    }
-
-    /* ── 3. 整链一次提交 ── */
-    const BYTE submit_result = fc_nand_dispatch_submit_chain(reqs, chain_count);
-
-    // 填充轮次已按 lun_free 预留整链槽位；NOT_READY 属不变量破坏，debug 停机。
-    ASSERT(submit_result != NAND_RESULT_NOT_READY);
-    if (submit_result != NAND_RESULT_OK)
-    {
-        LOGW("fc: fc_nand_dispatch_submit_chain failed for chain=%hhu status=0x%02hhX\r\n", chain_count, submit_result);
-        return fc_poll_dispatch_abort(controller, chain);
+        fc_poll_fail_command(controller, cmd_id);
+        return FC_STATUS_IO_ERROR;
     }
 
     return FC_STATUS_OK; /* 只占用 LUN；完成由后续 fc_service() 推进。 */
@@ -1262,29 +1253,32 @@ static BYTE fc_poll_chain_length(const fc_ctl_s *controller, const fc_sub_queue_
 }
 
 /**
- * @brief 单队列填充轮次：把能放下的命令（含链）提交进 NAND per-LUN FIFO。
+ * @brief 单队列填充轮次：把能放下的命令逐条提交进 NAND per-LUN FIFO。
  *
  * @param controller FC 控制器
  * @param queue      待扫描队列（HSQ 或 SQ）
  * @param owner      本队列的链归属标签（SQ/HSQ）；链锁准入用：某 LUN 上有未结束的链时，只放行链所在队列
  * @param suspended  本轮已挂起 LUN 表（HSQ/SQ 共享，见 fc_poll_fill）
+ * @param served     本轮已派发过命令的 LUN 表（HSQ/SQ 共享）：每 LUN 每轮只派发一条
  * @param dispatched 本轮是否提交过命令（出参）
  *
  * @return FC_STATUS_OK；FC_STATUS_IO_ERROR（提交失败，剩余命令留在队列）
  *
  * @note **按 LUN 保序**：need = 链长；fc_nand_dispatch_lun_free(lun) >= need 才取，
  * 否则该 LUN 本轮挂起（suspended），后续同 LUN 命令一律跳过。
+ * - **每 LUN 每轮一条（served）**：链的下一员要等下一轮再做 encode+submit。这样
+ * 引擎在上一员执行（DMA/编程）时，主循环完成下一员的软件编码，时间重叠。
  * - **链锁准入**：该 LUN 上有未结束的链（chain_owner != NONE）且链不归本队列 →
  * 本命令回推跳过。**只回推、不置 suspended**——置了会把链自己的续批一起锁死。
- * - **链锁更新**：一批下发后看批尾的 chain 位——MORE 继续占着该 LUN（转本队列），
- * END 解锁；下发失败（整链注 NAND_FAIL）也清锁，不留残锁。
+ * - **链锁更新**：看**本条命令**的 chain 位——MORE 继续占着该 LUN（转本队列），
+ * END 解锁；下发失败（本命令 + 链尾注 NAND_FAIL）也清锁，不留残锁。
  * - **一次扫描**：按进入时的队列快照数量扫描，扫完即止。
  * - **顺序保持**：取不走的命令 pop 后回推队尾——扫完整轮等价于一次旋转，
- * 未取出命令的相对顺序不变（同 LUN 的命令因 LUN 挂起必然一起回推，顺序不破）。
+ * 未取出命令的相对顺序不变（同 LUN 的命令因 LUN 挂起/served 必然一起回推，顺序不破）。
  * 链成员连续且逐个回推，链头永远排在成员之前，链序不破。
  * - 提交失败即中止本轮，剩余命令仍在队列里（未被取出），下轮重试。
  */
-static fc_status_e fc_poll_fill_queue(fc_ctl_s *controller, fc_sub_queue_s *queue, fc_chain_owner_e owner, BOOL suspended[CH_NUM][CE_NUM][LUN_NUM], BOOL *dispatched)
+static fc_status_e fc_poll_fill_queue(fc_ctl_s *controller, fc_sub_queue_s *queue, fc_chain_owner_e owner, BOOL suspended[CH_NUM][CE_NUM][LUN_NUM], BOOL served[CH_NUM][CE_NUM][LUN_NUM], BOOL *dispatched)
 {
     WORD total;
     WORD k;
@@ -1293,17 +1287,14 @@ static fc_status_e fc_poll_fill_queue(fc_ctl_s *controller, fc_sub_queue_s *queu
 
     for (k = 0U; k < total; k++)
     {
-        fc_cmd_id_t      id;
-        fc_cmd_s        *cmd;
-        fc_sched_chain_s chain;
-        fc_status_e      dispatch_status;
-        BYTE             ch;
-        BYTE             ce;
-        BYTE             lun;
-        BYTE             need;
-        BYTE             j;
+        fc_cmd_id_t id;
+        fc_cmd_s   *cmd;
+        BYTE        ch;
+        BYTE        ce;
+        BYTE        lun;
+        BYTE        need;
 
-        (void)fc_queue_submission_pop(queue, &id);
+        SSD_DISCARD(fc_queue_submission_pop(queue, &id));
         STATS_INC(s_stats_fc_fill.pops);
         cmd = fc_command_lookup(id);
 
@@ -1315,9 +1306,9 @@ static fc_status_e fc_poll_fill_queue(fc_ctl_s *controller, fc_sub_queue_s *queu
         // [ch][ce][lun] 直接索引，放行即栈越界写；且越界命令会因
         // fc_nand_dispatch_lun_free()==0 被永久回推（静默活锁），比当场停机更难定位。
         ASSERT((ch < CH_NUM) && (ce < CE_NUM) && (lun < LUN_NUM));
-        if (suspended[ch][ce][lun] == true)
+        if ((suspended[ch][ce][lun] == true) || (served[ch][ce][lun] == true))
         {
-            (void)fc_queue_submission_push(queue, id);
+            SSD_DISCARD(fc_queue_submission_push(queue, id));
             continue;
         }
         // 链锁准入：该 LUN 的填充权归另一条队列的未结束链 → 本命令回推跳过。
@@ -1332,55 +1323,57 @@ static fc_status_e fc_poll_fill_queue(fc_ctl_s *controller, fc_sub_queue_s *queu
         if ((chain_owner != FC_CHAIN_OWNER_NONE) && (chain_owner != owner))
         {
             STATS_INC(s_stats_fc_fill.defer_chain_locked);
-            (void)fc_queue_submission_push(queue, id);
+            SSD_DISCARD(fc_queue_submission_push(queue, id));
             continue;
         }
 
+        /* 整链长度（含刚弹出的链头）：用于 room 预留、就绪门失败结算。 */
         need = fc_poll_chain_length(controller, queue, id);
+
+        /* 数据就绪门（异步页拷贝流水）：PENDING ⇒ 本轮不 encode，命令留队首；
+         * 链还没开始时顺手占住 LUN，别让另一条队列插到链前面。 */
+        if (cmd->copy_state == (DWORD)FC_CMD_COPY_PENDING)
+        {
+            if (cmd->config.chain == FC_CHAIN_MORE)
+            {
+                controller->scheduler.chain_owner[ch][ce][lun] = owner;
+            }
+            suspended[ch][ce][lun] = true;
+            SSD_DISCARD(fc_queue_submission_push(queue, id));
+            continue;
+        }
+
+        /* 拷贝失败 = 派发失败：本命令 + 链尾注 NAND_FAIL，清锁。 */
+        if (cmd->copy_state == (DWORD)FC_CMD_COPY_ERROR)
+        {
+            fc_pool_command_state_set(controller, id, FC_COMMAND_STATE_ACTIVE);
+            fc_poll_fail_command(controller, id);
+            fc_poll_chain_fail_tail(controller, queue, need);
+            controller->scheduler.chain_owner[ch][ce][lun] = FC_CHAIN_OWNER_NONE;
+            return FC_STATUS_IO_ERROR;
+        }
+
         if (fc_nand_dispatch_lun_free(ch, ce, lun) < need)
         {
             // 剩余槽放不下整条链：本轮挂起该 LUN，链头回推（成员后续轮次一并回推）
             suspended[ch][ce][lun] = true;
-            (void)fc_queue_submission_push(queue, id);
+            SSD_DISCARD(fc_queue_submission_push(queue, id));
             continue;
         }
 
-        chain.count   = need;
-        chain.ids[0U] = id;
-        for (j = 1U; j < need; j++)
+        if (fc_poll_dispatch_single(controller, id) != FC_STATUS_OK)
         {
-            (void)fc_queue_submission_pop(queue, &chain.ids[j]);
-            STATS_INC(s_stats_fc_fill.pops);
-        }
-        k = (k + need - 1U); /* 跳过已取出的链成员 */
-
-        // 单命令走 single，链走 chain——按 need 分流（不写成条件里的三目，
-        // 两个分支都是带副作用的提交，塞进 if 里读不出"做了什么事"）
-        if (need == 1U)
-        {
-            dispatch_status = fc_poll_dispatch_single(controller, &chain);
-        }
-        else
-        {
-            dispatch_status = fc_poll_dispatch_chain(controller, &chain);
-        }
-
-        if (dispatch_status != FC_STATUS_OK)
-        {
-            // 下发失败 = fc_poll_dispatch_chain 已把整链注 NAND_FAIL（构建失败或 submit
-            // 失败都如此），这条链已经死了、不会再续批 ⇒ 必须清锁。不清的话该 LUN 会
-            // 一直只认本队列，而那条链又不存在了，等于把 LUN 永久锁死。
+            // 本命令已由 dispatch 注 NAND_FAIL；本链剩余成员还必须一起结算，
+            // 否则 FTL 永远等不到它们的完成。链已经死了 ⇒ 清锁，不留残锁。
+            fc_poll_chain_fail_tail(controller, queue, need);
             controller->scheduler.chain_owner[ch][ce][lun] = FC_CHAIN_OWNER_NONE;
             return FC_STATUS_IO_ERROR;
         }
-        // 链锁更新：看**批尾**（chain.ids[need-1]，本批最后一条）的 chain 位——
-        // MORE ⇒ 这条链还没完，该 LUN 的填充权继续归本队列（下一批仍从这条队列取）；
-        // END  ⇒ 链在此收尾，解锁，另一条队列可以喂这个 LUN 了。
-        // 单命令（need == 1）批尾恒 END ⇒ 恒写 NONE，即生产路径只是多一次无副作用的写。
-        const fc_cmd_id_t tail_id = chain.ids[need - 1U];
-        const fc_cmd_s   *tail    = &controller->command_pool[tail_id];
 
-        controller->scheduler.chain_owner[ch][ce][lun] = (tail->config.chain == FC_CHAIN_MORE) ? owner : FC_CHAIN_OWNER_NONE;
+        // 链锁更新：看本条命令自己的 chain 位——MORE ⇒ 这条链还没完，该 LUN 的
+        // 填充权继续归本队列；END ⇒ 链在此收尾，解锁，另一条队列可以喂这个 LUN。
+        controller->scheduler.chain_owner[ch][ce][lun] = (cmd->config.chain == FC_CHAIN_MORE) ? owner : FC_CHAIN_OWNER_NONE;
+        served[ch][ce][lun]                            = true;
         *dispatched                                    = true;
     }
 
@@ -1410,17 +1403,20 @@ static fc_status_e fc_poll_fill(fc_ctl_s *controller)
 {
     fc_sched_s *scheduler = &controller->scheduler;
     BOOL        suspended[CH_NUM][CE_NUM][LUN_NUM];
+    BOOL        served[CH_NUM][CE_NUM][LUN_NUM];
     BOOL        dispatched = false;
 
     memset(suspended, 0, sizeof(suspended));
+    memset(served, 0, sizeof(served));
     STATS_INC(s_stats_fc_fill.rounds);
 
-    /* ── HSQ 优先：先扫 HSQ，再扫 SQ；同一套扫描逻辑，共享同一张 suspended 表 ── */
-    if (fc_poll_fill_queue(controller, scheduler->hsq, FC_CHAIN_OWNER_HSQ, suspended, &dispatched) != FC_STATUS_OK)
+    /* ── HSQ 优先：先扫 HSQ，再扫 SQ；同一套扫描逻辑，共享 suspended / served 表 ──
+     * served 让每个 LUN 每轮只派发一条：链的下一员要等下一轮再编码。 */
+    if (fc_poll_fill_queue(controller, scheduler->hsq, FC_CHAIN_OWNER_HSQ, suspended, served, &dispatched) != FC_STATUS_OK)
     {
         return FC_STATUS_IO_ERROR;
     }
-    if (fc_poll_fill_queue(controller, scheduler->sq, FC_CHAIN_OWNER_SQ, suspended, &dispatched) != FC_STATUS_OK)
+    if (fc_poll_fill_queue(controller, scheduler->sq, FC_CHAIN_OWNER_SQ, suspended, served, &dispatched) != FC_STATUS_OK)
     {
         return FC_STATUS_IO_ERROR;
     }
@@ -1511,6 +1507,7 @@ SSD_CODE_FAST void fc_init(void)
     memset(&s_stats_fc_submit, 0, sizeof(s_stats_fc_submit));
     memset(&s_stats_fc_fill, 0, sizeof(s_stats_fc_fill));
     memset(&s_stats_fc_poll, 0, sizeof(s_stats_fc_poll));
+    memset(&s_stats_fc_read, 0, sizeof(s_stats_fc_read));
 #endif
     fc_pool_init(controller);
 
@@ -1558,9 +1555,11 @@ SSD_CODE_FAST void fc_init(void)
 
     /* ── ⑥ 统计注册（值在 s_*_stats；CLI `stats` 只读）── */
 #if SSD_STATS_ENABLE
-    (void)stats_register("fc.submit", STATS_INST_NONE, &s_stats_fc_submit, s_stats_fc_submit_names, STATS_ENTRY_COUNT(s_stats_fc_submit_names));
-    (void)stats_register("fc.fill", STATS_INST_NONE, &s_stats_fc_fill, s_stats_fc_fill_names, STATS_ENTRY_COUNT(s_stats_fc_fill_names));
-    (void)stats_register("fc.poll", STATS_INST_NONE, &s_stats_fc_poll, s_stats_fc_poll_names, STATS_ENTRY_COUNT(s_stats_fc_poll_names));
+    stats_register("fc.submit", STATS_INST_NONE, &s_stats_fc_submit, s_stats_fc_submit_names, STATS_ENTRY_COUNT(s_stats_fc_submit_names));
+    stats_register("fc.fill", STATS_INST_NONE, &s_stats_fc_fill, s_stats_fc_fill_names, STATS_ENTRY_COUNT(s_stats_fc_fill_names));
+    stats_register("fc.poll", STATS_INST_NONE, &s_stats_fc_poll, s_stats_fc_poll_names, STATS_ENTRY_COUNT(s_stats_fc_poll_names));
+    stats_register("fc.read", STATS_INST_NONE, &s_stats_fc_read, s_stats_fc_read_names, STATS_ENTRY_COUNT(s_stats_fc_read_names));
+    stats_register_hist("fc.read", STATS_INST_NONE, &s_stats_fc_read, s_stats_fc_read_hist_names, STATS_ENTRY_COUNT(s_stats_fc_read_hist_names));
 #endif
 }
 
@@ -1914,9 +1913,9 @@ void fc_debug_state_get(fc_debug_state_s *out)
         const fc_cmd_s *cmd = fc_command_lookup(sq_id);
 
         out->sq_head_id    = sq_id;
-        out->sq_head_state = (BYTE)g_fc_controller.command_state[sq_id];
+        out->sq_head_state = g_fc_controller.command_state[sq_id];
         out->sq_head_chain = (WORD)cmd->config.chain;
-        out->sq_head_op    = (BYTE)cmd->config.operation;
+        out->sq_head_op    = cmd->config.operation;
     }
 
     const fc_cmd_id_t hsq_id = fc_queue_submission_peek(&g_fc_controller.hsq, 0U);
@@ -1927,7 +1926,7 @@ void fc_debug_state_get(fc_debug_state_s *out)
 
         out->hsq_head_id    = hsq_id;
         out->hsq_head_chain = (WORD)cmd->config.chain;
-        out->hsq_head_op    = (BYTE)cmd->config.operation;
+        out->hsq_head_op    = cmd->config.operation;
     }
 }
 
@@ -1997,11 +1996,10 @@ void fc_resource_stats_get(fc_resource_stats_s *stats)
  */
 void fc_boot_report(void)
 {
-    const char *data_path = "PIO"; /* FMC NAND 无 DMA 请求线，数据面固定 PIO */
-
     LOGI("[FC  ] cmd=%u desc=%u buf=%u sq=%u hsq=%u cq=%u\r\n", FC_COMMAND_POOL_DEPTH, FC_DESCRIPTOR_POOL_DEPTH, FC_BUFFER_POOL_DEPTH, FC_SQ_DEPTH, FC_HSQ_DEPTH, FC_CQ_DEPTH);
     LOGI("[FC  ] topology ch=%u ce=%u lun=%d plane=%d raid=%s\r\n", CH_NUM, CE_NUM, LUN_NUM, PLANE_NUM, (CONFIG_FC_RAID != 0U) ? "on" : "off");
-    LOGI("[FC  ] data path=%s ecc=%s random=%s\r\n", data_path, fc_ecc_algo_name(), fc_random_algo_name());
+    /* 这里只表示 ECC/加扰在软件里做；NAND PIO/MDMA 由 [NAND] data path 行报告。 */
+    LOGI("[FC  ] data path=sw ecc=%s random=%s\r\n", fc_ecc_algo_name(), fc_random_algo_name());
 }
 
 void fc_boot_arm(void)

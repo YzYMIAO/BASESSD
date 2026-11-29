@@ -23,6 +23,7 @@
 
 #include "assertion.h"
 #include "bbt.h"
+#include "bit_ops.h"
 #include "checkpoint.h"
 #include "field_mask.h"
 #include "ftl.h"
@@ -51,7 +52,7 @@ _Static_assert(FTL_SCHED_PRIO_BG_BASE + FTL_BG_JOB_NUM == FTL_SCHED_PRIO_L2P_FLU
 #define BG_ROUND_HARD_LIMIT_US (4000U)
 
 /* 档位预设：只列 budget 任务位（1U << job）；must-run 不看掩码。 */
-#define BG_BUDGETED_ALL ((1U << FTL_BG_JOB_L2P_FLUSH) | (1U << FTL_BG_JOB_JOURNAL_FLUSH) | (1U << FTL_BG_JOB_BBT) | (1U << FTL_BG_JOB_CP_TRIGGER))
+#define BG_BUDGETED_ALL ((BIT(FTL_BG_JOB_L2P_FLUSH)) | (BIT(FTL_BG_JOB_JOURNAL_FLUSH)) | (BIT(FTL_BG_JOB_BBT)) | (BIT(FTL_BG_JOB_CP_TRIGGER)))
 
 /* 统计表生成宏（表体在文件级变量区展开） */
 #if SSD_STATS_ENABLE
@@ -106,9 +107,9 @@ _Static_assert((sizeof(s_bg_tasks) / sizeof(s_bg_tasks[0])) == FTL_BG_JOB_NUM, "
 /* 档位 → 每个 token interval 的 credit 配额；IDLE/NORMAL 放行全部预算任务，
  * BUSY 只放行 L2P 写回（must-run 不看掩码）。 */
 static const bg_level_cfg_s s_bg_level_cfg[BG_LEVEL_NUM] = {
-    [BG_LEVEL_IDLE]   = {.grant_units = 4U,              .task_mask = BG_BUDGETED_ALL},
-    [BG_LEVEL_NORMAL] = {.grant_units = 4U,              .task_mask = BG_BUDGETED_ALL},
-    [BG_LEVEL_BUSY]   = {.grant_units = 1U, .task_mask = (1U << FTL_BG_JOB_L2P_FLUSH)},
+    [BG_LEVEL_IDLE]   = {.grant_units = 4U,             .task_mask = BG_BUDGETED_ALL},
+    [BG_LEVEL_NORMAL] = {.grant_units = 4U,             .task_mask = BG_BUDGETED_ALL},
+    [BG_LEVEL_BUSY]   = {.grant_units = 1U, .task_mask = (BIT(FTL_BG_JOB_L2P_FLUSH))},
 };
 
 /* ── corrupt ── */
@@ -404,7 +405,7 @@ static void sched_bg_submit(ftl_ctx_s *ftl)
         {
             continue;
         }
-        if ((sched->bg.cfg->task_mask & (1U << job)) == 0U)
+        if ((sched->bg.cfg->task_mask & BIT(job)) == 0U)
         {
             continue; /* 本档位不跑该任务 */
         }
@@ -1121,7 +1122,7 @@ void ftl_sched_stats_register(ftl_sched_s *sched, BYTE inst)
 {
     ASSERT(sched != NULL);
 
-    (void)stats_register("ftl.sched", inst, &sched->stats, s_stats_sched_names, STATS_ENTRY_COUNT(s_stats_sched_names));
+    stats_register("ftl.sched", inst, &sched->stats, s_stats_sched_names, STATS_ENTRY_COUNT(s_stats_sched_names));
 }
 #endif
 

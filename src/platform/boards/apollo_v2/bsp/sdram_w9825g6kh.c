@@ -8,6 +8,7 @@
 
 #include "common.h"
 #include "delay.h"
+#include "ssd_types.h"
 #include "sys_port.h"
 
 SDRAM_HandleTypeDef g_sdram_handle; /* SDRAM 句柄 */
@@ -112,7 +113,7 @@ void HAL_SDRAM_MspInit(SDRAM_HandleTypeDef *hsdram)
 {
     GPIO_InitTypeDef gpio_init_struct;
 
-    (void)hsdram;
+    SSD_DISCARD(hsdram);
 
     __HAL_RCC_FMC_CLK_ENABLE();   /* 使能FMC时钟 */
     __HAL_RCC_GPIOC_CLK_ENABLE(); /* 使能GPIOC时钟 */

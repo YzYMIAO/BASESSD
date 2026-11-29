@@ -23,27 +23,31 @@ BUILD_TYPE ?= debug
 
 # ----------------------------------------------------------------------------
 # 1.5 单元测试范围选择（仅 `make tests` 有意义）
-#   UT=（空）  全部：FC-NAND 三级 + FTL pure/media + HIL + 两条 speed
+#   UT=（空）  FC-NAND 三级 + FTL pure/media + HIL + 两条 speed（platform 默认不编）
 #   UT=FC      FC-NAND 三级 + /speed/fc_nand_rw（破坏性）
 #   UT=FTL     FTL pure + media + /speed/ftl_rw（真 NAND，破坏性）
 #   UT=HIL     仅 HIL 板端（/hil/；真 NAND/FTL，破坏性，不含 speed）
+#   UT=PLATFORM 仅平台层（/platform/dma/；真 NAND 页数据 MDMA 验证，破坏性）
 # 每种取值编入**不同的测试源集合**，并落到**不同的对象目录**（见 config.mk 的 OBJ_DIR）
 # ⇒ 切换 UT 无需 make clean，也不会复用带不同 -D 的陈旧对象（否则 ut_main.o 会引用
 #   未编入的套件数组 ⇒ 链接期 undefined symbol）。
 # ----------------------------------------------------------------------------
 UT ?=
 ifeq ($(UT),)
-    UT_FC_ENABLE  := 1
-    UT_FTL_ENABLE := 1
-    UT_HIL_ENABLE := 1
+    UT_FC_ENABLE       := 1
+    UT_FTL_ENABLE      := 1
+    UT_HIL_ENABLE      := 1
+    # platform 默认不编；需要时显式 `make tests UT=PLATFORM`。
 else ifeq ($(UT),FC)
     UT_FC_ENABLE  := 1
 else ifeq ($(UT),FTL)
     UT_FTL_ENABLE := 1
 else ifeq ($(UT),HIL)
     UT_HIL_ENABLE := 1
+else ifeq ($(UT),PLATFORM)
+    UT_PLATFORM_ENABLE := 1
 else
-    $(error Invalid UT=$(UT), valid values: (empty), FC, FTL, HIL)
+    $(error Invalid UT=$(UT), valid values: (empty), FC, FTL, HIL, PLATFORM)
 endif
 
 # ----------------------------------------------------------------------------
@@ -119,7 +123,7 @@ $(info ========================================)
 $(info Collected $(words $(ALL_SRCS)) source files)
 $(info Collected $(words $(ALL_INCS)) include paths)
 ifeq ($(FC_NAND_TEST_ENABLE),1)
-$(info UT scope: $(if $(UT),$(UT),ALL)  [FC suites: $(if $(UT_FC_ENABLE),on,off) / FTL suites: $(if $(UT_FTL_ENABLE),on,off)])
+$(info UT scope: $(if $(UT),$(UT),ALL)  [FC suites: $(if $(UT_FC_ENABLE),on,off) / FTL suites: $(if $(UT_FTL_ENABLE),on,off) / platform suites: $(if $(UT_PLATFORM_ENABLE),on,off)])
 endif
 $(info ========================================)
 endif

@@ -262,7 +262,9 @@ typedef struct ALC_BST_ERASE_STATISTICS_S
  */
 static inline BOOL super_block_has_plane(const super_block_s *sb, BYTE plane)
 {
-    return (sb->plane_blocks[plane] != FTL_BLOCK_NO_PLANE);
+    const BOOL has_plane = (sb->plane_blocks[plane] != FTL_BLOCK_NO_PLANE);
+
+    return has_plane;
 }
 
 /**

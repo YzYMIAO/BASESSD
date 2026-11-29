@@ -23,6 +23,7 @@
 
 #include "allocator.h"
 #include "assertion.h"
+#include "bit_ops.h"
 #include "metadata.h" /* BBT_BLOCK / BBT_POOL_BLOCKS / BBT_MAX_BLOCKS / BBT_BITMAP_SIZE */
 
 #include <stddef.h>
@@ -90,7 +91,7 @@ static inline void bbt_set_bad(BYTE *bad_map, WORD block)
 {
     if ((bad_map != NULL) && (block < BBT_MAX_BLOCKS))
     {
-        bad_map[block >> 3] |= (1U << (block & 7U));
+        bad_map[block >> 3] |= BIT(block & 7U);
     }
 }
 

@@ -25,6 +25,8 @@
 
 #include "assertion.h"
 #include "bbt.h" /* bbt_mark_bad（环形块持续擦除失败） */
+#include "bit_ops.h"
+#include "ssd_types.h"
 #if defined(FC_NAND_TEST_ENABLE)
 #    include "fault_inject.h" /* 测试镜像专属注入点；生产构建整段裁掉（宏隔离） */
 #endif
@@ -87,7 +89,7 @@ static BYTE s_scan_page[JRN_PAGE_SIZE];
 static BOOL               jrn_freeze(l2p_jrn_s *journal);
 static BOOL               jrn_ring_block_is_bad(const l2p_jrn_s *journal, BYTE b);
 static SSD_CODE_FAST WORD jrn_ring_scan(const l2p_jrn_s *journal, DWORD cp_sequence, jrn_page_ref_s *out_pages, WORD capacity, WORD *out_count, jrn_page_ref_s *out_latest);
-static SSD_CODE_FAST void jrn_replay_note_fail(jrn_replay_ctx_s *c, BYTE reason, DWORD pba);
+static SSD_CODE_FAST void jrn_replay_note_fail(jrn_replay_ctx_s *c, jrn_replay_fail_e reason, DWORD pba);
 
 /* ── checkpoint ── */
 
@@ -167,7 +169,9 @@ BYTE jrn_watermark_get(const l2p_jrn_s *journal)
     const DWORD used_units       = ((journal->handle.state.current_block * PAGES_PER_BLOCK + journal->handle.state.current_page) * entries_per_page) + journal->handle.state.current_entry;
     const DWORD percent          = ((used_units * 100U) / (total_pages * entries_per_page));
 
-    return (percent > 100U) ? (BYTE)100U : (BYTE)percent;
+    const DWORD capped = (percent > 100U) ? 100U : percent;
+
+    return capped;
 }
 
 /**
@@ -283,7 +287,7 @@ BOOL jrn_append(l2p_jrn_s *journal, DWORD lba, DWORD old_pba, DWORD new_pba)
         // 本条已写入页缓冲；freeze 失败（在飞/待擦/池空）时后续 append 走上面的
         // 页满守卫丢弃并 LOGE，整页由 jrn_handle 后续轮刷出。
         // 需要保证不丢条目的调用者应先 jrn_reserve。
-        (void)jrn_freeze(journal);
+        SSD_DISCARD(jrn_freeze(journal));
     }
 
     return true;
@@ -321,7 +325,7 @@ BOOL jrn_append_seq(l2p_jrn_s *journal, DWORD lba, DWORD new_pba)
 
     if (journal->handle.state.current_entry >= JRN_SEG_ENTRIES_PER_PAGE)
     {
-        (void)jrn_freeze(journal);
+        SSD_DISCARD(jrn_freeze(journal));
         return false;
     }
 
@@ -333,7 +337,7 @@ BOOL jrn_append_seq(l2p_jrn_s *journal, DWORD lba, DWORD new_pba)
 
     if (journal->handle.state.current_entry >= JRN_SEG_ENTRIES_PER_PAGE)
     {
-        (void)jrn_freeze(journal);
+        SSD_DISCARD(jrn_freeze(journal));
     }
 
     return true;
@@ -451,13 +455,13 @@ static void jrn_erase_note_fail(l2p_jrn_s *journal, BYTE block)
 
     LOGE(LOG_TAG_JRN "ring block %hhu erase failed x%hhu — mark BAD\r\n", block, journal->handle.state.erase_fail_count);
 
-    journal->handle.state.bad_mask |= (1U << block);
+    journal->handle.state.bad_mask |= BIT(block);
 
     for (BYTE p = 0U; p < PLANE_NUM; p++)
     {
         const WORD gblock = ftl_gblock(p, journal->blocks[block]);
 
-        (void)bbt_mark_bad(journal->alloc, gblock);
+        SSD_DISCARD(bbt_mark_bad(journal->alloc, gblock));
     }
     journal->handle.state.erase_fail_count = 0U;
     journal->handle.state.erase_fail_block = JRN_BLOCK_NONE;
@@ -641,7 +645,7 @@ jrn_truncate_step_e jrn_truncate_plan(l2p_jrn_s *journal, DWORD up_to_sequence, 
     // ⚠ CP 的快照点在**起点**（见 checkpoint.c 的掉电安全论证），故水位判据容易不满足
     // ——即更少预擦。这是安全方向的取舍：预擦只是磨损优化，跳过它只是让
     // jrn_handle 在换块时自己异步擦（每块每圈仍只擦一次）。
-    if ((journal->handle.state.sequence_counter == 0U) || (!jrn_seq_ge(up_to_sequence, (DWORD)(journal->handle.state.sequence_counter - 1U))))
+    if ((journal->handle.state.sequence_counter == 0U) || (!jrn_seq_ge(up_to_sequence, (journal->handle.state.sequence_counter - 1U))))
     {
         return JRN_TRUNC_NO_TRUNCATE;
     }
@@ -720,7 +724,7 @@ BOOL jrn_reserve(l2p_jrn_s *journal, WORD entries)
 
     if (journal->handle.state.page_kind != JRN_PAGE_LBA)
     {
-        (void)jrn_freeze(journal);
+        SSD_DISCARD(jrn_freeze(journal));
         return false;
     }
 
@@ -743,7 +747,9 @@ BOOL jrn_reserve(l2p_jrn_s *journal, WORD entries)
         return false;
     }
 
-    return ((DWORD)journal->handle.state.current_entry + entries) < JRN_ENTRIES_PER_PAGE;
+    const BOOL fits = ((DWORD)journal->handle.state.current_entry + entries) < JRN_ENTRIES_PER_PAGE;
+
+    return fits;
 }
 
 /* ── page ── */
@@ -828,7 +834,7 @@ static SSD_CODE_FAST DWORD jrn_page_replay_apply(l2p_jrn_s *journal, l2p_cache_s
                 if (l2p_read_sync(cache, entry_lba, &entry_old_pba) != FTL_OK)
                 {
                     block_ctx->ok = false;
-                    jrn_replay_note_fail(block_ctx, (BYTE)JRN_REPLAY_FAIL_L2P_READ, entry_new_pba);
+                    jrn_replay_note_fail(block_ctx, JRN_REPLAY_FAIL_L2P_READ, entry_new_pba);
                     entry_old_pba = NAND_PBA_INVALID;
                 }
             }
@@ -876,7 +882,7 @@ static SSD_CODE_FAST DWORD jrn_page_replay_apply(l2p_jrn_s *journal, l2p_cache_s
                 if (block_ctx != NULL)
                 {
                     block_ctx->ok = false;
-                    jrn_replay_note_fail(block_ctx, (BYTE)JRN_REPLAY_FAIL_L2P_WRITE, entry_new_pba);
+                    jrn_replay_note_fail(block_ctx, JRN_REPLAY_FAIL_L2P_WRITE, entry_new_pba);
                 }
             }
         }
@@ -901,13 +907,13 @@ static SSD_CODE_FAST DWORD jrn_page_replay_apply(l2p_jrn_s *journal, l2p_cache_s
                         if (ok_one == false)
                         {
                             block_ctx->ok = false;
-                            jrn_replay_note_fail(block_ctx, (BYTE)JRN_REPLAY_FAIL_VALID_ADD, new_pba);
+                            jrn_replay_note_fail(block_ctx, JRN_REPLAY_FAIL_VALID_ADD, new_pba);
                         }
                     }
                     else
                     {
                         block_ctx->ok = false;
-                        jrn_replay_note_fail(block_ctx, (BYTE)JRN_REPLAY_FAIL_MATERIALIZE, new_pba);
+                        jrn_replay_note_fail(block_ctx, JRN_REPLAY_FAIL_MATERIALIZE, new_pba);
                     }
                 }
                 if (old_pba != NAND_PBA_INVALID)
@@ -921,7 +927,7 @@ static SSD_CODE_FAST DWORD jrn_page_replay_apply(l2p_jrn_s *journal, l2p_cache_s
                     if (ok_one == false)
                     {
                         block_ctx->ok = false;
-                        jrn_replay_note_fail(block_ctx, (BYTE)JRN_REPLAY_FAIL_VALID_SUB, old_pba);
+                        jrn_replay_note_fail(block_ctx, JRN_REPLAY_FAIL_VALID_SUB, old_pba);
                     }
                 }
             }
@@ -978,7 +984,7 @@ SSD_CODE_FAST void jrn_resume(l2p_jrn_s *journal, const jrn_page_ref_s *latest, 
         // `hdr_page_seq = sequence_counter − current_entry` 反推）。若只 +1，序号会
         // 退回本页内部 ⇒ 下一页的 page_seq 落进本页的序号区间，回放过滤
         // `page_seq + entry_count > cp_sequence` 会把已进 L2P 的页**重复回放**。
-        if (jrn_seq_after((DWORD)(latest->page_seq + latest->entry_count), next))
+        if (jrn_seq_after((latest->page_seq + latest->entry_count), next))
         {
             next = latest->page_seq + latest->entry_count;
         }
@@ -1105,7 +1111,7 @@ SSD_CODE_FAST void jrn_resume(l2p_jrn_s *journal, const jrn_page_ref_s *latest, 
  */
 static BOOL jrn_ring_block_is_bad(const l2p_jrn_s *journal, BYTE b)
 {
-    if ((journal->handle.state.bad_mask & (1U << b)) != 0U)
+    if (bit_mask_any(journal->handle.state.bad_mask, BIT(b)))
     {
         return true;
     }
@@ -1203,7 +1209,7 @@ static SSD_CODE_FAST WORD jrn_ring_scan(const l2p_jrn_s *journal, DWORD cp_seque
             memcpy(&page_seq, page_data + 4, sizeof(page_seq));
             memcpy(&entry_count, page_data + 8, sizeof(entry_count));
 
-            const WORD page_capacity = (kind == JRN_PAGE_SEG) ? (WORD)JRN_SEG_ENTRIES_PER_PAGE : (WORD)JRN_ENTRIES_PER_PAGE;
+            const WORD page_capacity = (kind == JRN_PAGE_SEG) ? JRN_SEG_ENTRIES_PER_PAGE : JRN_ENTRIES_PER_PAGE;
 
             if ((entry_count == 0U) || (entry_count > page_capacity))
             {
@@ -1216,7 +1222,7 @@ static SSD_CODE_FAST WORD jrn_ring_scan(const l2p_jrn_s *journal, DWORD cp_seque
             // 顺序页的隐式 LBA 区间必须整体落在 L2P 键空间内。base_lba 来自介质
             // （不可信输入，H29）：不校验的话 base 接近 UINT32_MAX 时 base+k 回绕成
             // 一个小合法 LBA，回放会把映射写到错误的 LBA（H31 越界判据的同类）。
-            if ((kind == JRN_PAGE_SEG) && (((QWORD)base_lba + entry_count) > (QWORD)L2P_GLOBAL_LBA_MAX))
+            if ((kind == JRN_PAGE_SEG) && ((base_lba > L2P_GLOBAL_LBA_MAX) || (entry_count > (L2P_GLOBAL_LBA_MAX - base_lba))))
             {
                 continue;
             }
@@ -1234,7 +1240,7 @@ static SSD_CODE_FAST WORD jrn_ring_scan(const l2p_jrn_s *journal, DWORD cp_seque
             }
 
             // 需回放页：本页**最后一条**的序号已过水位 ⇒ 页内至少一条没进 L2P 表
-            if ((out_pages != NULL) && (count < capacity) && jrn_seq_after((DWORD)(page_seq + entry_count), cp_sequence))
+            if ((out_pages != NULL) && (count < capacity) && jrn_seq_after((page_seq + entry_count), cp_sequence))
             {
                 out_pages[count].page_seq    = page_seq;
                 out_pages[count].base_lba    = base_lba;
@@ -1318,7 +1324,9 @@ WORD jrn_seq_room(const l2p_jrn_s *journal)
         return 0U;
     }
 
-    return (WORD)(JRN_SEG_ENTRIES_PER_PAGE - journal->handle.state.current_entry);
+    const WORD room = (WORD)(JRN_SEG_ENTRIES_PER_PAGE - journal->handle.state.current_entry);
+
+    return room;
 }
 
 /**
@@ -1343,10 +1351,15 @@ BOOL jrn_seq_reserve(l2p_jrn_s *journal, WORD entries)
 
     if (journal->handle.state.page_kind == JRN_PAGE_SEG)
     {
-        return (((DWORD)journal->handle.state.current_entry + entries) < JRN_SEG_ENTRIES_PER_PAGE);
+        const BOOL fits = (((DWORD)journal->handle.state.current_entry + entries) < JRN_SEG_ENTRIES_PER_PAGE);
+
+        return fits;
     }
 
-    return (journal->handle.state.current_entry == 0U); /* 空普通页可转顺序页；非空 ⇒ 本窗口必须 END */
+    /* 空普通页可转顺序页；非空 ⇒ 本窗口必须 END */
+    const BOOL empty_normal = (journal->handle.state.current_entry == 0U);
+
+    return empty_normal;
 }
 
 /**
@@ -1372,7 +1385,7 @@ BOOL jrn_seq_is_ready(l2p_jrn_s *journal, DWORD lba, WORD entries)
         return false;
     }
 
-    const DWORD capacity = (journal->handle.state.page_kind == JRN_PAGE_SEG) ? (DWORD)JRN_SEG_ENTRIES_PER_PAGE : (DWORD)JRN_ENTRIES_PER_PAGE;
+    const DWORD capacity = (journal->handle.state.page_kind == JRN_PAGE_SEG) ? JRN_SEG_ENTRIES_PER_PAGE : JRN_ENTRIES_PER_PAGE;
 
     if (journal->handle.state.page_kind == JRN_PAGE_SEG)
     {
@@ -1380,14 +1393,14 @@ BOOL jrn_seq_is_ready(l2p_jrn_s *journal, DWORD lba, WORD entries)
         // 坐标断裂时刷页换页 —— 调用者待入账后重试会落到一张新页（基准重新落定）。
         if ((journal->handle.state.current_entry != 0U) && (lba != (journal->handle.state.page_base + journal->handle.state.current_entry)))
         {
-            (void)jrn_freeze(journal);
+            SSD_DISCARD(jrn_freeze(journal));
             return false;
         }
         if (((DWORD)journal->handle.state.current_entry + entries) < capacity)
         {
             return true;
         }
-        (void)jrn_freeze(journal);
+        SSD_DISCARD(jrn_freeze(journal));
         return false;
     }
 
@@ -1397,7 +1410,7 @@ BOOL jrn_seq_is_ready(l2p_jrn_s *journal, DWORD lba, WORD entries)
     }
 
     // 普通页上有未落盘条目：不能隐式编码，先刷出（调用者下轮重试）。
-    (void)jrn_freeze(journal);
+    SSD_DISCARD(jrn_freeze(journal));
     return false;
 }
 
@@ -1418,10 +1431,10 @@ BOOL jrn_seq_is_ready(l2p_jrn_s *journal, DWORD lba, WORD entries)
  * @param block_ctx   块元数据增量端口（可为 NULL = 不记账）
  * @return 成功写入 L2P 的条目数（读失败页 = 0）
  */
-static SSD_CODE_FAST void jrn_replay_note_fail(jrn_replay_ctx_s *c, BYTE reason, DWORD pba)
+static SSD_CODE_FAST void jrn_replay_note_fail(jrn_replay_ctx_s *c, jrn_replay_fail_e reason, DWORD pba)
 {
     // 只记**首次**：后续失败是首条的连带结果，记多了反而看不出起点。
-    if ((c != NULL) && (c->fail_reason == (BYTE)JRN_REPLAY_FAIL_NONE))
+    if ((c != NULL) && (c->fail_reason == JRN_REPLAY_FAIL_NONE))
     {
         c->fail_reason = reason;
         c->fail_pba    = pba;
@@ -1742,7 +1755,7 @@ void jrn_handle(l2p_jrn_s *journal, const jrn_trigger_e *trigger)
 
     if (journal->handle.job.need_erase)
     {
-        (void)jrn_erase_start(journal);
+        SSD_DISCARD(jrn_erase_start(journal));
 
         return;
     }
@@ -1752,7 +1765,7 @@ void jrn_handle(l2p_jrn_s *journal, const jrn_trigger_e *trigger)
         return; /* ERASE_ONLY 不起页写；无待写数据也到此为止 */
     }
 
-    (void)jrn_freeze(journal);
+    SSD_DISCARD(jrn_freeze(journal));
 }
 
 /* ── callback ── */
@@ -1771,7 +1784,7 @@ void ftl_journal_op_callback(ftl_ctx_s *ftl, const fc_cmd_status_s *completion, 
 {
     l2p_jrn_s *journal = (l2p_jrn_s *)ctx;
 
-    (void)ftl; /* 实例无关：ctx 就是本实例的 journal */
+    SSD_DISCARD(ftl); /* 实例无关：ctx 就是本实例的 journal */
 
     fc_cmd_s *cmd = fc_command_lookup(completion->cmd_id);
 

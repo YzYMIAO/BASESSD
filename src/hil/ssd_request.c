@@ -33,7 +33,8 @@ typedef struct HIL_REQUEST_STATISTICS_S
     DWORD        cmd_trim;
     DWORD        timeout;
     DWORD        bad_status;
-    stats_hist_s cmd_us; /* host 命令提交 → 完成 */
+    stats_hist_s cmd_us;     /* host 命令提交 → 完成 */
+    stats_hist_s rd_page_us; /* 读 subop 提交 → 数据就位（流式读） */
 } hil_request_stats_s;
 
 static hil_request_stats_s s_stats_hil;
@@ -55,12 +56,15 @@ static const stats_name_s s_stats_hil_names[] = {
 HIL_STATS_LIST(HIL_STATS_CHECK)
 #    undef HIL_STATS_CHECK
 
-#    define HIL_STATS_HIST_LIST(X)     X(cmd_us)
+#    define HIL_STATS_HIST_LIST(X) \
+        X(cmd_us)                  \
+        X(rd_page_us)
 #    define HIL_STATS_HIST_NAME(field) {STATS_NAME_STR(field), STATS_OFFSET(hil_request_stats_s, field)},
 static const stats_hist_name_s s_stats_hil_hist_names[] = {
     HIL_STATS_HIST_LIST(HIL_STATS_HIST_NAME)};
 #    undef HIL_STATS_HIST_NAME
 STATS_CHECK_HIST_FIELD(hil_request_stats_s, cmd_us);
+STATS_CHECK_HIST_FIELD(hil_request_stats_s, rd_page_us);
 #endif /* SSD_STATS_ENABLE */
 
 /**
@@ -236,8 +240,8 @@ static DWORD ssd_split_count(ssd_ctl_s *controller, ssd_req_s *request)
 void ssd_request_stats_register(void)
 {
     memset(&s_stats_hil, 0, sizeof(s_stats_hil));
-    (void)stats_register("hil", STATS_INST_NONE, &s_stats_hil, s_stats_hil_names, STATS_ENTRY_COUNT(s_stats_hil_names));
-    (void)stats_register_hist("hil", STATS_INST_NONE, &s_stats_hil, s_stats_hil_hist_names, STATS_ENTRY_COUNT(s_stats_hil_hist_names));
+    stats_register("hil", STATS_INST_NONE, &s_stats_hil, s_stats_hil_names, STATS_ENTRY_COUNT(s_stats_hil_names));
+    stats_register_hist("hil", STATS_INST_NONE, &s_stats_hil, s_stats_hil_hist_names, STATS_ENTRY_COUNT(s_stats_hil_hist_names));
 }
 
 /**
@@ -284,6 +288,14 @@ void ssd_request_note_bad_status(void)
  *
  * @param request 请求（start_timed 为 false 时直接返回）
  */
+void ssd_request_note_page_latency(const ssd_req_s *request, DWORD us)
+{
+    if ((request != NULL) && (request->start_timed != false))
+    {
+        stats_hist_observe(&s_stats_hil.rd_page_us, us);
+    }
+}
+
 void ssd_request_note_latency(ssd_req_s *request)
 {
     if (request->start_timed == false)
@@ -371,6 +383,8 @@ ssd_status_e ssd_request_split(ssd_ctl_s *controller, ssd_req_s *request)
     request->io.status_out      = &request->sub_status;
     request->io.on_complete     = on_sub_complete;
     request->io.on_complete_ctx = request;
+    request->io.read_ready      = request->on_page_ready;
+    request->io.read_ready_ctx  = request->on_page_ready_ctx;
 
     /* 「本 chunk 之后同一 host 命令还剩多少 LBA」只在本次 split 内有效：
      * request->io 是跨命令复用的模板（USB 每次 memset、CLI 是 static），把 per-run

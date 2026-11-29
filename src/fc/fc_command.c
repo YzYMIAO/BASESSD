@@ -10,8 +10,10 @@
  */
 
 #include "assertion.h"
+#include "bit_ops.h"
 #include "fc_interface.h"
 #include "nand_interface.h"
+#include "ssd_types.h"
 
 #include <stddef.h>
 #include <string.h>
@@ -140,7 +142,7 @@ const char *fc_cmd_status_str(DWORD status, char *buf, DWORD buflen)
  */
 BOOL fc_cw_bitmap_is_plane_symmetric(DWORD mask)
 {
-    const DWORD plane_bits = ((1U << CW_NUM) - 1U);
+    const DWORD plane_bits = GENMASK(CW_NUM - 1U, 0U);
     const DWORD low        = mask & plane_bits;
     BYTE        plane;
 
@@ -167,5 +169,5 @@ void fc_command_check(const fc_cmd_s *cmd)
     // 非 SET/GET_FEATURES 且涉及数据传输的操作，必须已配置 desc 链（无 buffer 无法搬运数据）
     ASSERT((cmd->config.operation == OP_SET_FEATURES) || (cmd->config.operation == OP_GET_FEATURES) || (nand_operation_has_data(cmd->config.operation) == false) || (cmd->desc_id != FC_DESC_ID_INVALID));
     // NDEBUG 下断言整段裁空 → cmd 变未用形参，吞掉
-    (void)cmd;
+    SSD_DISCARD(cmd);
 }

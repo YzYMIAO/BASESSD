@@ -22,23 +22,29 @@
  *     重入回调，单线程下 FTL 得不到推进机会（饿死）。
  *   BOT 本身串行（CBW → data → CSW），同一时刻只有这一条 host 命令。
  *
- * 缓冲：回调收到的 buffer 是 TinyUSB 的 MSC 端点缓冲，生命周期只到回调返回；
- *       USB 复位/拔出会在请求仍在飞时复用它（BOT 重新收 CBW）。因此写路径先
- *       memcpy 到**槽自己的 bounce**（读路径由 FTL 直接写 bounce、完成时拷回端点
- *       缓冲），FTL 只持有 bounce 的指针。数据路径有 2 个槽（见 usb_msc_slot_s）：
+ * 缓冲：本文件维护一个 **chunk buffer ring**（`s_ring_buf`，2 × 16 KiB；
+ *       见 tud_msc_xfer_buf_get_cb）。TinyUSB 直接把每个 READ/WRITE 数据 chunk
+ *       DMA 进 ring 块，槽只持有 ring 块的指针：
+ *         · 读：FTL 直接写 ring 块；IN 传输完成后协议栈归还（put）；
+ *         · 写：chunk 被槽接管后 TINYUSB 不再碰它，FTL 消费完由槽归还（put）。
+ *       因此不再需要 bounce 拷贝。数据路径有 2 个槽（见 usb_msc_slot_s）：
  *       写需要 1 chunk lookahead（缓存程序序列尾页由下一 chunk 的首条命令确认），
- *       读不需要；另有 1 个无 bounce 的控制槽（FLUSH/UNMAP），保证两个写槽都在飞时
+ *       读不需要；另有 1 个无数据缓冲的控制槽（FLUSH/UNMAP），保证两个写槽都在飞时
  *       紧接的 SYNCHRONIZE CACHE / UNMAP 仍能排队（见 USB_MSC_SLOT_NUM）。
+ *
+ * ⚠ ring 块放 AXI .bss（可缓存，DWC2/MDMA 均可达）；D-Cache clean/invalidate
+ *   由 TinyUSB 的 DWC2 端口（H17）与 FC 页拷贝的 MDMA 路径负责。
  */
 
 #include "usb_msc.h"
 
+#include "bit_ops.h"
 #include "cli.h"
 #include "controller.h"
 #include "delay.h" /* SysTick µs 分段计时（submit → complete） */
 #include "ftl_capacity.h"
 #include "log.h"
-#include "ssd_compiler.h"
+#include "ssd_types.h"
 #include "tusb.h"
 
 #include <string.h>
@@ -131,13 +137,13 @@ _Static_assert(USB_MSC_BLOCK_SIZE == FTL_IU_BYTES, "MSC sector must equal FTL ma
 
 /* ─────────────────────────── 在飞请求 ─────────────────────────── */
 
-/* 0/1 = 数据槽（各带一块 16 KiB bounce）；2 = 控制槽（FLUSH / UNMAP，无数据缓冲）。
+/* 0/1 = 数据槽（各持一个 ring chunk buffer）；2 = 控制槽（FLUSH / UNMAP，无数据缓冲）。
  * 控制槽单独一个是为了：两个写 chunk 都在飞（volatile write cache 的 lookahead）时，
  * 主机紧跟的 SYNCHRONIZE CACHE / UNMAP 仍能排队并异步完成，而不是被 host busy 门拒掉。 */
 #define USB_MSC_SLOT_NUM (3U)
 
 /* 最后一个槽是控制槽：FLUSH / UNMAP 共用（BOT 串行下同一时刻只有一条控制命令），
- * 无 bounce。 */
+ * 无数据缓冲。 */
 #define USB_MSC_SLOT_CONTROL (USB_MSC_SLOT_NUM - 1U)
 
 /* ─────────────────────────── USB 描述符 ─────────────────────────── */
@@ -161,7 +167,7 @@ typedef enum USB_MSC_SLOT_STATE_E
  *   · 所有写 chunk（含末 chunk）**提交即回流控回执**，主机可以立刻发下一段/下一条
  *     命令——设备 cache 序列因此可以跨 host 命令连续（FTL 只在 Journal 顺序页满 /
  *     block 头 / 空闲 / LBA 不连续时主动收尾）；
- *   · 槽位保留到 FTL 完成（bounce 缓冲在 FTL 消费完之前不能被复用）；
+ *   · 槽位保留到 FTL 完成（ring chunk buffer 在 FTL 消费完之前不能被复用）；
  *   · 写 chunk 之后的失败**不在本条命令上报**：置 deferred error，由下一条
  *     READ/WRITE/FLUSH 命令的 CSW 报告一次（本仓用"下一条命令失败"近似 SCSI 的
  *     deferred error；承载错误的那条命令会设置 MEDIUM ERROR/WRITE ERROR sense）；
@@ -191,18 +197,29 @@ typedef struct USB_MSC_SLOT_S
     DWORD                lba;                             /* 本 chunk 起始 LBA */
     DWORD                offset;                          /* 命令内字节偏移（TinyUSB 分块） */
     DWORD                length;                          /* 本 chunk 字节数 */
-    void                *usb_buffer;                      /* TinyUSB 端点缓冲（读回写目标；写只读它一次） */
     DWORD                submit_us;                       /* submit 起点（SysTick µs），完成时算设备侧墙钟 */
     ssd_host_entry_s    *entry;                           /* HIL host queue entry（tag/owner/request） */
     BOOL                 gate_held;                       /* 已占用跨前端 host gate（每槽只占一次） */
-    BYTE                *bounce;                          /* 指向本槽的 16 KiB 缓冲（见 s_bounce*） */
+    BYTE                *buf;                             /* 本 chunk 的 ring 缓冲（DWC2 DMA 目标 / FTL 数据源） */
+    BOOL                 buf_owned;                       /* true = 写 chunk 已被本槽接管，释放时归还 ring */
+
+    /* 读流式（R1）：FTL 把页数据写进 stage + 偏移；就绪位按 512B 段记。
+     * 每页/子操作就绪后，前序已发时经 tud_msc_async_io_done()/同步 partial 交付。 */
+    BYTE *stage;           /* 本 chunk 的 ring 基址（页数据按 512B 段就绪） */
+    DWORD stream_total;    /* 本 chunk 字节数 */
+    DWORD sent_len;        /* 已交给 USB 的字节数 */
+    DWORD ready_mask;      /* bit i = 512B 段 i 就绪（16 KiB 最多 32 段） */
+    BOOL  read_stream;     /* true = 本槽处于读流式 */
+    BOOL  read_waiting;    /* 协议栈正在等当前 partial（回调已返 ASYNC） */
+    BOOL  read_group_done; /* FTL 组已完成（数据全部有效或失败） */
+    BOOL  read_error;      /* 组失败：剩余 partial 必须报错 */
 } usb_msc_slot_s;
 
 /* WRITE(10) 数据相分块直方图（取证）。
  *
  * TinyUSB 按 CFG_TUD_MSC_EP_BUFSIZE 分块回调，桶值就是本次数据相长度：
  * 大量 <=512B 说明主机按单扇区下发（BOT 往返主导）；<=4K 说明每块 4 KB；
- * <=16K 说明 16 KB 端点缓冲生效（每块一次 FTL 异步完成往返）。只在 `info`
+ * <=16K 说明 16 KB chunk 缓冲生效（每块一次 FTL 异步完成往返）。只在 `info`
  * 时打印，运行期不输出，不影响时序。 */
 _Static_assert(CFG_TUD_MSC_EP_BUFSIZE == 16384U, "histogram label <=16K depends on EP bufsize");
 
@@ -212,8 +229,8 @@ typedef struct USB_MSC_WR_HIST_S
     DWORD bytes;    /* 累计字节 */
     DWORD le_block; /* <= 512 B */
     DWORD le_4k;    /* (512, 4096] B */
-    DWORD le_epbuf; /* (4096, 16384] B */
-    DWORD gt_epbuf; /* > 16384 B（当前配置下不应出现） */
+    DWORD le_epbuf; /* (4096, EP_BUFSIZE] B */
+    DWORD gt_epbuf; /* > EP_BUFSIZE B（当前配置下不应出现） */
 } usb_msc_wr_hist_s;
 
 /* submit → complete 的设备侧墙钟（SysTick µs）。用来区分：
@@ -290,15 +307,186 @@ static const BYTE s_config_desc[] = {
     TUD_MSC_DESCRIPTOR(0, 0, USB_MSC_EP_OUT, USB_MSC_EP_IN, USB_MSC_EP_SIZE),
 };
 
-/* 两个 chunk 的 bounce：0 号在 AXI .bss，1 号放 DTCM。
- * 两块都只被 CPU 读写（DWC2 走 PIO，不经 DMA）⇒ DTCM 可用且最快；
- * SRAM4/SRAM12 在 UT 镜像里已被 FTL 表占满。 */
-static BYTE s_bounce0[CFG_TUD_MSC_EP_BUFSIZE] __attribute__((aligned(4)));
+/* chunk buffer ring：DWC2 DMA 目标 + FTL 数据缓冲（每块一个 chunk）。
+ * 放 AXI .bss（与 TinyUSB epbuf 同域，DWC2/MDMA 都可达）；MPU 标可缓存，
+ * clean/invalidate 由 TinyUSB 的 DWC2 端口与本文件的 MDMA 拷贝路径负责。 */
+static BYTE s_ring_buf[USB_MSC_SLOT_CONTROL][CFG_TUD_MSC_EP_BUFSIZE] __attribute__((aligned(32)));
 
-static BYTE s_bounce1[CFG_TUD_MSC_EP_BUFSIZE] DTCM_DATA __attribute__((aligned(4)));
+/* ring 双引用：cls = 协议栈当前持有（get 置、put 清）；slot = 数据槽持有。
+ * 两者都为 0 才可分配/归还。读流式的 stage 由槽持有到整 chunk 完成；协议栈的
+ * 逐 partial put 只清 cls。.bss，usb_msc_init 清零。 */
+static BYTE s_ring_cls[USB_MSC_SLOT_CONTROL];
+static BYTE s_ring_slot[USB_MSC_SLOT_CONTROL];
 
-/* 数据槽 → bounce 映射（表维度 = 数据槽数；控制槽无 bounce）。 */
-static BYTE *const s_slot_bounce[USB_MSC_SLOT_CONTROL] = {s_bounce0, s_bounce1};
+/* 找指针所属的 ring 基址下标（含 stage+offset 的 partial 指针）；越界返回 0xFF。 */
+static BYTE usb_msc_ring_index(const BYTE *buf)
+{
+    const uintptr_t p = (uintptr_t)buf;
+
+    for (BYTE i = 0U; i < USB_MSC_SLOT_CONTROL; i++)
+    {
+        const uintptr_t base = (uintptr_t)s_ring_buf[i];
+
+        if ((p >= base) && (p < (base + CFG_TUD_MSC_EP_BUFSIZE)))
+        {
+            return i;
+        }
+    }
+    return 0xFFU;
+}
+
+static void usb_msc_ring_note_free(void)
+{
+    /* 协议栈可能正因无空闲缓冲暂停一个 chunk：归还后立即通知恢复。 */
+    tud_msc_xfer_buf_available();
+}
+
+/**
+ * @brief 从 ring 取一块空闲 chunk buffer（置协议栈引用）
+ *
+ * @return 非空 = 缓冲首地址；NULL = 两块都在飞
+ */
+static BYTE *usb_msc_ring_alloc(void)
+{
+    for (BYTE i = 0U; i < USB_MSC_SLOT_CONTROL; i++)
+    {
+        if ((s_ring_cls[i] == 0U) && (s_ring_slot[i] == 0U))
+        {
+            s_ring_cls[i] = 1U;
+            return s_ring_buf[i];
+        }
+    }
+    return NULL;
+}
+
+/**
+ * @brief 强制归还一块 chunk buffer（清两个引用；写槽释放 / padding / 会话丢弃用）
+ *
+ * @param buf 缓冲首地址（必须是 ring 成员；否则为编程错误）
+ */
+static void usb_msc_ring_free_one(BYTE *buf)
+{
+    if (buf == NULL)
+    {
+        return;
+    }
+
+    const BYTE idx = usb_msc_ring_index(buf);
+
+    if (idx < USB_MSC_SLOT_CONTROL)
+    {
+        if ((s_ring_cls[idx] != 0U) || (s_ring_slot[idx] != 0U))
+        {
+            s_ring_cls[idx]  = 0U;
+            s_ring_slot[idx] = 0U;
+            usb_msc_ring_note_free();
+        }
+        return;
+    }
+
+    /* 非 ring 成员：只有控制槽/STALL 路径可能传进来——忽略比误放行安全。 */
+    LOGE("[USB ] ring free: non-member buf=%p\r\n", (void *)buf);
+}
+
+/** @brief 协议栈引用置位（读流式 partial 的 get；指针可在 stage 内偏移）。 */
+static void usb_msc_ring_class_ref(BYTE *buf)
+{
+    const BYTE idx = usb_msc_ring_index(buf);
+
+    if (idx < USB_MSC_SLOT_CONTROL)
+    {
+        s_ring_cls[idx] = 1U;
+    }
+}
+
+/** @brief 协议栈引用释放（put）；槽不再持有才真正归还。 */
+static void usb_msc_ring_put_class(BYTE *buf)
+{
+    const BYTE idx = usb_msc_ring_index(buf);
+
+    if (idx >= USB_MSC_SLOT_CONTROL)
+    {
+        return;
+    }
+
+    s_ring_cls[idx] = 0U;
+    if (s_ring_slot[idx] == 0U)
+    {
+        usb_msc_ring_note_free();
+    }
+}
+
+/** @brief 槽引用置位（读槽创建）。 */
+static void usb_msc_ring_slot_ref(BYTE *buf)
+{
+    const BYTE idx = usb_msc_ring_index(buf);
+
+    if (idx < USB_MSC_SLOT_CONTROL)
+    {
+        s_ring_slot[idx] = 1U;
+    }
+}
+
+/** @brief 槽引用释放（读槽结束）；协议栈仍持有则延迟归还。 */
+static void usb_msc_ring_release_slot(BYTE *buf)
+{
+    const BYTE idx = usb_msc_ring_index(buf);
+
+    if (idx >= USB_MSC_SLOT_CONTROL)
+    {
+        return;
+    }
+
+    s_ring_slot[idx] = 0U;
+    if (s_ring_cls[idx] == 0U)
+    {
+        usb_msc_ring_note_free();
+    }
+}
+
+/**
+ * @brief TinyUSB 补丁钩子：取一个 chunk buffer（READ10/WRITE10 数据阶段）
+ *
+ * @param size 本 chunk 需要的字节数
+ * @return 缓冲首地址；NULL = 暂无空闲（协议栈延后重试）
+ * @note 读流式的 partial 回调：返回 stage + sent_len（页数据已在原地），不新分配。
+ */
+void *tud_msc_xfer_buf_get_cb(uint32_t size)
+{
+    /* 读流式进行中：下个 partial 的数据在 stage 的发送偏移处，直接返回该指针。
+     * ⚠ size 是**整条 SCSI 命令**的剩余（min(EP, total - xferred)），命令跨多个
+     *   16 KiB chunk 时会大于本 chunk 的剩余——这不是错误：read 回调按实际就绪的
+     *   段返回短 partial，协议栈的 xferred 随之推进。 */
+    for (BYTE i = 0U; i < USB_MSC_SLOT_NUM; i++)
+    {
+        usb_msc_slot_s *slot = &s_slots[i];
+
+        if ((slot->read_stream != false) && (slot->state != USB_MSC_SLOT_FREE) && (slot->session_gen == s_session_gen) && (slot->sent_len < slot->stream_total))
+        {
+            usb_msc_ring_class_ref(slot->stage);
+            BYTE *from = slot->stage + slot->sent_len;
+
+            return from;
+        }
+    }
+
+    if (size > (uint32_t)CFG_TUD_MSC_EP_BUFSIZE)
+    {
+        return NULL;
+    }
+
+    return usb_msc_ring_alloc();
+}
+
+/**
+ * @brief TinyUSB 补丁钩子：归还 READ10 的 chunk buffer（IN 传输完成后）
+ *
+ * @param buf 缓冲首地址（可为 stage 内的 partial 偏移）
+ */
+void tud_msc_xfer_buf_put_cb(void *buf)
+{
+    usb_msc_ring_put_class((BYTE *)buf);
+}
 
 /* 消费会话代次（定义在 slot 辅助之后；deferred 错误入口需要先调用它）。 */
 static void usb_msc_session_apply(void);
@@ -310,7 +498,9 @@ static void usb_msc_session_apply(void);
  */
 static BOOL usb_msc_ready(void)
 {
-    return g_ctrl.state == SSD_CONTROLLER_READY;
+    const BOOL ready = g_ctrl.state == SSD_CONTROLLER_READY;
+
+    return ready;
 }
 
 /**
@@ -375,7 +565,188 @@ static void usb_msc_slot_release(usb_msc_slot_s *slot)
         ssd_host_queue_free(&g_ctrl.host_queue, slot->entry);
         slot->entry = NULL;
     }
+
+    /* 写 chunk 的 ring 缓冲由本槽接管；FTL 已消费完（或会话结束放弃）才归还。 */
+    if (slot->buf_owned != false)
+    {
+        usb_msc_ring_free_one(slot->buf);
+        slot->buf_owned = false;
+    }
+
+    /* 读流式：释放槽引用；协议栈逐 partial 的引用由 put_cb 清，谁最后放谁归还。 */
+    if (slot->read_stream != false)
+    {
+        if (slot->stage != NULL)
+        {
+            usb_msc_ring_release_slot(slot->stage);
+        }
+        slot->read_stream     = false;
+        slot->read_waiting    = false;
+        slot->read_group_done = false;
+        slot->read_error      = false;
+        slot->stage           = NULL;
+        slot->stream_total    = 0U;
+        slot->sent_len        = 0U;
+        slot->ready_mask      = 0U;
+    }
+
+    slot->buf = NULL;
+
     slot->state = USB_MSC_SLOT_FREE;
+}
+
+/**
+ * @brief 从 sent_len 起连续就绪的字节数（512B 段位图）
+ *
+ * @param slot 读槽
+ * @return 连续就绪字节数（0 = 下一段未就绪）
+ */
+static DWORD usb_msc_read_ready_bytes(const usb_msc_slot_s *slot)
+{
+    const DWORD segs  = slot->stream_total / USB_MSC_BLOCK_SIZE;
+    const DWORD start = slot->sent_len / USB_MSC_BLOCK_SIZE;
+    DWORD       n     = 0U;
+
+    while (((start + n) < segs) && (bit_mask_any(slot->ready_mask, BIT(start + n))))
+    {
+        n++;
+    }
+    const DWORD bytes = n * USB_MSC_BLOCK_SIZE;
+
+    return bytes;
+}
+
+/**
+ * @brief 读流式：本回调是否是当前 chunk 的后续 partial
+ *
+ * @return 匹配的槽；NULL = 新 chunk / 非流式
+ * @note 身份判据 = 槽仍在流式且未发完，协议栈拿到的指针正是 stage + sent_len，
+ *       LBA 正是 sent_len 处的下一块。**不能用长度判续传**：TinyUSB 每次回调给的
+ *       length 是整个 SCSI 命令的剩余（min(EP, total - xferred)），命令跨多个
+ *       16 KiB chunk 时会大于本 chunk 的剩余，严格相等会把续传误判成新 chunk。
+ */
+static usb_msc_slot_s *usb_msc_read_stream_match(DWORD lba, const void *buffer)
+{
+    for (BYTE i = 0U; i < USB_MSC_SLOT_NUM; i++)
+    {
+        usb_msc_slot_s *slot = &s_slots[i];
+
+        if ((slot->read_stream == false) || (slot->state == USB_MSC_SLOT_FREE) || (slot->session_gen != s_session_gen))
+        {
+            continue;
+        }
+
+        if ((slot->sent_len < slot->stream_total) && (slot->stage != NULL) && ((const BYTE *)buffer == (slot->stage + slot->sent_len)) && ((slot->lba + (slot->sent_len / USB_MSC_BLOCK_SIZE)) == lba))
+        {
+            return slot;
+        }
+    }
+    return NULL;
+}
+
+/**
+ * @brief 读流式：交付当前可发的连续就绪数据（同步 partial 或 ASYNC 等待）
+ *
+ * @param slot   读槽
+ * @param length 协议栈本次最多可接收的字节数
+ * @return >0 已交付字节数（同步 partial）；ASYNC = 等页就绪；ERROR = 组失败
+ */
+static int32_t usb_msc_read_stream_partial(usb_msc_slot_s *slot, DWORD length)
+{
+    if (slot->read_error != false)
+    {
+        usb_msc_slot_release(slot);
+        return TUD_MSC_RET_ERROR;
+    }
+
+    DWORD ready = usb_msc_read_ready_bytes(slot);
+
+    if (ready == 0U)
+    {
+        slot->read_waiting = true;
+        return TUD_MSC_RET_ASYNC;
+    }
+
+    if (ready > length)
+    {
+        ready = length;
+    }
+    slot->sent_len += ready;
+    slot->read_waiting = false;
+
+    if ((slot->sent_len >= slot->stream_total) && (slot->read_group_done != false))
+    {
+        usb_msc_slot_release(slot);
+    }
+    return (int32_t)ready;
+}
+
+/**
+ * @brief FTL 读页就绪回调：标记 512B 段；协议栈在等则交付
+ *
+ * @param ctx  读槽
+ * @param lba  该 subop 起始全局 LBA
+ * @param count LBA 数
+ * @note 主循环（FTL 完成）上下文；async_io_done 只排队，不在本函数里发数据。
+ */
+static void usb_msc_read_page_ready(void *ctx, QWORD lba, DWORD count)
+{
+    usb_msc_slot_s *slot = (usb_msc_slot_s *)ctx;
+
+    if ((slot == NULL) || (slot->read_stream == false) || (slot->state == USB_MSC_SLOT_FREE) || (lba < slot->lba))
+    {
+        return;
+    }
+
+    const DWORD segs = slot->stream_total / USB_MSC_BLOCK_SIZE;
+    const QWORD off  = lba - slot->lba;
+
+    // 完成来自介质侧，按不可信处理：越出本 chunk 的段不标记。
+    if ((count == 0U) || (off >= segs) || ((off + count) > segs))
+    {
+        return;
+    }
+
+    for (DWORD i = 0U; i < count; i++)
+    {
+        slot->ready_mask |= BIT(off + i);
+    }
+
+#if SSD_STATS_ENABLE
+    if (slot->entry != NULL)
+    {
+        ssd_req_s *req    = usb_msc_slot_request(slot);
+        DWORD      now_us = 0U;
+
+        if ((req->start_timed != false) && (delay_time_now_us(&now_us) != false))
+        {
+            ssd_request_note_page_latency(req, now_us - req->start_us);
+        }
+    }
+#endif
+
+    if (slot->read_waiting != false)
+    {
+        DWORD ready = usb_msc_read_ready_bytes(slot);
+
+        if (ready > 0U)
+        {
+            const DWORD remain = slot->stream_total - slot->sent_len;
+
+            if (ready > remain)
+            {
+                ready = remain;
+            }
+            slot->sent_len += ready;
+            slot->read_waiting = false;
+            SSD_DISCARD(tud_msc_async_io_done((int32_t)ready, false));
+
+            if ((slot->sent_len >= slot->stream_total) && (slot->read_group_done != false))
+            {
+                usb_msc_slot_release(slot);
+            }
+        }
+    }
 }
 
 /**
@@ -403,7 +774,7 @@ static BOOL usb_msc_data_slots_idle(void)
  */
 static WORD usb_msc_be16(const BYTE *p)
 {
-    return (WORD)(((WORD)p[0] << 8) | (WORD)p[1]);
+    return get_unaligned_be16(p);
 }
 
 /**
@@ -414,7 +785,7 @@ static WORD usb_msc_be16(const BYTE *p)
  */
 static DWORD usb_msc_be32(const BYTE *p)
 {
-    return ((DWORD)p[0] << 24) | ((DWORD)p[1] << 16) | ((DWORD)p[2] << 8) | (DWORD)p[3];
+    return get_unaligned_be32(p);
 }
 
 /**
@@ -425,9 +796,9 @@ static DWORD usb_msc_be32(const BYTE *p)
  */
 static void usb_msc_unmap_fail(usb_msc_slot_s *slot, BYTE asc)
 {
-    (void)tud_msc_set_sense(USB_MSC_LUN, SCSI_SENSE_MEDIUM_ERROR, asc, USB_SCSI_ASCQ_NONE);
+    SSD_DISCARD(tud_msc_set_sense(USB_MSC_LUN, SCSI_SENSE_MEDIUM_ERROR, asc, USB_SCSI_ASCQ_NONE));
     usb_msc_slot_release(slot);
-    (void)tud_msc_async_io_done(TUD_MSC_RET_ERROR, false);
+    SSD_DISCARD(tud_msc_async_io_done(TUD_MSC_RET_ERROR, false));
 }
 
 /**
@@ -438,7 +809,14 @@ static void usb_msc_unmap_fail(usb_msc_slot_s *slot, BYTE asc)
  */
 static BOOL usb_msc_slot_write_admit(const usb_msc_slot_s *slot)
 {
-    return (slot->is_write == false) || (ssd_controller_host_write_admit(&g_ctrl, slot->lba) != false);
+    if (slot->is_write == false)
+    {
+        return true;
+    }
+
+    const BOOL admitted = ssd_controller_host_write_admit(&g_ctrl, slot->lba) != false;
+
+    return admitted;
 }
 
 /**
@@ -475,7 +853,7 @@ static BOOL usb_msc_take_deferred_error(BYTE lun)
     {
         if (ftl_take_deferred_error(g_ctrl.ftl[die]) == true)
         {
-            (void)tud_msc_set_sense(lun, SCSI_SENSE_MEDIUM_ERROR, USB_SCSI_ASC_WRITE_ERROR, USB_SCSI_ASCQ_NONE);
+            SSD_DISCARD(tud_msc_set_sense(lun, SCSI_SENSE_MEDIUM_ERROR, USB_SCSI_ASC_WRITE_ERROR, USB_SCSI_ASCQ_NONE));
             LOGW("[USB ] deferred write error (FTL) — fail the next command\r\n");
             return true;
         }
@@ -487,7 +865,7 @@ static BOOL usb_msc_take_deferred_error(BYTE lun)
     }
 
     s_deferred_write_error = false;
-    (void)tud_msc_set_sense(lun, SCSI_SENSE_MEDIUM_ERROR, USB_SCSI_ASC_WRITE_ERROR, USB_SCSI_ASCQ_NONE);
+    SSD_DISCARD(tud_msc_set_sense(lun, SCSI_SENSE_MEDIUM_ERROR, USB_SCSI_ASC_WRITE_ERROR, USB_SCSI_ASCQ_NONE));
     LOGW("[USB ] deferred write error — fail the next command (volatile write cache)\r\n");
     return true;
 }
@@ -554,7 +932,7 @@ static usb_msc_slot_s *usb_msc_slot_match(BOOL is_write, DWORD lba, DWORD offset
     {
         usb_msc_slot_s *slot = &s_slots[i];
 
-        if ((slot->state == USB_MSC_SLOT_WAIT_GATE) && (slot->is_flush == false) && (slot->is_unmap == false) && (slot->is_write == is_write) && (slot->lba == lba) && (slot->offset == offset) && (slot->length == length))
+        if ((slot->state == USB_MSC_SLOT_WAIT_GATE) && (slot->session_gen == s_session_gen) && (slot->is_flush == false) && (slot->is_unmap == false) && (slot->is_write == is_write) && (slot->lba == lba) && (slot->offset == offset) && (slot->length == length))
         {
             return slot;
         }
@@ -589,7 +967,7 @@ static void usb_msc_session_apply(void)
     s_deferred_write_error = false;
     for (BYTE die = 0U; die < DIE_MAX; die++)
     {
-        (void)ftl_take_deferred_error(g_ctrl.ftl[die]);
+        SSD_DISCARD(ftl_take_deferred_error(g_ctrl.ftl[die]));
     }
 
     for (BYTE i = 0U; i < USB_MSC_SLOT_NUM; i++)
@@ -603,6 +981,12 @@ static void usb_msc_session_apply(void)
 
         if (slot->state == USB_MSC_SLOT_WAIT_GATE)
         {
+            /* 读 chunk 的缓冲由协议栈在 IN 完成后 put；会话结束后 IN 不会再来，
+             * 由本槽归还（写 chunk 由 slot_release 的 buf_owned 处理）。 */
+            if ((slot->is_write == false) && (slot->buf != NULL))
+            {
+                usb_msc_ring_free_one(slot->buf);
+            }
             usb_msc_slot_release(slot);
             continue;
         }
@@ -623,16 +1007,16 @@ static void usb_msc_session_apply(void)
  * WAIT_GATE 槽属于当前正在等 gate 的命令，BOT 串行下不会同时出现第二条命令；
  * 因此这里只认领 FREE 槽，绝不复用 WAIT_GATE（避免丢弃一条已返回 ASYNC 的命令）。
  *
- * @param need_bounce 是否需要带 bounce 的数据槽
+ * @param need_data 是否需要数据槽（READ/WRITE chunk）
  * @return 槽指针；NULL = 无可用
  */
-static usb_msc_slot_s *usb_msc_slot_alloc(BOOL need_bounce)
+static usb_msc_slot_s *usb_msc_slot_alloc(BOOL need_data)
 {
     /* 先消费会话代次：新命令绝不能复用旧会话的槽。 */
     usb_msc_session_apply();
 
     /* FLUSH/UNMAP 优先用控制槽，避免占用数据槽。 */
-    if ((need_bounce == false) && (s_slots[USB_MSC_SLOT_CONTROL].state == USB_MSC_SLOT_FREE))
+    if ((need_data == false) && (s_slots[USB_MSC_SLOT_CONTROL].state == USB_MSC_SLOT_FREE))
     {
         usb_msc_slot_s *slot = &s_slots[USB_MSC_SLOT_CONTROL];
 
@@ -645,7 +1029,13 @@ static usb_msc_slot_s *usb_msc_slot_alloc(BOOL need_bounce)
     {
         usb_msc_slot_s *slot = &s_slots[i];
 
-        if ((slot->state == USB_MSC_SLOT_FREE) && ((need_bounce == false) || (slot->bounce != NULL)))
+        /* 数据 chunk 只用数据槽；控制槽留给 FLUSH/UNMAP。 */
+        if ((need_data == true) && (i >= USB_MSC_SLOT_CONTROL))
+        {
+            continue;
+        }
+
+        if (slot->state == USB_MSC_SLOT_FREE)
         {
             ASSERT(slot->entry == NULL);
             slot->session_gen = s_session_gen;
@@ -664,7 +1054,9 @@ static usb_msc_slot_s *usb_msc_slot_alloc(BOOL need_bounce)
  */
 static BYTE usb_msc_slot_error_asc(const usb_msc_slot_s *slot)
 {
-    return ((slot->is_write != false) || (slot->is_flush != false)) ? USB_SCSI_ASC_WRITE_ERROR : USB_SCSI_ASC_UNRECOVERED_READ_ERROR;
+    const BYTE asc = ((slot->is_write != false) || (slot->is_flush != false)) ? USB_SCSI_ASC_WRITE_ERROR : USB_SCSI_ASC_UNRECOVERED_READ_ERROR;
+
+    return asc;
 }
 
 /**
@@ -679,15 +1071,15 @@ static void usb_msc_note_submit_error(ssd_status_e st, const usb_msc_slot_s *slo
     {
         case SSD_STATUS_INVALID_ARGUMENT:
         case SSD_STATUS_NOT_SUPPORTED:
-            (void)tud_msc_set_sense(USB_MSC_LUN, SCSI_SENSE_ILLEGAL_REQUEST, USB_SCSI_ASC_INVALID_FIELD_IN_CDB, USB_SCSI_ASCQ_NONE); /* invalid field in CDB */
+            SSD_DISCARD(tud_msc_set_sense(USB_MSC_LUN, SCSI_SENSE_ILLEGAL_REQUEST, USB_SCSI_ASC_INVALID_FIELD_IN_CDB, USB_SCSI_ASCQ_NONE)); /* invalid field in CDB */
             break;
         case SSD_STATUS_TIMEOUT:
-            (void)tud_msc_set_sense(USB_MSC_LUN, SCSI_SENSE_ABORTED_COMMAND, USB_SCSI_ASC_NO_INFORMATION, USB_SCSI_ASCQ_NONE);
+            SSD_DISCARD(tud_msc_set_sense(USB_MSC_LUN, SCSI_SENSE_ABORTED_COMMAND, USB_SCSI_ASC_NO_INFORMATION, USB_SCSI_ASCQ_NONE));
             break;
         case SSD_STATUS_NO_SPACE:
         case SSD_STATUS_IO_ERROR:
         default:
-            (void)tud_msc_set_sense(USB_MSC_LUN, SCSI_SENSE_MEDIUM_ERROR, usb_msc_slot_error_asc(slot), USB_SCSI_ASCQ_NONE);
+            SSD_DISCARD(tud_msc_set_sense(USB_MSC_LUN, SCSI_SENSE_MEDIUM_ERROR, usb_msc_slot_error_asc(slot), USB_SCSI_ASCQ_NONE));
             break;
     }
 }
@@ -719,7 +1111,7 @@ static ssd_status_e usb_msc_slot_submit(usb_msc_slot_s *slot)
         return SSD_STATUS_BUSY; /* CLI 持有 host gate：调用者保留 WAIT_GATE 重试 */
     }
 
-    (void)delay_time_now_us(&start_us);
+    SSD_DISCARD(delay_time_now_us(&start_us));
 
     ssd_req_s *request = usb_msc_slot_request(slot);
 
@@ -727,7 +1119,7 @@ static ssd_status_e usb_msc_slot_submit(usb_msc_slot_s *slot)
 
     if (slot->is_flush)
     {
-        /* SYNCHRONIZE CACHE：无数据阶段，不碰 bounce。 */
+        /* SYNCHRONIZE CACHE：无数据阶段，不碰 chunk buffer。 */
         request->opcode = SSD_REQUEST_FLUSH;
     }
     else
@@ -737,16 +1129,23 @@ static ssd_status_e usb_msc_slot_submit(usb_msc_slot_s *slot)
         request->opcode      = slot->is_write ? SSD_REQUEST_WRITE : SSD_REQUEST_READ;
         request->start_lba   = slot->lba;
         request->block_count = blocks;
-        request->buffer      = slot->bounce;
+        request->buffer      = slot->buf;
         request->buffer_size = slot->length;
         /* 同一 SCSI 命令在本 chunk 之后还剩多少 LBA：FTL 只用它判断 cache 序列
          * END 的落点（器件要求 END 在最后一个数据页）。CBW 未知（0）⇒ 按单 chunk
          * 语义（本段是命令末尾）。传输段本身的边界不是 FTL 的序列边界。 */
         if (s_cmd_blocks != 0U)
         {
-            const QWORD consumed = (QWORD)(slot->lba - s_cmd_lba) + blocks;
+            const QWORD consumed = (slot->lba - s_cmd_lba) + blocks;
 
-            request->io.cmd_remaining = (s_cmd_blocks > consumed) ? (DWORD)(s_cmd_blocks - consumed) : 0U;
+            request->io.cmd_remaining = (s_cmd_blocks > consumed) ? (s_cmd_blocks - consumed) : 0U;
+        }
+
+        if (slot->is_write == false)
+        {
+            /* 流式读：FTL 每拷完一个读 subop 就回调本槽，按 512B 段标就绪。 */
+            request->on_page_ready     = usb_msc_read_page_ready;
+            request->on_page_ready_ctx = slot;
         }
     }
 
@@ -778,7 +1177,9 @@ static const char *usb_msc_slot_op_name(const usb_msc_slot_s *slot)
     {
         return "unmap";
     }
-    return (slot->is_write != false) ? "write" : "read";
+    const char *name = (slot->is_write != false) ? "write" : "read";
+
+    return name;
 }
 
 /**
@@ -818,8 +1219,8 @@ static void usb_msc_slot_timeout(usb_msc_slot_s *slot)
      * 非 FUA 写已提前回执，host 侧不再发错误（迟到失败走 deferred）。 */
     if (slot->ack_sent == false)
     {
-        (void)tud_msc_set_sense(USB_MSC_LUN, SCSI_SENSE_ABORTED_COMMAND, USB_SCSI_ASC_NO_INFORMATION, USB_SCSI_ASCQ_NONE);
-        (void)tud_msc_async_io_done(TUD_MSC_RET_ERROR, false);
+        SSD_DISCARD(tud_msc_set_sense(USB_MSC_LUN, SCSI_SENSE_ABORTED_COMMAND, USB_SCSI_ASC_NO_INFORMATION, USB_SCSI_ASCQ_NONE));
+        SSD_DISCARD(tud_msc_async_io_done(TUD_MSC_RET_ERROR, false));
         slot->ack_sent = true;
     }
 
@@ -1049,7 +1450,7 @@ static void usb_msc_unmap_step(usb_msc_slot_s *slot)
     if (slot->unmap_index >= slot->unmap_count)
     {
         usb_msc_slot_release(slot);
-        (void)tud_msc_async_io_done(0, false);
+        SSD_DISCARD(tud_msc_async_io_done(0, false));
         return;
     }
 
@@ -1080,15 +1481,15 @@ static int32_t usb_msc_unmap_parse(BYTE lun, const BYTE *param, WORD length)
     /* UNMAP block descriptor（SBC-4）：8B LBA + 4B NLB + 4B reserved = 16B。 */
     if ((data_len < USB_MSC_UNMAP_HDR_SIZE) || (data_len > length) || (desc_len != (WORD)(data_len - USB_MSC_UNMAP_HDR_SIZE)) || ((desc_len % USB_MSC_UNMAP_DESC_SIZE) != 0U))
     {
-        (void)tud_msc_set_sense(lun, SCSI_SENSE_ILLEGAL_REQUEST, USB_SCSI_ASC_INVALID_FIELD_IN_PARAM_LIST, USB_SCSI_ASCQ_NONE); /* invalid field in parameter list */
+        SSD_DISCARD(tud_msc_set_sense(lun, SCSI_SENSE_ILLEGAL_REQUEST, USB_SCSI_ASC_INVALID_FIELD_IN_PARAM_LIST, USB_SCSI_ASCQ_NONE)); /* invalid field in parameter list */
         return TUD_MSC_RET_ERROR;
     }
 
-    const DWORD count = (DWORD)desc_len / USB_MSC_UNMAP_DESC_SIZE;
+    const DWORD count = desc_len / USB_MSC_UNMAP_DESC_SIZE;
 
     if (count > USB_MSC_UNMAP_MAX)
     {
-        (void)tud_msc_set_sense(lun, SCSI_SENSE_ILLEGAL_REQUEST, USB_SCSI_ASC_INVALID_FIELD_IN_PARAM_LIST, USB_SCSI_ASCQ_NONE);
+        SSD_DISCARD(tud_msc_set_sense(lun, SCSI_SENSE_ILLEGAL_REQUEST, USB_SCSI_ASC_INVALID_FIELD_IN_PARAM_LIST, USB_SCSI_ASCQ_NONE));
         return TUD_MSC_RET_ERROR;
     }
 
@@ -1110,7 +1511,7 @@ static int32_t usb_msc_unmap_parse(BYTE lun, const BYTE *param, WORD length)
         /* 本仓 host LBA 是 32 位：高 32 位非零必然越界。 */
         if ((lba_hi != 0U) || !ssd_controller_lba_range_ok(&g_ctrl, lba_lo, blocks))
         {
-            (void)tud_msc_set_sense(lun, SCSI_SENSE_ILLEGAL_REQUEST, USB_SCSI_ASC_LBA_OUT_OF_RANGE, USB_SCSI_ASCQ_NONE); /* LBA out of range */
+            SSD_DISCARD(tud_msc_set_sense(lun, SCSI_SENSE_ILLEGAL_REQUEST, USB_SCSI_ASC_LBA_OUT_OF_RANGE, USB_SCSI_ASCQ_NONE)); /* LBA out of range */
             return TUD_MSC_RET_ERROR;
         }
         stored++;
@@ -1158,7 +1559,8 @@ static int32_t usb_msc_unmap_parse(BYTE lun, const BYTE *param, WORD length)
     slot->lba              = 0U;
     slot->offset           = 0U;
     slot->length           = 0U;
-    slot->usb_buffer       = NULL;
+    slot->buf              = NULL;
+    slot->buf_owned        = false;
     slot->ack_sent         = false;
     slot->unmap_count      = (BYTE)stored;
     slot->unmap_index      = 0U;
@@ -1166,13 +1568,13 @@ static int32_t usb_msc_unmap_parse(BYTE lun, const BYTE *param, WORD length)
     slot->unmap_submitted  = false;
     slot->state            = USB_MSC_SLOT_WAIT_GATE;
 
-    (void)usb_msc_slot_gate_acquire(slot);
+    SSD_DISCARD(usb_msc_slot_gate_acquire(slot));
 
     if (ssd_host_queue_gate_allows(&g_ctrl.host_queue, SSD_HOST_OWNER_USB))
     {
         if (!usb_msc_unmap_start(slot))
         {
-            (void)tud_msc_set_sense(lun, SCSI_SENSE_MEDIUM_ERROR, USB_SCSI_ASC_WRITE_ERROR, USB_SCSI_ASCQ_NONE);
+            SSD_DISCARD(tud_msc_set_sense(lun, SCSI_SENSE_MEDIUM_ERROR, USB_SCSI_ASC_WRITE_ERROR, USB_SCSI_ASCQ_NONE));
             usb_msc_slot_release(slot);
             return TUD_MSC_RET_ERROR;
         }
@@ -1203,8 +1605,21 @@ static int32_t usb_msc_transfer(BOOL is_write, DWORD lba, DWORD offset, void *bu
     if ((offset != 0U) || (length == 0U) || (length > (DWORD)CFG_TUD_MSC_EP_BUFSIZE) || ((length % USB_MSC_BLOCK_SIZE) != 0U))
     {
         /* 参数非法 ≠ 介质不存在：报 ILLEGAL REQUEST / invalid field (0x24)。 */
-        (void)tud_msc_set_sense(USB_MSC_LUN, SCSI_SENSE_ILLEGAL_REQUEST, USB_SCSI_ASC_INVALID_FIELD_IN_CDB, USB_SCSI_ASCQ_NONE);
+        SSD_DISCARD(tud_msc_set_sense(USB_MSC_LUN, SCSI_SENSE_ILLEGAL_REQUEST, USB_SCSI_ASC_INVALID_FIELD_IN_CDB, USB_SCSI_ASCQ_NONE));
         return TUD_MSC_RET_ERROR;
+    }
+
+    /* 读流式：本回调若是当前 chunk 的后续 partial，直接交付/等待，不再新建槽。
+     * ⚠ 必须排在 LBA 范围检查之前：续传的 length 是整命令剩余，可能大于本 chunk
+     *   剩余；按它做范围检查会在盘尾把合法续传误判成越界。首块创建槽时已校验过。 */
+    if (is_write == false)
+    {
+        usb_msc_slot_s *stream = usb_msc_read_stream_match(lba, buffer);
+
+        if (stream != NULL)
+        {
+            return usb_msc_read_stream_partial(stream, length);
+        }
     }
 
     const DWORD blocks = length / USB_MSC_BLOCK_SIZE;
@@ -1212,7 +1627,7 @@ static int32_t usb_msc_transfer(BOOL is_write, DWORD lba, DWORD offset, void *bu
     if (!ssd_controller_lba_range_ok(&g_ctrl, lba, blocks))
     {
         /* LBA 越界：ILLEGAL REQUEST / LBA out of range (0x21)，与 UNMAP 同口径。 */
-        (void)tud_msc_set_sense(USB_MSC_LUN, SCSI_SENSE_ILLEGAL_REQUEST, USB_SCSI_ASC_LBA_OUT_OF_RANGE, USB_SCSI_ASCQ_NONE);
+        SSD_DISCARD(tud_msc_set_sense(USB_MSC_LUN, SCSI_SENSE_ILLEGAL_REQUEST, USB_SCSI_ASC_LBA_OUT_OF_RANGE, USB_SCSI_ASCQ_NONE));
         return TUD_MSC_RET_ERROR;
     }
 
@@ -1232,35 +1647,52 @@ static int32_t usb_msc_transfer(BOOL is_write, DWORD lba, DWORD offset, void *bu
         return TUD_MSC_RET_BUSY;
     }
 
-    slot->start_ms   = delay_now_ms();
-    slot->is_write   = is_write;
-    slot->is_flush   = false;
-    slot->is_unmap   = false;
-    slot->fua        = (is_write == true) ? s_cmd_fua : false;
-    slot->order      = s_order_next++;
-    slot->lba        = lba;
-    slot->offset     = offset;
-    slot->length     = length;
-    slot->usb_buffer = buffer;
-    slot->ack_sent   = false;
+    slot->start_ms  = delay_now_ms();
+    slot->is_write  = is_write;
+    slot->is_flush  = false;
+    slot->is_unmap  = false;
+    slot->fua       = (is_write == true) ? s_cmd_fua : false;
+    slot->order     = s_order_next++;
+    slot->lba       = lba;
+    slot->offset    = offset;
+    slot->length    = length;
+    slot->buf       = (BYTE *)buffer;
+    slot->buf_owned = false; /* 协议栈仍持有；返回 ASYNC 才转给本槽 */
+    slot->ack_sent  = false;
 
-    if (is_write)
+    if (is_write == false)
     {
-        /* USB 端点缓冲生命周期只到回调返回：先拷进本槽 bounce（FTL 只持有 bounce）。
-         * 读路径由 FTL 直接写 bounce，完成时再拷回端点缓冲。 */
-        memcpy(slot->bounce, buffer, length);
+        /* 读流式：stage = 协议栈本 chunk 的首块；槽持引用到整 chunk 完成。 */
+        slot->read_stream     = true;
+        slot->stage           = (BYTE *)buffer;
+        slot->stream_total    = length;
+        slot->sent_len        = 0U;
+        slot->ready_mask      = 0U;
+        slot->read_waiting    = false;
+        slot->read_group_done = false;
+        slot->read_error      = false;
+        slot->buf             = slot->stage;
+        usb_msc_ring_slot_ref(slot->stage);
     }
 
     slot->state = USB_MSC_SLOT_WAIT_GATE;
 
     /* gate 空闲就先把槽占住（submit 会再 acquire，幂等）：让排队中的槽也计入
      * 跨前端 busy，CLI 的 test/bbt erase 不会在槽等待期间启动。 */
-    (void)usb_msc_slot_gate_acquire(slot);
+    SSD_DISCARD(usb_msc_slot_gate_acquire(slot));
 
     if (ssd_host_queue_gate_allows(&g_ctrl.host_queue, SSD_HOST_OWNER_USB))
     {
         if (usb_msc_slot_write_admit(slot) == false)
         {
+            if (is_write != false)
+            {
+                slot->buf_owned = true; /* 写 chunk 已交给本槽；释放时归还 ring */
+            }
+            else
+            {
+                slot->read_waiting = true; /* 读：协议栈在等首个 partial */
+            }
             return TUD_MSC_RET_ASYNC; /* 保持 WAIT_GATE，usb_msc_task 下一轮重试 */
         }
 
@@ -1276,10 +1708,22 @@ static int32_t usb_msc_transfer(BOOL is_write, DWORD lba, DWORD offset, void *bu
             usb_msc_slot_release(slot);
 
             // 瞬态（host queue 满）交给协议栈重投；其余按 sense 失败。
-            return (st == SSD_STATUS_BUSY) ? TUD_MSC_RET_BUSY : TUD_MSC_RET_ERROR;
+            // BUSY/ERROR 时缓冲仍归协议栈，不能在这里归还。
+            const int32_t ret = (st == SSD_STATUS_BUSY) ? TUD_MSC_RET_BUSY : TUD_MSC_RET_ERROR;
+
+            return ret;
         }
     }
 
+    if (is_write != false)
+    {
+        slot->buf_owned = true; /* 写 chunk 已交给本槽（ASYNC）；FTL 消费完释放时归还 ring */
+    }
+    else
+    {
+        /* 读：协议栈回调已返 ASYNC，正在等首个 partial（同步完成的组走 slot_complete）。 */
+        slot->read_waiting = true;
+    }
     return TUD_MSC_RET_ASYNC;
 }
 
@@ -1317,11 +1761,18 @@ static void usb_msc_slot_complete(usb_msc_slot_s *slot)
          * （挂起）才需要与之前的 ASYNC 返回配对。 */
         const BOOL ack_owed = (session_stale == false) && (slot->ack_sent == false);
 
+        /* 旧会话的读 chunk：协议栈已 reset，不会再有 IN 完成来 put；由本槽归还。
+         * 「未就绪但会话未变」会走 ack_owed 的 async_io_done(ERROR)，由协议栈 put。 */
+        if ((session_stale != false) && (slot->is_write == false) && (slot->buf != NULL))
+        {
+            usb_msc_ring_free_one(slot->buf);
+        }
+
         usb_msc_slot_release(slot);
 
         if (ack_owed)
         {
-            (void)tud_msc_async_io_done(TUD_MSC_RET_ERROR, false);
+            SSD_DISCARD(tud_msc_async_io_done(TUD_MSC_RET_ERROR, false));
         }
         return;
     }
@@ -1335,13 +1786,13 @@ static void usb_msc_slot_complete(usb_msc_slot_s *slot)
             usb_msc_note_latency(slot->submit_us);
             if (ok == false)
             {
-                (void)tud_msc_set_sense(USB_MSC_LUN, SCSI_SENSE_MEDIUM_ERROR, USB_SCSI_ASC_WRITE_ERROR, USB_SCSI_ASCQ_NONE);
+                SSD_DISCARD(tud_msc_set_sense(USB_MSC_LUN, SCSI_SENSE_MEDIUM_ERROR, USB_SCSI_ASC_WRITE_ERROR, USB_SCSI_ASCQ_NONE));
             }
 
             const DWORD length = slot->length;
 
             usb_msc_slot_release(slot);
-            (void)tud_msc_async_io_done((ok == true) ? (int32_t)length : TUD_MSC_RET_ERROR, false);
+            SSD_DISCARD(tud_msc_async_io_done((ok == true) ? (int32_t)length : TUD_MSC_RET_ERROR, false));
             return;
         }
 
@@ -1357,23 +1808,64 @@ static void usb_msc_slot_complete(usb_msc_slot_s *slot)
         return;
     }
 
-    if ((ok == true) && (slot->is_flush == false))
+    /* 读流式：组完成 = 数据全部有效（或失败）；剩余页此时都已在 stage 里。 */
+    if (slot->read_stream != false)
     {
-        memcpy(slot->usb_buffer, slot->bounce, slot->length);
+        slot->read_group_done = true;
+
+        if (ok != false)
+        {
+            slot->ready_mask = 0xFFFFFFFFUL; /* 全部 512B 段有效（≤32 段） */
+
+            if (slot->read_waiting != false)
+            {
+                const DWORD remain = slot->stream_total - slot->sent_len;
+
+                if (remain > 0U)
+                {
+                    slot->sent_len     = slot->stream_total;
+                    slot->read_waiting = false;
+                    SSD_DISCARD(tud_msc_async_io_done((int32_t)remain, false));
+                }
+            }
+
+            if (slot->sent_len >= slot->stream_total)
+            {
+                usb_msc_slot_release(slot);
+            }
+            return;
+        }
+
+        slot->read_error = true;
+
+        if (slot->read_waiting != false)
+        {
+            slot->read_waiting = false;
+            SSD_DISCARD(tud_msc_async_io_done(TUD_MSC_RET_ERROR, false));
+            usb_msc_slot_release(slot);
+        }
+        else if (slot->sent_len >= slot->stream_total)
+        {
+            /* 数据已全部交付：组才报错（迟到失败）——释放槽，不能永久挂住。 */
+            usb_msc_slot_release(slot);
+        }
+        return;
     }
-    else if (ok == false)
+
+    /* 非流式（当前只剩 FLUSH/控制）：成功回执为 0，失败按 sense。 */
+    if (ok == false)
     {
         /* 写失败已在上面分支处理（FUA 直接 sense / 非 FUA deferred）。这里只剩
-         * READ 与 FLUSH：不设 sense 时 TinyUSB 会默认报 NOT READY/0x3A
+         * FLUSH：不设 sense 时 TinyUSB 会默认报 NOT READY/0x3A
          * （MEDIUM NOT PRESENT），主机会误判介质不存在。 */
-        (void)tud_msc_set_sense(USB_MSC_LUN, SCSI_SENSE_MEDIUM_ERROR, usb_msc_slot_error_asc(slot), USB_SCSI_ASCQ_NONE);
+        SSD_DISCARD(tud_msc_set_sense(USB_MSC_LUN, SCSI_SENSE_MEDIUM_ERROR, usb_msc_slot_error_asc(slot), USB_SCSI_ASCQ_NONE));
     }
 
     /* FLUSH 无数据阶段：成功回执为 0（TinyUSB 侧已按命令类型区分 0 的语义）。 */
     const int32_t transfer_result = (ok == true) ? (slot->is_flush ? 0 : (int32_t)slot->length) : TUD_MSC_RET_ERROR;
 
     usb_msc_slot_release(slot);
-    (void)tud_msc_async_io_done(transfer_result, false);
+    SSD_DISCARD(tud_msc_async_io_done(transfer_result, false));
 }
 
 /**
@@ -1432,12 +1924,10 @@ void usb_msc_io_stats_print(void)
 void usb_msc_init(void)
 {
     /* 在 usb_device_init() 之前调用，USB ISR 尚未使能；可整体清零。
-     * 2 号槽是控制槽（FLUSH/UNMAP）：bounce 保持 NULL。 */
+     * 2 号槽是控制槽（FLUSH/UNMAP）：无数据缓冲。 */
     memset(s_slots, 0, sizeof(s_slots));
-    for (BYTE i = 0U; i < USB_MSC_SLOT_CONTROL; i++)
-    {
-        s_slots[i].bounce = s_slot_bounce[i];
-    }
+    memset(s_ring_cls, 0, sizeof(s_ring_cls)); /* 所有 chunk buffer 初始空闲 */
+    memset(s_ring_slot, 0, sizeof(s_ring_slot));
     s_cmd_lba              = 0U;
     s_cmd_blocks           = 0U;
     s_cmd_fua              = false;
@@ -1469,7 +1959,7 @@ void usb_msc_task(void)
         {
             usb_msc_slot_s *cand = &s_slots[i];
 
-            if ((cand->state == USB_MSC_SLOT_FREE) || ((done_mask & (1UL << i)) != 0U))
+            if ((cand->state == USB_MSC_SLOT_FREE) || (bit_mask_any(done_mask, BIT(i))))
             {
                 continue;
             }
@@ -1483,7 +1973,7 @@ void usb_msc_task(void)
         {
             break;
         }
-        done_mask |= (1UL << (BYTE)(slot - s_slots));
+        done_mask |= BIT(slot - s_slots);
 
         if (slot->state == USB_MSC_SLOT_WAIT_GATE)
         {
@@ -1503,7 +1993,7 @@ void usb_msc_task(void)
                 /* 挂起（会话未变）：命令作废，并配对之前的 ASYNC 返回。
                  * 会话结束的 WAIT_GATE 已在 apply 里退役，不会走到这里。 */
                 usb_msc_slot_release(slot);
-                (void)tud_msc_async_io_done(TUD_MSC_RET_ERROR, false);
+                SSD_DISCARD(tud_msc_async_io_done(TUD_MSC_RET_ERROR, false));
                 continue;
             }
 
@@ -1537,7 +2027,7 @@ void usb_msc_task(void)
                 {
                     usb_msc_note_submit_error(st, slot);
                     usb_msc_slot_release(slot);
-                    (void)tud_msc_async_io_done(TUD_MSC_RET_ERROR, false);
+                    SSD_DISCARD(tud_msc_async_io_done(TUD_MSC_RET_ERROR, false));
                     continue;
                 }
             }
@@ -1591,7 +2081,7 @@ void usb_msc_task(void)
         {
             slot->ack_sent = true;
             usb_msc_note_latency(slot->submit_us); /* 主机可见延迟 = submit → 回执 */
-            (void)tud_msc_async_io_done((int32_t)slot->length, false);
+            SSD_DISCARD(tud_msc_async_io_done((int32_t)slot->length, false));
         }
 
         if (complete == false)
@@ -1693,7 +2183,10 @@ void tud_msc_inquiry_cb(BYTE lun, BYTE vendor_id[8], BYTE product_id[16], BYTE p
  */
 BOOL tud_msc_test_unit_ready_cb(BYTE lun)
 {
-    return (lun == USB_MSC_LUN) && usb_msc_ready();
+    const BOOL lun_ok = (lun == USB_MSC_LUN);
+    const BOOL ready  = lun_ok && usb_msc_ready();
+
+    return ready;
 }
 
 /**
@@ -1762,11 +2255,13 @@ int32_t tud_msc_mode_sense_cb(BYTE lun, BYTE page, BYTE *buffer, WORD bufsize)
         return 0;
     }
 
-    buffer[0] = (BYTE)((4U + n) - 1U); /* mode data length = total - 1 */
-    buffer[1] = 0U;                    /* medium type */
-    buffer[2] = 0U;                    /* device-specific: not write protected */
-    buffer[3] = 0U;                    /* block descriptor length */
-    return (int32_t)(4U + n);
+    buffer[0]           = (BYTE)((4U + n) - 1U); /* mode data length = total - 1 */
+    buffer[1]           = 0U;                    /* medium type */
+    buffer[2]           = 0U;                    /* device-specific: not write protected */
+    buffer[3]           = 0U;                    /* block descriptor length */
+    const int32_t total = (int32_t)(4U + n);
+
+    return total;
 }
 
 /**
@@ -1780,11 +2275,13 @@ int32_t tud_msc_mode_sense_cb(BYTE lun, BYTE page, BYTE *buffer, WORD bufsize)
  */
 BOOL tud_msc_start_stop_cb(BYTE lun, BYTE power_condition, BOOL start, BOOL load_eject)
 {
-    (void)power_condition;
-    (void)start;
-    (void)load_eject;
+    SSD_DISCARD(power_condition);
+    SSD_DISCARD(start);
+    SSD_DISCARD(load_eject);
 
-    return lun == USB_MSC_LUN;
+    const BOOL supported = (lun == USB_MSC_LUN);
+
+    return supported;
 }
 
 /**
@@ -1795,7 +2292,9 @@ BOOL tud_msc_start_stop_cb(BYTE lun, BYTE power_condition, BOOL start, BOOL load
  */
 BOOL tud_msc_is_writable_cb(BYTE lun)
 {
-    return lun == USB_MSC_LUN;
+    const BOOL supported = (lun == USB_MSC_LUN);
+
+    return supported;
 }
 
 /**
@@ -1863,19 +2362,20 @@ int32_t tud_msc_scsi_cb(BYTE lun, BYTE const scsi_cmd[16], void *buffer, WORD bu
         return TUD_MSC_RET_ERROR;
     }
 
-    slot->start_ms   = delay_now_ms();
-    slot->is_write   = false;
-    slot->is_flush   = true;
-    slot->is_unmap   = false;
-    slot->order      = s_order_next++;
-    slot->lba        = 0U;
-    slot->offset     = 0U;
-    slot->length     = 0U;
-    slot->usb_buffer = NULL;
-    slot->ack_sent   = false;
-    slot->state      = USB_MSC_SLOT_WAIT_GATE;
+    slot->start_ms  = delay_now_ms();
+    slot->is_write  = false;
+    slot->is_flush  = true;
+    slot->is_unmap  = false;
+    slot->order     = s_order_next++;
+    slot->lba       = 0U;
+    slot->offset    = 0U;
+    slot->length    = 0U;
+    slot->buf       = NULL;
+    slot->buf_owned = false;
+    slot->ack_sent  = false;
+    slot->state     = USB_MSC_SLOT_WAIT_GATE;
 
-    (void)usb_msc_slot_gate_acquire(slot);
+    SSD_DISCARD(usb_msc_slot_gate_acquire(slot));
 
     if (ssd_host_queue_gate_allows(&g_ctrl.host_queue, SSD_HOST_OWNER_USB) == false)
     {
@@ -1908,7 +2408,7 @@ int32_t tud_msc_scsi_cb(BYTE lun, BYTE const scsi_cmd[16], void *buffer, WORD bu
 void tud_msc_read10_complete_cb(BYTE lun)
 {
     /* READ 的数据与状态已在 usb_msc_task() 里交付；完成回调不需要额外动作。 */
-    (void)lun;
+    SSD_DISCARD(lun);
 }
 
 /**
@@ -1920,7 +2420,7 @@ void tud_msc_write10_complete_cb(BYTE lun)
 {
     /* 不在这里 flush：每个 4KB 块都落盘会把 USB 写吞吐拖到 NAND 随机写水平。
      * 持久化由主机的 SYNCHRONIZE CACHE 驱动。 */
-    (void)lun;
+    SSD_DISCARD(lun);
 }
 
 /**
@@ -1941,7 +2441,7 @@ BYTE const *tud_descriptor_device_cb(void)
  */
 BYTE const *tud_descriptor_configuration_cb(BYTE index)
 {
-    (void)index;
+    SSD_DISCARD(index);
     return s_config_desc;
 }
 
@@ -1957,7 +2457,7 @@ WORD const *tud_descriptor_string_cb(BYTE index, WORD langid)
     static WORD desc_str[1U + USB_MSC_STRING_MAX_CHARS];
     BYTE        char_count;
 
-    (void)langid;
+    SSD_DISCARD(langid);
 
     if (index == 0U)
     {
@@ -1981,7 +2481,7 @@ WORD const *tud_descriptor_string_cb(BYTE index, WORD langid)
 
         for (BYTE i = 0U; i < char_count; i++)
         {
-            desc_str[1U + i] = (WORD)(BYTE)str[i];
+            desc_str[1U + i] = (BYTE)str[i];
         }
     }
 

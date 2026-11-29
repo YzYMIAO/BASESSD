@@ -44,6 +44,7 @@
 #include "pending.h"
 #include "read_recovery.h"
 #include "ssd_compiler.h"
+#include "ssd_types.h"
 #include "timer.h"
 #include "wear_leveling.h"
 
@@ -64,13 +65,37 @@ static DWORD neg_lba(DWORD offset)
     return ftl_ut_lba_base() + offset;
 }
 
+/* reboot 后 L2P region 可能异步加载：FTL_AGAIN 不是失败，泵到就绪再取 PBA。 */
+static DWORD neg_l2p_read_wait(DWORD lba)
+{
+    ftl_ctx_s  *ftl = ftl_ut_live();
+    const DWORD t0  = platform_now_ms();
+    DWORD       pba = NAND_PBA_INVALID;
+
+    for (;;)
+    {
+        const ftl_status_e st = l2p_read(ftl->cache, lba, &pba);
+
+        if (st == FTL_OK)
+        {
+            return pba;
+        }
+        munit_assert_int(st, ==, FTL_AGAIN);
+
+        timer_scheduler_poll();
+        ftl_service_pump();
+        ftl_service(ftl);
+        munit_assert_uint32(platform_now_ms() - t0, <, FTL_UT_IO_TIMEOUT_MS);
+    }
+}
+
 /* 8 LBA = 一个 pair 窗口（两 plane 各 4 CW）⇒ host 读建成一条 multi-plane 读命令。 */
 #define NEG_HOST_READ_OP OP_READ_PAGE_MULTI_PLANE_WITH_DATA_OUT
 
 static const char        *s_boot_fail_kind_values[] = {"probe_load", "scoped_degrade", "journal_scan", "journal_apply", NULL};
 static MunitParameterEnum s_boot_fail_kind_params[] = {
-    {(char *)"kind", s_boot_fail_kind_values},
-    {          NULL,                    NULL}
+    {"kind", s_boot_fail_kind_values},
+    {  NULL,                    NULL}
 };
 
 /* 单缓冲：期望值由 neg_byte 现场重算，读回直接覆盖源数据（AXI_RAM 在 combined UT
@@ -85,7 +110,7 @@ static BOOL s_destructive_active;
  * 后完全重合（C7 无区分力）。这里叠加 `off / FTL_IU_BYTES` 项，使每个 CW 的图案不同。 */
 static BYTE neg_byte(DWORD lba, DWORD off)
 {
-    return (BYTE)((lba * 29U + off * 17U + (off / FTL_IU_BYTES) * 53U) & 0xFFU);
+    return ((lba * 29U + off * 17U + (off / FTL_IU_BYTES) * 53U) & 0xFFU);
 }
 
 static void neg_fill(DWORD lba, DWORD count, BYTE *buf)
@@ -109,7 +134,7 @@ static void neg_fill_tag(DWORD lba, DWORD count, BYTE *buf, BYTE tag)
 {
     for (DWORD i = 0U; i < (count * FTL_IU_BYTES); i++)
     {
-        buf[i] = (BYTE)((lba * 29U + i * 17U + (i / FTL_IU_BYTES) * 53U + tag * 101U) & 0xFFU);
+        buf[i] = ((lba * 29U + i * 17U + (i / FTL_IU_BYTES) * 53U + tag * 101U) & 0xFFU);
     }
 }
 
@@ -117,7 +142,7 @@ static void neg_assert_tag(DWORD lba, DWORD count, const BYTE *buf, BYTE tag)
 {
     for (DWORD i = 0U; i < (count * FTL_IU_BYTES); i++)
     {
-        munit_assert_uint8(buf[i], ==, (BYTE)((lba * 29U + i * 17U + (i / FTL_IU_BYTES) * 53U + tag * 101U) & 0xFFU));
+        munit_assert_uint8(buf[i], ==, ((lba * 29U + i * 17U + (i / FTL_IU_BYTES) * 53U + tag * 101U) & 0xFFU));
     }
 }
 
@@ -163,9 +188,9 @@ static void neg_recover(void)
 {
     ftl_ctx_s *ftl = ftl_ut_live();
 
-    (void)ftl_take_deferred_error(ftl);
-    (void)ftl_ut_flush();
-    (void)ftl_take_deferred_error(ftl);
+    SSD_DISCARD(ftl_take_deferred_error(ftl));
+    SSD_DISCARD(ftl_ut_flush());
+    SSD_DISCARD(ftl_take_deferred_error(ftl));
 }
 
 /* 丢弃全部驻留行（同时清掉对应 region 的 CMT 条目），强制后续读走 NAND 的
@@ -337,10 +362,10 @@ static void neg_drain_to_clean(ftl_ctx_s *ftl)
         /* 先 quiesce：写确认/在飞 job 期间可能**新产生** dirty CMT，
          * 必须等它们落定后再 flush/CP，否则 CP 快照会漏掉这些条目。 */
         ftl_ut_quiesce(ftl);
-        (void)ftl_take_deferred_error(ftl);
+        SSD_DISCARD(ftl_take_deferred_error(ftl));
 
-        (void)ftl_ut_flush();
-        (void)ftl_take_deferred_error(ftl);
+        SSD_DISCARD(ftl_ut_flush());
+        SSD_DISCARD(ftl_take_deferred_error(ftl));
 
         if (ftl->cache->stats.cmt_dirty == 0U)
         {
@@ -541,11 +566,11 @@ static const super_block_s *neg_gc_pick_victim(ftl_ctx_s *ftl, BOOL need_full)
 
 static void *neg_setup(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ut_topology_init();
-    (void)ftl_ut_live();
+    SSD_DISCARD(ftl_ut_live());
     fi_reset();
     fi_wrap_reset();
     neg_prepare();
@@ -556,7 +581,7 @@ static void *neg_setup(const MunitParameter params[], void *data)
 
 static void neg_teardown(void *fixture)
 {
-    (void)fixture;
+    SSD_DISCARD(fixture);
 
     /* 注入状态是进程级的：先清注入，清理路径才能在正常状态下推进。 */
     fi_reset();
@@ -581,7 +606,7 @@ static void neg_teardown(void *fixture)
  */
 static void *neg_isolated_setup(const MunitParameter params[], void *data)
 {
-    (void)neg_setup(params, data);
+    SSD_DISCARD(neg_setup(params, data));
     neg_isolated_begin();
     return NULL;
 }
@@ -600,8 +625,8 @@ static void neg_isolated_teardown(void *fixture)
 
 static MunitResult test_alloc_fail_bounded(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     const DWORD lba = neg_lba(0U);
 
@@ -643,8 +668,8 @@ static MunitResult test_alloc_fail_bounded(const MunitParameter params[], void *
 
 static MunitResult test_l2p_load_fail_bounded(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     const DWORD lba = neg_lba(4096U);
 
@@ -705,8 +730,8 @@ static MunitResult test_l2p_load_fail_bounded(const MunitParameter params[], voi
 
 static MunitResult test_data_read_fail_bounded(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     const DWORD lba = neg_lba(128U);
 
@@ -752,8 +777,8 @@ static MunitResult test_data_read_fail_bounded(const MunitParameter params[], vo
 
 static MunitResult test_data_write_fail_bounded(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s  *ftl = ftl_ut_live();
     const DWORD lba = neg_lba(256U);
@@ -803,8 +828,8 @@ static MunitResult test_data_write_fail_bounded(const MunitParameter params[], v
 
 static MunitResult test_rr_read_fail_bounded(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     const DWORD lba = neg_lba(384U);
 
@@ -848,8 +873,8 @@ static MunitResult test_rr_read_fail_bounded(const MunitParameter params[], void
 
 static MunitResult test_fc_status_nand_fail(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s  *ftl = ftl_ut_live();
     const DWORD lba = neg_lba(512U);
@@ -887,8 +912,8 @@ static MunitResult test_fc_status_nand_fail(const MunitParameter params[], void 
 
 static MunitResult test_seq_gate_starve(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s  *ftl = ftl_ut_live();
     const DWORD lba = neg_lba(640U);
@@ -912,7 +937,7 @@ static MunitResult test_seq_gate_starve(const MunitParameter params[], void *dat
     req.complete_flag = &s_done;
     req.status_out    = &s_status;
 
-    (void)ftl_take_deferred_error(ftl);
+    SSD_DISCARD(ftl_take_deferred_error(ftl));
 
     /* 门控拒绝只影响**下发尝试**：`ftl_submit_write` 是非阻塞受理（组先入 pending，
      * 由 ftl_service 的补发步重试），被拒时入口仍返回 FTL_OK。持续拒绝 ⇒ 组不得完成；
@@ -993,8 +1018,8 @@ static BOOL neg_cp_abort_at(ftl_ctx_s *ftl, cp_phase_e phase, DWORD max_steps)
 
 static MunitResult test_cp_abort_phase(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s *ftl = ftl_ut_live();
 
@@ -1042,8 +1067,8 @@ static MunitResult test_cp_abort_phase(const MunitParameter params[], void *data
 
 static MunitResult test_cp_dir_ckpt_abort(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s  *ftl = ftl_ut_live();
     const DWORD lba = neg_lba(7168U);
@@ -1120,8 +1145,8 @@ static MunitResult test_cp_dir_ckpt_abort(const MunitParameter params[], void *d
 
 static MunitResult test_bbt_write_fail(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s *ftl   = ftl_ut_live();
     alc_s     *alloc = &ftl->alloc;
@@ -1169,8 +1194,8 @@ static MunitResult test_bbt_write_fail(const MunitParameter params[], void *data
 
 static MunitResult test_gc_read_fail_bounded(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s  *ftl = ftl_ut_live();
     const DWORD lba = neg_lba(2048U);
@@ -1223,8 +1248,8 @@ static MunitResult test_gc_read_fail_bounded(const MunitParameter params[], void
 
 static MunitResult test_gc_write_fail_bounded(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s  *ftl = ftl_ut_live();
     const DWORD lba = neg_lba(2560U);
@@ -1274,8 +1299,8 @@ static MunitResult test_gc_write_fail_bounded(const MunitParameter params[], voi
 
 static MunitResult test_gc_erase_fail_bounded(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s  *ftl = ftl_ut_live();
     const DWORD lba = neg_lba(3072U);
@@ -1327,8 +1352,8 @@ static MunitResult test_gc_erase_fail_bounded(const MunitParameter params[], voi
 
 static MunitResult test_l2p_read_error_degrades(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s  *ftl = ftl_ut_live();
     const DWORD lba = neg_lba(6144U);
@@ -1404,8 +1429,8 @@ static MunitResult test_l2p_read_error_degrades(const MunitParameter params[], v
 
 static MunitResult test_gc_read_unc_marks_bad(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s  *ftl  = ftl_ut_live();
     const DWORD lba  = neg_lba(3584U);
@@ -1437,7 +1462,7 @@ static MunitResult test_gc_read_unc_marks_bad(const MunitParameter params[], voi
         }
 
         ftl->mig_handle->state.failure.fail_gblock[p] = g;
-        ftl->mig_handle->state.failure.fail_count[p]  = (BYTE)(MIG_VICTIM_READ_FAIL_MAX - 1U);
+        ftl->mig_handle->state.failure.fail_count[p]  = (MIG_VICTIM_READ_FAIL_MAX - 1U);
     }
 
     munit_assert_uint8(first_plane, <, PLANE_NUM);
@@ -1453,7 +1478,7 @@ static MunitResult test_gc_read_unc_marks_bad(const MunitParameter params[], voi
     ftl_ut_trace_detail("gc unc: hits=%lu bad=%hu->%hu", hits, bad0, ftl->alloc.bad_count);
 
     munit_assert_uint32(hits, >, 0U);
-    munit_assert_uint16(ftl->alloc.bad_count, ==, (WORD)(bad0 + 1U));
+    munit_assert_uint16(ftl->alloc.bad_count, ==, (bad0 + 1U));
 
     munit_assert_true(ftl_block_is_bad(&ftl->alloc.blocks[gsrc_first]));
 
@@ -1480,8 +1505,8 @@ static MunitResult test_gc_read_unc_marks_bad(const MunitParameter params[], voi
 
 static MunitResult test_gc_batch_program_fail(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s  *ftl  = ftl_ut_live();
     alc_s      *a    = &ftl->alloc;
@@ -1494,7 +1519,7 @@ static MunitResult test_gc_batch_program_fail(const MunitParameter params[], voi
     /* 选一个**成对且有有效数据**的候选：单 plane victim 不走 cache-program 批，
      * 空 victim 直接擦，两者都会让注入永不命中。把不合格候选先搬走/回收，逼出
      * 成对候选；选择是成本排序的确定性函数，选完再启动 GC 仍是同一块。 */
-    (void)neg_gc_pick_victim(ftl, true);
+    SSD_DISCARD(neg_gc_pick_victim(ftl, true));
 
     /* 选 victim 的过程中搬走的单 plane 条目可能把 batch 关了（跨 job 保留）；
      * 本用例验证 batch 失败路径，必须在启动 GC 前复位。 */
@@ -1544,8 +1569,8 @@ static MunitResult test_gc_batch_program_fail(const MunitParameter params[], voi
 
 static MunitResult test_gc_l2p_load_wait_timeout(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s  *ftl = ftl_ut_live();
     const DWORD lba = neg_lba(5120U);
@@ -1593,8 +1618,8 @@ static MunitResult test_gc_l2p_load_wait_timeout(const MunitParameter params[], 
 
 static MunitResult test_flush_reports_journal_error(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s  *ftl = ftl_ut_live();
     const DWORD lba = neg_lba(2944U);
@@ -1638,8 +1663,8 @@ static MunitResult test_flush_reports_journal_error(const MunitParameter params[
 
 static MunitResult test_rr_mixed_plane_fail(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s  *ftl = ftl_ut_live();
     const DWORD lba = neg_lba(5632U);
@@ -1689,8 +1714,8 @@ static MunitResult test_rr_mixed_plane_fail(const MunitParameter params[], void 
 
 static MunitResult test_l2p_cmt_read_priority(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     const DWORD lba = neg_lba(6400U);
 
@@ -1724,8 +1749,8 @@ static MunitResult test_l2p_cmt_read_priority(const MunitParameter params[], voi
 
 static MunitResult test_l2p_idle_drain(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s  *ftl = ftl_ut_live();
     const DWORD lba = neg_lba(896U);
@@ -1763,8 +1788,8 @@ static MunitResult test_l2p_idle_drain(const MunitParameter params[], void *data
 
 static MunitResult test_l2p_flush_backpressure(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s  *ftl = ftl_ut_live();
     const DWORD lba = neg_lba(1024U);
@@ -1815,8 +1840,8 @@ static MunitResult test_l2p_flush_backpressure(const MunitParameter params[], vo
 
 static MunitResult test_boot_corrupt_cp_restore(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s  *ftl = ftl_ut_live();
     const DWORD lba = neg_lba(7680U);
@@ -1887,8 +1912,8 @@ static MunitResult test_boot_corrupt_cp_restore(const MunitParameter params[], v
 
 static MunitResult test_boot_no_rebuild_loop(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     const DWORD lba = neg_lba(7936U);
 
@@ -1920,8 +1945,8 @@ static MunitResult test_boot_no_rebuild_loop(const MunitParameter params[], void
 
 static MunitResult test_boot_degraded_reload(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s  *ftl = ftl_ut_live();
     const DWORD lba = neg_lba(2304U);
@@ -1971,8 +1996,8 @@ static MunitResult test_boot_degraded_reload(const MunitParameter params[], void
 
 static MunitResult test_iface_sparse_page(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s  *ftl = ftl_ut_live();
     const DWORD lba = neg_lba(1536U);
@@ -2036,8 +2061,8 @@ static MunitResult test_iface_sparse_page(const MunitParameter params[], void *d
 
 static MunitResult test_blank_ff_trim_rewrite(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s  *ftl = ftl_ut_live();
     const DWORD lba = ftl_ut_lba_base() & ~511U;
@@ -2074,8 +2099,8 @@ static MunitResult test_blank_ff_trim_rewrite(const MunitParameter params[], voi
 
 static MunitResult test_host_read_multiplane_stats(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s  *ftl = ftl_ut_live();
     const DWORD lba = neg_lba(2816U);
@@ -2087,11 +2112,8 @@ static MunitResult test_host_read_multiplane_stats(const MunitParameter params[]
     munit_assert_true(ftl_ut_flush());
     ftl_ut_reboot_from_media();
 
-    DWORD pba0 = 0U;
-    DWORD pba1 = 0U;
-
-    munit_assert_int(l2p_read(ftl->cache, lba, &pba0), ==, FTL_OK);
-    munit_assert_int(l2p_read(ftl->cache, lba + 4U, &pba1), ==, FTL_OK);
+    const DWORD pba0 = neg_l2p_read_wait(lba);
+    const DWORD pba1 = neg_l2p_read_wait(lba + 4U);
 
     const WORD g0 = ftl_pba_gblock(pba0);
     const WORD g1 = ftl_pba_gblock(pba1);
@@ -2105,8 +2127,8 @@ static MunitResult test_host_read_multiplane_stats(const MunitParameter params[]
     munit_assert_true(ftl_ut_host_read(lba, NEG_LBAS, s_neg_buf));
     neg_assert_tag(lba, NEG_LBAS, s_neg_buf, 1U);
 
-    munit_assert_uint16(ftl->alloc.blocks[g0].read_count, ==, (WORD)(r0 + 1U));
-    munit_assert_uint16(ftl->alloc.blocks[g1].read_count, ==, (WORD)(r1 + 1U));
+    munit_assert_uint16(ftl->alloc.blocks[g0].read_count, ==, r0 + 1U);
+    munit_assert_uint16(ftl->alloc.blocks[g1].read_count, ==, r1 + 1U);
 
     ftl_ut_trace_summary("neg: multi-plane read counts both gblocks");
     return MUNIT_OK;
@@ -2120,8 +2142,8 @@ static MunitResult test_host_read_multiplane_stats(const MunitParameter params[]
 
 static MunitResult test_md_alias_full_rebuild_repro(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s  *ftl = ftl_ut_live();
     const DWORD lba = neg_lba(3264U);
@@ -2157,8 +2179,8 @@ static MunitResult test_md_alias_full_rebuild_repro(const MunitParameter params[
 
 static MunitResult test_bbt_mark_bad_idempotent(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s *ftl = ftl_ut_live();
     alc_s     *a   = &ftl->alloc;
@@ -2206,11 +2228,11 @@ static MunitResult test_bbt_mark_bad_idempotent(const MunitParameter params[], v
     const WORD bad0 = a->bad_count;
 
     munit_assert_int(bbt_mark_bad(a, g), ==, FTL_OK);
-    munit_assert_uint16(a->bad_count, ==, (WORD)(bad0 + 1U));
+    munit_assert_uint16(a->bad_count, ==, (bad0 + 1U));
     munit_assert_true(ftl_block_is_bad(&a->blocks[g]));
 
     munit_assert_int(bbt_mark_bad(a, g), ==, FTL_OK); /* 终态幂等 */
-    munit_assert_uint16(a->bad_count, ==, (WORD)(bad0 + 1U));
+    munit_assert_uint16(a->bad_count, ==, (bad0 + 1U));
 
     munit_assert_int(bbt_store(a), ==, FTL_OK);
 
@@ -2231,8 +2253,8 @@ static MunitResult test_bbt_mark_bad_idempotent(const MunitParameter params[], v
 
 static MunitResult test_gc_partial_plane_erase_abort(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s  *ftl  = ftl_ut_live();
     const DWORD lba  = neg_lba(3328U);
@@ -2293,8 +2315,8 @@ static MunitResult test_gc_partial_plane_erase_abort(const MunitParameter params
 
 static MunitResult test_gc_systemic_read_fuse(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s  *ftl  = ftl_ut_live();
     const DWORD lba  = neg_lba(3456U);
@@ -2320,14 +2342,14 @@ static MunitResult test_gc_systemic_read_fuse(const MunitParameter params[], voi
     const WORD g = ftl_gblock(p, v->plane_blocks[p]);
 
     ftl->mig_handle->state.failure.fail_gblock[p]   = g;
-    ftl->mig_handle->state.failure.fail_count[p]    = (BYTE)(MIG_VICTIM_READ_FAIL_MAX - 1U);
-    ftl->mig_handle->state.failure.read_fail_streak = (BYTE)(MIG_SYSTEMIC_READ_FAIL_MAX - 1U);
+    ftl->mig_handle->state.failure.fail_count[p]    = (MIG_VICTIM_READ_FAIL_MAX - 1U);
+    ftl->mig_handle->state.failure.read_fail_streak = (MIG_SYSTEMIC_READ_FAIL_MAX - 1U);
 
     fi_arm_ex(FI_FC_STATUS_DATA, FI_KEY_ANY, NEG_STUCK, FC_CMD_STATUS_DATA_ERROR);
 
     munit_assert_true(neg_run_gc(ftl, 200000U));
 
-    munit_assert_uint16(ftl->alloc.bad_count, ==, (WORD)(bad0 + 1U));
+    munit_assert_uint16(ftl->alloc.bad_count, ==, (bad0 + 1U));
     munit_assert_true(ftl->mig_handle->state.failure.paused);
 
     /* 熔断后 urgent 请求不得再起 job。 */
@@ -2346,8 +2368,8 @@ static MunitResult test_gc_systemic_read_fuse(const MunitParameter params[], voi
 
 static MunitResult test_bbt_kick_candidates(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s *ftl = ftl_ut_live();
     alc_s     *a   = &ftl->alloc;
@@ -2387,8 +2409,8 @@ static MunitResult test_bbt_kick_candidates(const MunitParameter params[], void 
 
 static MunitResult test_journal_ring_erase_fail(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s *ftl = ftl_ut_live();
     l2p_jrn_s *j   = ftl->journal;
@@ -2438,7 +2460,7 @@ static MunitResult test_journal_ring_erase_fail(const MunitParameter params[], v
      * jrn_erase_failed 按 3 次失败逐个标坏、跳到下一块。 */
     fi_arm_ex(FI_FC_STATUS_PBA, FI_KEY_ANY, NEG_STUCK, FC_CMD_STATUS_NAND_FAIL);
 
-    j->handle.job.target_block = (BYTE)((cur + 1U) % JOURNAL_BLOCK_COUNT);
+    j->handle.job.target_block = ((cur + 1U) % JOURNAL_BLOCK_COUNT);
     j->handle.job.need_erase   = true;
 
     const DWORD hits0 = fi_hits(FI_FC_STATUS_PBA);
@@ -2455,21 +2477,21 @@ static MunitResult test_journal_ring_erase_fail(const MunitParameter params[], v
 
     for (BYTE b = 0U; b < JOURNAL_BLOCK_COUNT; b++)
     {
-        if ((BYTE)((cur + 1U + b) % JOURNAL_BLOCK_COUNT) != cur)
+        if (((cur + 1U + b) % JOURNAL_BLOCK_COUNT) != cur)
         {
-            munit_assert_uint8((j->handle.state.bad_mask & (1U << ((cur + 1U + b) % JOURNAL_BLOCK_COUNT))), !=, 0U);
+            munit_assert_uint8((j->handle.state.bad_mask & BIT((cur + 1U + b) % JOURNAL_BLOCK_COUNT)), !=, 0U);
             marked++;
         }
     }
 
     munit_assert_uint32(fi_hits(FI_FC_STATUS_PBA), >, hits0);
     munit_assert_uint8(j->handle.state.erase_fail_count, ==, 0U);
-    munit_assert_uint16(a->bad_count, ==, (WORD)(bad0 + ((WORD)marked * PLANE_NUM)));
+    munit_assert_uint16(a->bad_count, ==, bad0 + (marked * PLANE_NUM));
 
-    munit_assert_uint8(marked, ==, (BYTE)(JOURNAL_BLOCK_COUNT - 1U));
-    munit_assert_uint8(j->handle.state.bad_mask, ==, (BYTE)(((1U << JOURNAL_BLOCK_COUNT) - 1U) & ~(1U << cur)));
+    munit_assert_uint8(marked, ==, JOURNAL_BLOCK_COUNT - 1U);
+    munit_assert_uint8(j->handle.state.bad_mask, ==, (GENMASK(JOURNAL_BLOCK_COUNT - 1U, 0U) & (BYTE)~BIT(cur)));
     munit_assert_true(j->handle.state.ring_full);
-    munit_assert_uint8((j->handle.state.bad_mask & (1U << cur)), ==, 0U);
+    munit_assert_uint8((j->handle.state.bad_mask & BIT(cur)), ==, 0U);
 
     /* 还原本次 BAD（只验证路径，不消耗真实 Journal 候选块）。 */
     for (BYTE b = 0U; b < JOURNAL_BLOCK_COUNT; b++)
@@ -2517,8 +2539,8 @@ static MunitResult test_journal_ring_erase_fail(const MunitParameter params[], v
 
 static MunitResult test_l2p_pool_starve_flush(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s  *ftl = ftl_ut_live();
     const DWORD lba = neg_lba(3456U);
@@ -2578,8 +2600,8 @@ static MunitResult test_l2p_pool_starve_flush(const MunitParameter params[], voi
 
 static MunitResult test_md_backup_copy_corrupt(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s  *ftl = ftl_ut_live();
     const DWORD lba = neg_lba(3456U);
@@ -2624,8 +2646,8 @@ static MunitResult test_md_backup_copy_corrupt(const MunitParameter params[], vo
 
 static MunitResult test_gc_write_complete_fail_closes_cold(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s  *ftl  = ftl_ut_live();
     const DWORD lba  = neg_lba(3712U);
@@ -2717,8 +2739,8 @@ static MunitResult test_gc_write_complete_fail_closes_cold(const MunitParameter 
 
 static MunitResult test_host_group_exhaustion(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     static BYTE          s_group_buf[FTL_GROUP_MAX][FTL_IU_BYTES] NONCACHEABLE_BUFFER;
     static volatile BYTE s_group_done[FTL_GROUP_MAX];
@@ -2747,7 +2769,7 @@ static MunitResult test_host_group_exhaustion(const MunitParameter params[], voi
     DWORD              probe_pba = 0U;
     const ftl_status_e probe_st  = l2p_read(ftl->cache, base, &probe_pba);
 
-    ftl_ut_trace_detail("host group probe: base=%lu st=%d pba=0x%08lx loadhits=%lu l2pmax=%lu", base, probe_st, probe_pba, fi_hits(FI_L2P_LOAD_FAIL) - load_hits0, (DWORD)L2P_GLOBAL_LBA_MAX);
+    ftl_ut_trace_detail("host group probe: base=%lu st=%d pba=0x%08lx loadhits=%lu l2pmax=%llu", base, probe_st, probe_pba, fi_hits(FI_L2P_LOAD_FAIL) - load_hits0, L2P_GLOBAL_LBA_MAX);
 
     ftl_status_e first_ret[4];
 
@@ -2819,8 +2841,8 @@ static MunitResult test_host_group_exhaustion(const MunitParameter params[], voi
 
 static MunitResult test_mig_read_success_keeps_fail_count(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s  *ftl  = ftl_ut_live();
     const DWORD lba  = neg_lba(3904U);
@@ -2857,7 +2879,7 @@ static MunitResult test_mig_read_success_keeps_fail_count(const MunitParameter p
     ftl->mig_handle->state.failure.fail_gblock[p0] = g0;
     ftl->mig_handle->state.failure.fail_count[p0]  = 1U;
     ftl->mig_handle->state.failure.fail_gblock[p1] = g1;
-    ftl->mig_handle->state.failure.fail_count[p1]  = (BYTE)(MIG_VICTIM_READ_FAIL_MAX - 1U);
+    ftl->mig_handle->state.failure.fail_count[p1]  = (MIG_VICTIM_READ_FAIL_MAX - 1U);
 
     const DWORD hits0 = fi_hits(FI_FC_STATUS_PLANE);
 
@@ -2866,7 +2888,7 @@ static MunitResult test_mig_read_success_keeps_fail_count(const MunitParameter p
     munit_assert_true(neg_run_gc(ftl, 200000U));
 
     munit_assert_uint32(fi_hits(FI_FC_STATUS_PLANE), >, hits0);
-    munit_assert_uint16(ftl->alloc.bad_count, ==, (WORD)(bad0 + 1U));
+    munit_assert_uint16(ftl->alloc.bad_count, ==, (bad0 + 1U));
     munit_assert_true(ftl_block_is_bad(&ftl->alloc.blocks[g1]));
     munit_assert_uint8(ftl->mig_handle->state.failure.fail_count[p0], ==, 1U);
     munit_assert_uint8(ftl->mig_handle->state.failure.fail_count[p1], ==, 0U);
@@ -2887,8 +2909,8 @@ static MunitResult test_mig_read_success_keeps_fail_count(const MunitParameter p
 
 static MunitResult test_host_write_plane_fail(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s  *ftl  = ftl_ut_live();
     const DWORD lba  = neg_lba(512U);
@@ -2910,7 +2932,7 @@ static MunitResult test_host_write_plane_fail(const MunitParameter params[], voi
 
     /* host 写是 early-ack：程序/完成可能发生在 wbuf flush（drain 内）之后。
      * 注入必须先活到 drain 完成，不能在写函数返回后立刻 fi_reset。 */
-    (void)ftl_ut_host_write(lba, NEG_LBAS, s_neg_buf);
+    SSD_DISCARD(ftl_ut_host_write(lba, NEG_LBAS, s_neg_buf));
     neg_drain_to_clean(ftl);
 
     /* 先取命中数再 fi_reset：reset 会清零 hits，原写法断言恒为 0。 */
@@ -2933,36 +2955,36 @@ static MunitResult test_host_write_plane_fail(const MunitParameter params[], voi
 
     munit_assert_uint16(new_bad, ==, 1U);
     munit_assert_uint8(new_bad_plane, ==, 1U);
-    munit_assert_uint16(ftl->alloc.bad_count, ==, (WORD)(bad0 + 1U));
+    munit_assert_uint16(ftl->alloc.bad_count, ==, (bad0 + 1U));
 
     ftl_ut_trace_summary("neg: plane1 write failure marks only plane1 block (new_bad=%hu plane=%hu)", new_bad, new_bad_plane);
     return MUNIT_OK;
 }
 
 MunitTest g_negative_media_gc_tests[] = {
-    {                (char *)"alloc_fail_bounded",                 test_alloc_fail_bounded, neg_setup, neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {              (char *)"gc_read_fail_bounded",               test_gc_read_fail_bounded, neg_setup, neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {             (char *)"gc_write_fail_bounded",              test_gc_write_fail_bounded, neg_setup, neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {             (char *)"gc_erase_fail_bounded",              test_gc_erase_fail_bounded, neg_setup, neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {             (char *)"gc_read_unc_marks_bad",              test_gc_read_unc_marks_bad, neg_setup, neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    { (char *)"mig_read_success_keeps_fail_count",  test_mig_read_success_keeps_fail_count, neg_setup, neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {             (char *)"host_write_plane_fail",              test_host_write_plane_fail, neg_setup, neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {             (char *)"gc_batch_program_fail",              test_gc_batch_program_fail, neg_setup, neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {          (char *)"gc_l2p_load_wait_timeout",           test_gc_l2p_load_wait_timeout, neg_setup, neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {      (char *)"gc_partial_plane_erase_abort",       test_gc_partial_plane_erase_abort, neg_setup, neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {             (char *)"gc_systemic_read_fuse",              test_gc_systemic_read_fuse, neg_setup, neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {(char *)"gc_write_complete_fail_closes_cold", test_gc_write_complete_fail_closes_cold, neg_setup, neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {                                        NULL,                                    NULL,      NULL,         NULL,             MUNIT_TEST_OPTION_NONE, NULL},
+    {                "alloc_fail_bounded",                 test_alloc_fail_bounded, neg_setup, neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {              "gc_read_fail_bounded",               test_gc_read_fail_bounded, neg_setup, neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {             "gc_write_fail_bounded",              test_gc_write_fail_bounded, neg_setup, neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {             "gc_erase_fail_bounded",              test_gc_erase_fail_bounded, neg_setup, neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {             "gc_read_unc_marks_bad",              test_gc_read_unc_marks_bad, neg_setup, neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    { "mig_read_success_keeps_fail_count",  test_mig_read_success_keeps_fail_count, neg_setup, neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {             "host_write_plane_fail",              test_host_write_plane_fail, neg_setup, neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {             "gc_batch_program_fail",              test_gc_batch_program_fail, neg_setup, neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {          "gc_l2p_load_wait_timeout",           test_gc_l2p_load_wait_timeout, neg_setup, neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {      "gc_partial_plane_erase_abort",       test_gc_partial_plane_erase_abort, neg_setup, neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {             "gc_systemic_read_fuse",              test_gc_systemic_read_fuse, neg_setup, neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {"gc_write_complete_fail_closes_cold", test_gc_write_complete_fail_closes_cold, neg_setup, neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {                                NULL,                                    NULL,      NULL,         NULL,             MUNIT_TEST_OPTION_NONE, NULL},
 };
 
 MunitTest g_negative_media_l2p_tests[] = {
-    {  (char *)"l2p_load_fail_bounded",   test_l2p_load_fail_bounded, neg_setup, neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {(char *)"l2p_read_error_degrades", test_l2p_read_error_degrades, neg_setup, neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {  (char *)"l2p_cmt_read_priority",   test_l2p_cmt_read_priority, neg_setup, neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {         (char *)"l2p_idle_drain",          test_l2p_idle_drain, neg_setup, neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    { (char *)"l2p_flush_backpressure",  test_l2p_flush_backpressure, neg_setup, neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {  (char *)"l2p_pool_starve_flush",   test_l2p_pool_starve_flush, neg_setup, neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {                             NULL,                         NULL,      NULL,         NULL,             MUNIT_TEST_OPTION_NONE, NULL},
+    {  "l2p_load_fail_bounded",   test_l2p_load_fail_bounded, neg_setup, neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {"l2p_read_error_degrades", test_l2p_read_error_degrades, neg_setup, neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {  "l2p_cmt_read_priority",   test_l2p_cmt_read_priority, neg_setup, neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {         "l2p_idle_drain",          test_l2p_idle_drain, neg_setup, neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    { "l2p_flush_backpressure",  test_l2p_flush_backpressure, neg_setup, neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {  "l2p_pool_starve_flush",   test_l2p_pool_starve_flush, neg_setup, neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {                     NULL,                         NULL,      NULL,         NULL,             MUNIT_TEST_OPTION_NONE, NULL},
 };
 
 /* bbt_ring_erase_fail_advances — BBT ring 擦失败必须标坏并作废游标，不得原地重试（BBT-19）。
@@ -2975,8 +2997,8 @@ MunitTest g_negative_media_l2p_tests[] = {
 
 static MunitResult test_bbt_ring_erase_fail_advances(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s *ftl  = ftl_ut_live();
     alc_s     *a    = &ftl->alloc;
@@ -3030,7 +3052,7 @@ static MunitResult test_bbt_ring_erase_fail_advances(const MunitParameter params
     munit_assert_int(a->bbt.handle.phase, ==, BBT_JOB_IDLE);
     munit_assert_false(a->bbt.handle.waiting);
     munit_assert_false(a->bbt.cursor_valid);
-    munit_assert_uint16(a->bad_count, ==, (WORD)(bad0 + PLANE_NUM));
+    munit_assert_uint16(a->bad_count, ==, bad0 + PLANE_NUM);
 
     for (BYTE p = 0U; p < PLANE_NUM; p++)
     {
@@ -3059,7 +3081,7 @@ static MunitResult test_bbt_ring_erase_fail_advances(const MunitParameter params
     fi_reset();
     ftl_ut_reboot_from_media();
 
-    ftl_ut_trace_detail("bbt erase fail: ring blk=%hu write_idx=%hu -> BAD x%hhu, cursor invalid", block, write_idx0, (BYTE)PLANE_NUM);
+    ftl_ut_trace_detail("bbt erase fail: ring blk=%hu write_idx=%hu -> BAD x%hhu, cursor invalid", block, write_idx0, PLANE_NUM);
     ftl_ut_trace_summary("bbt erase fail: marks ring block BAD and invalidates cursor (no livelock)");
 
     return MUNIT_OK;
@@ -3068,8 +3090,8 @@ static MunitResult test_bbt_ring_erase_fail_advances(const MunitParameter params
 /* bbt_ring_reload_latest — BBT ring 多圈写后 reload 必须选最新 sequence（BBT-18）。 */
 static MunitResult test_bbt_ring_reload_latest(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s *ftl = ftl_ut_live();
     alc_s     *a   = &ftl->alloc;
@@ -3085,7 +3107,7 @@ static MunitResult test_bbt_ring_reload_latest(const MunitParameter params[], vo
     DWORD      last_seq = a->bbt.sequence;
 
     /* 多写一圈+2 条，强制 ring 轮转。 */
-    for (WORD i = 0U; i < (WORD)(total + 2U); i++)
+    for (WORD i = 0U; i < (total + 2U); i++)
     {
         bbt_dirty_note(a);
         munit_assert_int(bbt_store(a), ==, FTL_OK);
@@ -3104,8 +3126,8 @@ static MunitResult test_bbt_ring_reload_latest(const MunitParameter params[], vo
 /* bbt_metadata_empty_user_data_kept — 元数据区全空但用户区有数据时不得判空片（BBT-05）。 */
 static MunitResult test_bbt_metadata_empty_user_data_kept(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s *ftl = ftl_ut_live();
     BYTE       page[PAGE_MAIN_SIZE];
@@ -3114,8 +3136,8 @@ static MunitResult test_bbt_metadata_empty_user_data_kept(const MunitParameter p
 
     /* 用户区抽样点写一页，再擦掉全部固定元数据。 */
     const WORD start = FTL_METADATA_AREA_END;
-    const WORD span  = (WORD)(BLOCKS_PER_PLANE - start);
-    WORD       step  = (WORD)(span / 8U);
+    const WORD span  = BLOCKS_PER_PLANE - start;
+    WORD       step  = span / 8U;
     if (step == 0U)
     {
         step = 1U;
@@ -3127,7 +3149,7 @@ static MunitResult test_bbt_metadata_empty_user_data_kept(const MunitParameter p
     for (WORD block = 0U; block < FTL_METADATA_AREA_END; block++)
     {
         const DWORD pba = pba_make(ftl->topo.ch, ftl->topo.ce, ftl->topo.lun, block, 0U, 0U, 0U);
-        (void)ftl_sync_erase_block_multi_plane(pba);
+        SSD_DISCARD(ftl_sync_erase_block_multi_plane(pba));
     }
 
     munit_assert_true(bbt_medium_has_ftl_data(&ftl->alloc));
@@ -3138,8 +3160,8 @@ static MunitResult test_bbt_metadata_empty_user_data_kept(const MunitParameter p
 /* bbt_format_verify_runs — format --verify 路径必须可执行且保留 BBT 池（BBT-16）。 */
 static MunitResult test_bbt_format_verify_runs(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s *ftl = ftl_ut_live();
 
@@ -3151,8 +3173,8 @@ static MunitResult test_bbt_format_verify_runs(const MunitParameter params[], vo
 /* jrn_resume_cross_block_erase_fail — resume 跨块擦失败必须保留 need_erase，首次写不得落未擦页（BOOT-10）。 */
 static MunitResult test_jrn_resume_cross_block_erase_fail(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s *ftl = ftl_ut_live();
     l2p_jrn_s *j   = ftl->journal;
@@ -3166,7 +3188,7 @@ static MunitResult test_jrn_resume_cross_block_erase_fail(const MunitParameter p
 
     memset(&latest, 0, sizeof(latest));
     latest.block       = cur0;
-    latest.page        = (BYTE)(PAGES_PER_BLOCK - 1U);
+    latest.page        = PAGES_PER_BLOCK - 1U;
     latest.entry_count = 1U;
 
     j->handle.job.need_erase  = false;
@@ -3202,21 +3224,21 @@ static MunitResult test_jrn_resume_cross_block_erase_fail(const MunitParameter p
 }
 
 MunitTest g_negative_media_meta_tests[] = {
-    {(char *)"jrn_resume_cross_block_erase_fail", test_jrn_resume_cross_block_erase_fail,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {           (char *)"bbt_format_verify_runs",            test_bbt_format_verify_runs, neg_isolated_setup, neg_isolated_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {(char *)"bbt_metadata_empty_user_data_kept", test_bbt_metadata_empty_user_data_kept, neg_isolated_setup, neg_isolated_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {           (char *)"bbt_ring_reload_latest",            test_bbt_ring_reload_latest,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {                   (char *)"cp_abort_phase",                    test_cp_abort_phase,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {                (char *)"cp_dir_ckpt_abort",                 test_cp_dir_ckpt_abort,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {                   (char *)"bbt_write_fail",                    test_bbt_write_fail,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {      (char *)"flush_reports_journal_error",       test_flush_reports_journal_error,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {      (char *)"md_alias_full_rebuild_repro",       test_md_alias_full_rebuild_repro,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {          (char *)"bbt_mark_bad_idempotent",           test_bbt_mark_bad_idempotent,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {              (char *)"bbt_kick_candidates",               test_bbt_kick_candidates,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {     (char *)"bbt_ring_erase_fail_advances",      test_bbt_ring_erase_fail_advances,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {          (char *)"journal_ring_erase_fail",           test_journal_ring_erase_fail, neg_isolated_setup, neg_isolated_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {           (char *)"md_backup_copy_corrupt",            test_md_backup_copy_corrupt,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {                                       NULL,                                   NULL,               NULL,                  NULL,             MUNIT_TEST_OPTION_NONE, NULL},
+    {"jrn_resume_cross_block_erase_fail", test_jrn_resume_cross_block_erase_fail,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {           "bbt_format_verify_runs",            test_bbt_format_verify_runs, neg_isolated_setup, neg_isolated_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {"bbt_metadata_empty_user_data_kept", test_bbt_metadata_empty_user_data_kept, neg_isolated_setup, neg_isolated_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {           "bbt_ring_reload_latest",            test_bbt_ring_reload_latest,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {                   "cp_abort_phase",                    test_cp_abort_phase,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {                "cp_dir_ckpt_abort",                 test_cp_dir_ckpt_abort,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {                   "bbt_write_fail",                    test_bbt_write_fail,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {      "flush_reports_journal_error",       test_flush_reports_journal_error,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {      "md_alias_full_rebuild_repro",       test_md_alias_full_rebuild_repro,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {          "bbt_mark_bad_idempotent",           test_bbt_mark_bad_idempotent,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {              "bbt_kick_candidates",               test_bbt_kick_candidates,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {     "bbt_ring_erase_fail_advances",      test_bbt_ring_erase_fail_advances,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {          "journal_ring_erase_fail",           test_journal_ring_erase_fail, neg_isolated_setup, neg_isolated_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {           "md_backup_copy_corrupt",            test_md_backup_copy_corrupt,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {                               NULL,                                   NULL,               NULL,                  NULL,             MUNIT_TEST_OPTION_NONE, NULL},
 };
 
 /* boot_read_fail_policy — 启动期读失败的归因：probe 真读失败回退全量重建，降级只丢范围（BOOT-08/11/18/L2P-04）。
@@ -3233,7 +3255,7 @@ MunitTest g_negative_media_meta_tests[] = {
 
 static MunitResult test_boot_read_fail_policy(const MunitParameter params[], void *data)
 {
-    (void)data;
+    SSD_DISCARD(data);
 
     const char *kind = munit_parameters_get(params, "kind");
     ftl_ctx_s  *ftl  = ftl_ut_live();
@@ -3286,7 +3308,7 @@ static MunitResult test_boot_read_fail_policy(const MunitParameter params[], voi
         printf("\r\n[DIAG] CP failed phase=%lu region=%lu dirty=%d snapshot=0x%08lX\r\n", cp_fail_phase, region, l2p_region_dirty_live(ftl->cache, region), ftl->cp_handle->region_bitmap[local / 32U]);
     }
     munit_assert_false(cp_failed_before);
-    munit_assert_uint32(ftl->cp_handle->region_bitmap[local / 32U] & (1UL << (local % 32U)), !=, 0U);
+    munit_assert_uint32(ftl->cp_handle->region_bitmap[local / 32U] & BIT(local % 32U), !=, 0U);
 
     const DWORD prim = md_entry_find(ftl->metadata_dir, METADATA_TYPE_L2P_REGION, local);
     const DWORD back = md_backup_find(ftl->metadata_dir, local);
@@ -3397,8 +3419,8 @@ static MunitResult test_boot_read_fail_policy(const MunitParameter params[], voi
 /* boot_md_load_fail_refuses — 有效 CP 但 Directory 全部不可读时必须拒绝启动（BOOT-09）。 */
 static MunitResult test_boot_md_load_fail_refuses(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s  *ftl = ftl_ut_live();
     const DWORD lba = neg_lba(1024U);
@@ -3441,12 +3463,12 @@ static MunitResult test_boot_md_load_fail_refuses(const MunitParameter params[],
 /* boot_page0_hole_counts_full_block — page0 空白但 page1 有数据必须按整块处理（BOOT-06）。 */
 static MunitResult test_boot_page0_hole_counts_full_block(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s *ftl   = ftl_ut_live();
     const BYTE plane = 0U;
-    const WORD block = (WORD)(FTL_METADATA_AREA_END + 100U);
+    const WORD block = FTL_METADATA_AREA_END + 100U;
     BYTE       page[PAGE_MAIN_SIZE];
 
     memset(page, 0x3C, sizeof(page));
@@ -3463,8 +3485,8 @@ static MunitResult test_boot_page0_hole_counts_full_block(const MunitParameter p
 /* boot_cp_read_fail_refuses_format — CP 读失败必须拒绝格式化，不能擦整片（BOOT-03）。 */
 static MunitResult test_boot_cp_read_fail_refuses_format(const MunitParameter params[], void *data)
 {
-    (void)params;
-    (void)data;
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
 
     ftl_ctx_s *ftl = ftl_ut_live();
 
@@ -3484,26 +3506,26 @@ static MunitResult test_boot_cp_read_fail_refuses_format(const MunitParameter pa
 }
 
 MunitTest g_negative_media_boot_tests[] = {
-    { (char *)"boot_cp_read_fail_refuses_format",  test_boot_cp_read_fail_refuses_format, neg_isolated_setup, neg_isolated_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,                    NULL},
-    {(char *)"boot_page0_hole_counts_full_block", test_boot_page0_hole_counts_full_block, neg_isolated_setup, neg_isolated_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,                    NULL},
-    {        (char *)"boot_md_load_fail_refuses",         test_boot_md_load_fail_refuses, neg_isolated_setup, neg_isolated_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,                    NULL},
-    {          (char *)"boot_corrupt_cp_restore",           test_boot_corrupt_cp_restore,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,                    NULL},
-    {             (char *)"boot_no_rebuild_loop",              test_boot_no_rebuild_loop,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,                    NULL},
-    {             (char *)"boot_degraded_reload",              test_boot_degraded_reload,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,                    NULL},
-    {            (char *)"boot_read_fail_policy",             test_boot_read_fail_policy,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, s_boot_fail_kind_params},
-    {                                       NULL,                                   NULL,               NULL,                  NULL,             MUNIT_TEST_OPTION_NONE,                    NULL},
+    { "boot_cp_read_fail_refuses_format",  test_boot_cp_read_fail_refuses_format, neg_isolated_setup, neg_isolated_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,                    NULL},
+    {"boot_page0_hole_counts_full_block", test_boot_page0_hole_counts_full_block, neg_isolated_setup, neg_isolated_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,                    NULL},
+    {        "boot_md_load_fail_refuses",         test_boot_md_load_fail_refuses, neg_isolated_setup, neg_isolated_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,                    NULL},
+    {          "boot_corrupt_cp_restore",           test_boot_corrupt_cp_restore,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,                    NULL},
+    {             "boot_no_rebuild_loop",              test_boot_no_rebuild_loop,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,                    NULL},
+    {             "boot_degraded_reload",              test_boot_degraded_reload,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION,                    NULL},
+    {            "boot_read_fail_policy",             test_boot_read_fail_policy,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, s_boot_fail_kind_params},
+    {                               NULL,                                   NULL,               NULL,                  NULL,             MUNIT_TEST_OPTION_NONE,                    NULL},
 };
 
 MunitTest g_negative_media_if_tests[] = {
-    {    (char *)"data_read_fail_bounded",     test_data_read_fail_bounded,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {   (char *)"data_write_fail_bounded",    test_data_write_fail_bounded,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {      (char *)"rr_read_fail_bounded",       test_rr_read_fail_bounded,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {       (char *)"fc_status_nand_fail",        test_fc_status_nand_fail,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {           (char *)"seq_gate_starve",            test_seq_gate_starve,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {       (char *)"rr_mixed_plane_fail",        test_rr_mixed_plane_fail,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {         (char *)"iface_sparse_page",          test_iface_sparse_page, neg_isolated_setup, neg_isolated_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {     (char *)"blank_ff_trim_rewrite",      test_blank_ff_trim_rewrite,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {(char *)"host_read_multiplane_stats", test_host_read_multiplane_stats,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {     (char *)"host_group_exhaustion",      test_host_group_exhaustion,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {                                NULL,                            NULL,               NULL,                  NULL,             MUNIT_TEST_OPTION_NONE, NULL},
+    {    "data_read_fail_bounded",     test_data_read_fail_bounded,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {   "data_write_fail_bounded",    test_data_write_fail_bounded,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {      "rr_read_fail_bounded",       test_rr_read_fail_bounded,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {       "fc_status_nand_fail",        test_fc_status_nand_fail,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {           "seq_gate_starve",            test_seq_gate_starve,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {       "rr_mixed_plane_fail",        test_rr_mixed_plane_fail,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {         "iface_sparse_page",          test_iface_sparse_page, neg_isolated_setup, neg_isolated_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {     "blank_ff_trim_rewrite",      test_blank_ff_trim_rewrite,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {"host_read_multiplane_stats", test_host_read_multiplane_stats,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {     "host_group_exhaustion",      test_host_group_exhaustion,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {                        NULL,                            NULL,               NULL,                  NULL,             MUNIT_TEST_OPTION_NONE, NULL},
 };

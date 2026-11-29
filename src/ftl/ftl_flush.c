@@ -27,6 +27,7 @@
 #include "log.h"
 #include "metadata.h"
 #include "pending.h"
+#include "ssd_types.h"
 #include "timer.h"
 #include "wbuf.h"
 
@@ -126,7 +127,7 @@ void ftl_flush_begin(ftl_ctx_s *ftl)
 
     memset(&trigger, 0, sizeof(trigger));
     trigger.kind = WBUF_TRIGGER_FLUSH;
-    (void)wb_handle(ftl->wbuf, &trigger, NULL);
+    SSD_DISCARD(wb_handle(ftl->wbuf, &trigger, NULL));
 }
 
 /**
@@ -153,7 +154,7 @@ BOOL ftl_flush_step(ftl_ctx_s *ftl)
     wb_trigger.kind = WBUF_TRIGGER_MAYBE_FLUSH_IDLE;
 
     wb_status_s wb_status;
-    (void)wb_handle(ftl->wbuf, &wb_trigger, &wb_status);
+    SSD_DISCARD(wb_handle(ftl->wbuf, &wb_trigger, &wb_status));
 
     // ② L2P：继续 kick 本 owner 的脏行（受共享 credit 池门控）。
     l2p_owner_flush_kick(ftl->cache, die, L2P_CACHE_SIZE, true);
@@ -181,17 +182,17 @@ BOOL ftl_flush_step(ftl_ctx_s *ftl)
     // 无进展上限：wbuf / L2P / journal / 写确认任一项在推进就续期；连续 1 s 没有任何
     // 推进才判超时（满盘 flush 的正常时长可以超过 1 s，见 FTL_FLUSH_TIMEOUT_MS）。
     const DWORD now_ms = platform_now_ms();
-    DWORD       sig    = ((DWORD)ftl->cache_stream.seq.write.count) |
-                ((DWORD)ftl->cache_stream.seq.write_inflight << 4U) |
-                ((DWORD)wb_status.occupied << 8U) |
-                ((DWORD)wb_status.state << 12U) |
-                ((DWORD)(l2p_done ? 1U : 0U) << 16U) |
-                ((DWORD)(jrn_done ? 1U : 0U) << 17U) |
-                ((DWORD)(confirm_pending ? 1U : 0U) << 18U) |
-                ((DWORD)(cache_write_active ? 1U : 0U) << 19U);
+    DWORD       sig    = ftl->cache_stream.seq.write.count |
+                (ftl->cache_stream.seq.write_inflight << 4U) |
+                (wb_status.occupied << 8U) |
+                (wb_status.state << 12U) |
+                ((l2p_done ? 1U : 0U) << 16U) |
+                ((jrn_done ? 1U : 0U) << 17U) |
+                ((confirm_pending ? 1U : 0U) << 18U) |
+                ((cache_write_active ? 1U : 0U) << 19U);
 
     sig ^= (jrn_sequence_get(ftl->journal) * 2654435761U);
-    sig ^= ((DWORD)jrn_watermark_get(ftl->journal) << 7U);
+    sig ^= (jrn_watermark_get(ftl->journal) << 7U);
 
     if (sig != ftl->flush.progress)
     {
@@ -321,7 +322,7 @@ ftl_status_e ftl_trim_begin(ftl_ctx_s *ftl, DWORD lba, DWORD count)
     {
         return FTL_ERROR;
     }
-    if (((QWORD)lba + count) > (QWORD)FTL_LBA_MAX)
+    if ((lba > FTL_LBA_MAX) || (count > (FTL_LBA_MAX - lba)))
     {
         return FTL_ERROR;
     }
@@ -375,7 +376,7 @@ ftl_status_e ftl_trim_step(ftl_ctx_s *ftl)
             memset(&trigger, 0, sizeof(trigger));
             trigger.kind = WBUF_TRIGGER_DROP;
             trigger.lba  = l;
-            (void)wb_handle(ftl->wbuf, &trigger, NULL);
+            SSD_DISCARD(wb_handle(ftl->wbuf, &trigger, NULL));
 
             ftl->trim.lba++;
             processed++;
@@ -406,12 +407,12 @@ ftl_status_e ftl_trim_step(ftl_ctx_s *ftl)
         }
 
         // Journal 先于 L2P（同 host 写确认）；预留已保证 append 不触发页满分支。
-        (void)jrn_append(ftl->journal, l, old_pba, NAND_PBA_INVALID);
+        SSD_DISCARD(jrn_append(ftl->journal, l, old_pba, NAND_PBA_INVALID));
 
         const ftl_status_e wst = l2p_write(ftl->cache, l, NAND_PBA_INVALID);
 
         ASSERT(wst == FTL_OK);
-        (void)wst;
+        SSD_DISCARD(wst);
 
         // 有效计数在两步之后减：它只是 RAM 统计，不进 Journal。
         if (old_pba != NAND_PBA_INVALID)

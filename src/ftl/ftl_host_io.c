@@ -33,6 +33,7 @@
 #include "migrate.h"
 #include "pending.h"
 #include "ssd_compiler.h"
+#include "ssd_types.h"
 #include "timer.h"
 #include "wbuf.h"
 
@@ -194,7 +195,7 @@ static void host_seq_prefetch_pending(ftl_ctx_s *ftl, DWORD generation)
         return;
     }
 
-    (void)l2p_region_prefetch(ftl->cache, target);
+    SSD_DISCARD(l2p_region_prefetch(ftl->cache, target));
 }
 
 /* ── host_group ── */
@@ -216,16 +217,16 @@ static void SSD_CODE_FAST __attribute__((noinline)) host_group_stall_dump(const 
     const ftl_cache_seq_s *seq = &ftl->cache_stream.seq;
     const jrn_handle_s    *jrn = &ftl->journal->handle;
 
-    LOGE(LOG_TAG_FTL "stall: seq kind=%d act=%d drain=%d close=%d brk=%d wr=%hu next=%lu\r\n", (int)seq->kind, (int)seq->active, (int)seq->draining, (int)seq->close_requested, (int)seq->break_requested, seq->write.count, seq->next_lba);
+    LOGE(LOG_TAG_FTL "stall: seq kind=%d act=%d drain=%d close=%d brk=%d wr=%hu next=%lu\r\n", seq->kind, seq->active, seq->draining, seq->close_requested, seq->break_requested, seq->write.count, seq->next_lba);
 
-    LOGE(LOG_TAG_FTL "stall: jrn phase=%d erase=%d full=%d kind=%d ent=%hu seq=%lu jf=%lu\r\n", (int)jrn->job.phase, (int)jrn->job.need_erase, (int)jrn->state.ring_full, (int)jrn->state.page_kind, jrn->state.current_entry, jrn->state.sequence_counter, jrn_page_writes(ftl->journal));
+    LOGE(LOG_TAG_FTL "stall: jrn phase=%d erase=%d full=%d kind=%d ent=%hu seq=%lu jf=%lu\r\n", jrn->job.phase, jrn->job.need_erase, jrn->state.ring_full, jrn->state.page_kind, jrn->state.current_entry, jrn->state.sequence_counter, jrn_page_writes(ftl->journal));
 
     {
         fc_resource_stats_s rs;
         WORD                fpmin = 0U;
 
         memset(&rs, 0, sizeof(rs));
-        (void)fc_resource_stats_get(&rs);
+        SSD_DISCARD(fc_resource_stats_get(&rs));
 
         // per-plane 最小空闲块数（成对分配看的是最饿的那个 plane）。
         for (BYTE p = 0U; p < PLANE_NUM; p++)
@@ -238,7 +239,7 @@ static void SSD_CODE_FAST __attribute__((noinline)) host_group_stall_dump(const 
             }
         }
 
-        LOGE(LOG_TAG_FTL "stall: gi=%hu next=%lu/%lu wb_busy=%d pend=%hu free=%hu fpmin=%hu sb_open=%d np=%hhu p0=%02hhx fc cmd=%hu/%hu desc=%hu/%hu buf=%hu/%hu sq=%hu/%hu cq=%hu/%hu\r\n", gi, ftl->pending.groups[gi].next, ftl->pending.groups[gi].total, (int)(wb_is_idle(ftl->wbuf) == false), pend_slot_count(&ftl->pending), ftl->alloc.free_count, fpmin, (int)ftl->alloc.hot_sb.is_open, ftl->alloc.hot_sb.next_page, ftl->alloc.hot_sb.page0_programmed, rs.command_used, (WORD)FC_COMMAND_POOL_DEPTH, rs.descriptor_used, (WORD)FC_DESCRIPTOR_POOL_DEPTH, rs.buffer_used, (WORD)FC_BUFFER_POOL_DEPTH, rs.sq_used, (WORD)FC_SQ_DEPTH, rs.cq_used, (WORD)FC_CQ_DEPTH);
+        LOGE(LOG_TAG_FTL "stall: gi=%hu next=%lu/%lu wb_busy=%d pend=%hu free=%hu fpmin=%hu sb_open=%d np=%hhu p0=%02hhx fc cmd=%hu/%u desc=%hu/%u buf=%hu/%u sq=%hu/%u cq=%hu/%u\r\n", gi, ftl->pending.groups[gi].next, ftl->pending.groups[gi].total, (wb_is_idle(ftl->wbuf) == false), pend_slot_count(&ftl->pending), ftl->alloc.free_count, fpmin, ftl->alloc.hot_sb.is_open, ftl->alloc.hot_sb.next_page, ftl->alloc.hot_sb.page0_programmed, rs.command_used, FC_COMMAND_POOL_DEPTH, rs.descriptor_used, FC_DESCRIPTOR_POOL_DEPTH, rs.buffer_used, FC_BUFFER_POOL_DEPTH, rs.sq_used, FC_SQ_DEPTH, rs.cq_used, FC_CQ_DEPTH);
     }
 }
 
@@ -878,6 +879,8 @@ static ftl_status_e host_submit_common(ftl_ctx_s *ftl, const ftl_io_req_s *req, 
     g->completion.status_out      = req->status_out;
     g->completion.on_complete     = req->on_complete;
     g->completion.on_complete_ctx = req->on_complete_ctx;
+    g->completion.read_ready      = req->read_ready;
+    g->completion.read_ready_ctx  = req->read_ready_ctx;
 
     // 先更新顺序检测（纯 RAM，无 I/O），drain 后才真正起预取，给 host 读让资源。
     // 记 generation：drain 内 on_complete 可能重入 submit 并再次更新检测器。
@@ -948,7 +951,7 @@ ftl_status_e ftl_submit_write(ftl_ctx_s *ftl, const ftl_io_req_s *req)
  */
 void ftl_host_io_op_callback(ftl_ctx_s *ftl, const fc_cmd_status_s *completion, void *ctx)
 {
-    (void)ctx; /* host I/O 不登记request 表 */
+    SSD_DISCARD(ctx); /* host I/O 不登记request 表 */
 
     // cmd_id 由 NAND 从本命令回填；公共壳 fc_command_lookup 已断言
     // ID 在池内，恒返回非空指针。

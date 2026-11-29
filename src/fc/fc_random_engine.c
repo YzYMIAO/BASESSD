@@ -1,6 +1,7 @@
 #include "fc_random_engine.h"
 
 #include "assertion.h"
+#include "bit_ops.h"
 
 #include <stddef.h>
 #include <string.h>
@@ -88,12 +89,12 @@ static WORD fc_lfsr_step8(WORD lfsr, BYTE *out)
 
     for (i = 0U; i < 8U; i++)
     {
-        result = (BYTE)((result << 1U) | (lfsr & 1U));
+        result = ((result << 1U) | (lfsr & 1U)) & 0xFFU;
 
         // 反馈位 = bit0 ^ bit2 ^ bit3 ^ bit5（含被移出的 bit0）
-        const BYTE fb = (BYTE)((lfsr ^ (lfsr >> 2U) ^ (lfsr >> 3U) ^ (lfsr >> 5U)) & 1U);
+        const BYTE fb = (lfsr ^ (lfsr >> 2U) ^ (lfsr >> 3U) ^ (lfsr >> 5U)) & 1U;
 
-        lfsr = (WORD)((lfsr >> 1U) | ((WORD)fb << 15U));
+        lfsr = ((lfsr >> 1U) | (fb << 15U)) & 0xFFFFU;
     }
 
     *out = result;
@@ -113,23 +114,23 @@ static void fc_lfsr_tab_build(void)
         BYTE out[FC_LFSR_STEPS_PER_WORD];
         WORD state;
 
-        s_lfsr_tab.next_lo[v] = fc_lfsr_step8((WORD)v, &s_lfsr_tab.out_lo[v]);
-        s_lfsr_tab.next_hi[v] = fc_lfsr_step8((WORD)(v << 8U), &s_lfsr_tab.out_hi[v]);
+        s_lfsr_tab.next_lo[v] = fc_lfsr_step8(v, &s_lfsr_tab.out_lo[v]);
+        s_lfsr_tab.next_hi[v] = fc_lfsr_step8(v << 8U, &s_lfsr_tab.out_hi[v]);
 
-        state = (WORD)v;
+        state = v;
         for (BYTE k = 0U; k < FC_LFSR_STEPS_PER_WORD; k++)
         {
             state = fc_lfsr_step8(state, &out[k]);
         }
-        s_lfsr_tab.out4_lo[v]  = (DWORD)out[0] | ((DWORD)out[1] << 8U) | ((DWORD)out[2] << 16U) | ((DWORD)out[3] << 24U);
+        s_lfsr_tab.out4_lo[v]  = get_unaligned_le32(out);
         s_lfsr_tab.next4_lo[v] = state;
 
-        state = (WORD)(v << 8U);
+        state = v << 8U;
         for (BYTE k = 0U; k < FC_LFSR_STEPS_PER_WORD; k++)
         {
             state = fc_lfsr_step8(state, &out[k]);
         }
-        s_lfsr_tab.out4_hi[v]  = (DWORD)out[0] | ((DWORD)out[1] << 8U) | ((DWORD)out[2] << 16U) | ((DWORD)out[3] << 24U);
+        s_lfsr_tab.out4_hi[v]  = get_unaligned_le32(out);
         s_lfsr_tab.next4_hi[v] = state;
     }
 
@@ -144,18 +145,18 @@ static void fc_lfsr_tab_selfcheck(void)
 {
     static const WORD seeds[] = {1U, 0x1234U, 0xFFFFU};
 
-    for (BYTE s = 0U; s < (BYTE)(sizeof(seeds) / sizeof(seeds[0])); s++)
+    for (BYTE s = 0U; s < (sizeof(seeds) / sizeof(seeds[0])); s++)
     {
         WORD tab_state = seeds[s];
         WORD ref_state = seeds[s];
 
         for (BYTE i = 0U; i < 64U; i++)
         {
-            const WORD lo      = (WORD)(tab_state & 0xFFU);
-            const WORD hi      = (WORD)(tab_state >> 8U);
-            const BYTE tab_out = (BYTE)(s_lfsr_tab.out_lo[lo] ^ s_lfsr_tab.out_hi[hi]);
+            const WORD lo      = tab_state & 0xFFU;
+            const WORD hi      = tab_state >> 8U;
+            const BYTE tab_out = (s_lfsr_tab.out_lo[lo] ^ s_lfsr_tab.out_hi[hi]) & 0xFFU;
 
-            tab_state = (WORD)(s_lfsr_tab.next_lo[lo] ^ s_lfsr_tab.next_hi[hi]);
+            tab_state = s_lfsr_tab.next_lo[lo] ^ s_lfsr_tab.next_hi[hi];
 
             BYTE ref_out = 0U;
             ref_state    = fc_lfsr_step8(ref_state, &ref_out);
@@ -170,17 +171,17 @@ static void fc_lfsr_tab_selfcheck(void)
 
             for (BYTE i = 0U; i < 16U; i++)
             {
-                const WORD  lo       = (WORD)(tab4_state & 0xFFU);
-                const WORD  hi       = (WORD)(tab4_state >> 8U);
+                const WORD  lo       = tab4_state & 0xFFU;
+                const WORD  hi       = tab4_state >> 8U;
                 const DWORD mask     = s_lfsr_tab.out4_lo[lo] ^ s_lfsr_tab.out4_hi[hi];
-                const WORD  next     = (WORD)(s_lfsr_tab.next4_lo[lo] ^ s_lfsr_tab.next4_hi[hi]);
+                const WORD  next     = s_lfsr_tab.next4_lo[lo] ^ s_lfsr_tab.next4_hi[hi];
                 DWORD       ref_mask = 0U;
 
                 for (BYTE k = 0U; k < FC_LFSR_STEPS_PER_WORD; k++)
                 {
                     BYTE ref_out = 0U;
                     ref4_state   = fc_lfsr_step8(ref4_state, &ref_out);
-                    ref_mask |= (DWORD)ref_out << (8U * k);
+                    ref_mask |= ((DWORD)(ref_out) << (8U * k));
                 }
                 ASSERT(mask == ref_mask);
                 ASSERT(next == ref4_state);
@@ -198,11 +199,11 @@ static void fc_lfsr_tab_selfcheck(void)
  */
 static DWORD fc_lfsr_next4(WORD *state)
 {
-    const WORD  lo   = (WORD)(*state & 0xFFU);
-    const WORD  hi   = (WORD)(*state >> 8U);
+    const WORD  lo   = *state & 0xFFU;
+    const WORD  hi   = *state >> 8U;
     const DWORD mask = s_lfsr_tab.out4_lo[lo] ^ s_lfsr_tab.out4_hi[hi];
 
-    *state = (WORD)(s_lfsr_tab.next4_lo[lo] ^ s_lfsr_tab.next4_hi[hi]);
+    *state = s_lfsr_tab.next4_lo[lo] ^ s_lfsr_tab.next4_hi[hi];
     return mask;
 }
 
@@ -214,11 +215,11 @@ static DWORD fc_lfsr_next4(WORD *state)
  */
 static BYTE fc_lfsr_next(WORD *state)
 {
-    const WORD lo  = (WORD)(*state & 0xFFU);
-    const WORD hi  = (WORD)(*state >> 8U);
-    const BYTE out = (BYTE)(s_lfsr_tab.out_lo[lo] ^ s_lfsr_tab.out_hi[hi]);
+    const WORD lo  = *state & 0xFFU;
+    const WORD hi  = *state >> 8U;
+    const BYTE out = (s_lfsr_tab.out_lo[lo] ^ s_lfsr_tab.out_hi[hi]) & 0xFFU;
 
-    *state = (WORD)(s_lfsr_tab.next_lo[lo] ^ s_lfsr_tab.next_hi[hi]);
+    *state = s_lfsr_tab.next_lo[lo] ^ s_lfsr_tab.next_hi[hi];
     return out;
 }
 
@@ -245,7 +246,7 @@ static void fc_random_algo_transform(BYTE *data, WORD length, DWORD seed)
     }
 
     // 用 seed 初始化为非零 LFSR 状态
-    WORD lfsr_state = (WORD)(seed & 0xFFFFU);
+    WORD lfsr_state = seed & 0xFFFFU;
     if (lfsr_state == 0U)
     {
         lfsr_state = 1U;
@@ -257,7 +258,7 @@ static void fc_random_algo_transform(BYTE *data, WORD length, DWORD seed)
     // 只有 data 4 字节对齐时走该路径；未对齐输入保留逐字节回退。
     if (((uintptr_t)data & 3U) == 0U)
     {
-        while ((DWORD)index + 3U < (DWORD)length)
+        while (index + 3U < length)
         {
             const DWORD mask = fc_lfsr_next4(&lfsr_state);
             DWORD       word;
@@ -265,7 +266,7 @@ static void fc_random_algo_transform(BYTE *data, WORD length, DWORD seed)
             memcpy(&word, data + index, sizeof(word));
             word ^= mask;
             memcpy(data + index, &word, sizeof(word));
-            index = (WORD)(index + 4U);
+            index = index + 4U;
         }
     }
 

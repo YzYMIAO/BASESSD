@@ -19,6 +19,7 @@
 
 #include "assertion.h"
 #include "bbt.h"
+#include "bit_ops.h"
 #include "checkpoint.h"
 #include "fc_interface.h"
 #include "ftl.h"
@@ -26,6 +27,7 @@
 #include "gc.h"
 #include "log.h"
 #include "metadata.h"
+#include "ssd_types.h"
 
 #include <string.h>
 
@@ -353,7 +355,7 @@ static ftl_status_e pfr_format_verify_blocks(ftl_ctx_s *ftl)
         {
             bad++;
             LOGE(LOG_TAG_FLT "format --verify: gblock=%hu (plane=%hhu block=%hu) failed — mark BAD\r\n", g, plane, block);
-            (void)bbt_mark_bad(alloc, g);
+            SSD_DISCARD(bbt_mark_bad(alloc, g));
         }
 
         LOGI_IF((tested % 512U) == 0U, LOG_TAG_FLT "format --verify: %lu/%d blocks, bad=%lu\r\n", tested, FTL_BLOCK_TOTAL, bad);
@@ -384,7 +386,7 @@ static void pfr_refill_spare_pools(ftl_ctx_s *ftl)
 {
     for (BYTE p = 0U; p < PLANE_NUM; p++)
     {
-        (void)alc_spare_refill_from_free(&ftl->alloc, p);
+        SSD_DISCARD(alc_spare_refill_from_free(&ftl->alloc, p));
 
         const WORD n = alc_spare_get_count(&ftl->alloc, p);
 
@@ -607,7 +609,7 @@ static void pfr_valid_remove(void *ctx, DWORD pba, BOOL *ok)
         if (stats->sub_zero == 0U)
         {
             stats->sub_zero_g     = g;
-            stats->sub_zero_state = (BYTE)ftl_block_state(b);
+            stats->sub_zero_state = ftl_block_state(b);
         }
         if (stats->sub_zero < UINT32_MAX)
         {
@@ -1239,7 +1241,7 @@ static void pfr_probe_blocks(ftl_ctx_s *ftl, pfr_block_table_s *tbl, pfr_stats_s
         ftl_block_clear_valid(b);
         ftl_block_set_sb(b, FTL_BLOCK_NO_SB);
 
-        (void)pfr_close_block(ftl, plane, block, PAGES_PER_BLOCK, FTL_TEMP_HOT, stats);
+        SSD_DISCARD(pfr_close_block(ftl, plane, block, PAGES_PER_BLOCK, FTL_TEMP_HOT, stats));
         stats->anomalies++;
     }
 
@@ -1716,7 +1718,7 @@ static BOOL pfr_boot_scan(ftl_ctx_s *ftl, pfr_boot_scan_s *scan)
     // ① 扫 Journal 环形块池取最新页（只读）。三条路径都用它恢复写指针：
     // jrn_init 把写指针/序号复位到 (block0, page0)/1，而环形块并没有被擦，
     // 不接回去就会二次编程 + 序号回退。
-    (void)jrn_page_scan_latest(ftl->journal, &scan->ring, &scan->ring_read_error);
+    SSD_DISCARD(jrn_page_scan_latest(ftl->journal, &scan->ring, &scan->ring_read_error));
 
     // ② 找最新 Checkpoint。无有效记录 ⇒ 出厂首次启动。
     cp_header_s *cp = (cp_header_s *)scan->cp;
@@ -1780,7 +1782,7 @@ static pfr_plan_e pfr_boot_plan(const pfr_boot_scan_s *scan)
 
     // 判型必须用整页（page_seq + entry_count），只看页首会把「写→掉电」误判成
     // clean；环内有读失败页 ⇒ 不判 clean，保守走回放。
-    if ((scan->ring_read_error == false) && jrn_seq_ge(scan->cp->journal_sequence, (DWORD)(scan->ring.page_seq + scan->ring.entry_count)))
+    if ((scan->ring_read_error == false) && jrn_seq_ge(scan->cp->journal_sequence, (scan->ring.page_seq + scan->ring.entry_count)))
     {
         return PFR_PLAN_SNAPSHOT;
     }
@@ -1880,7 +1882,7 @@ static void pfr_boot_apply_region_bitmap(ftl_ctx_s *ftl, const cp_header_s *cp, 
 
         const DWORD local = l2p_global_to_local_region(line.region_id);
 
-        if ((cp->region_bitmap[local / 32U] & (1UL << (local & 31U))) == 0U)
+        if (bit_mask_any(cp->region_bitmap[local / 32U], BIT(local & 31U)) == false)
         {
             l2p_line_invalidate(ftl->cache, i);
         }
@@ -1889,7 +1891,7 @@ static void pfr_boot_apply_region_bitmap(ftl_ctx_s *ftl, const cp_header_s *cp, 
     // ② 按 bitmap 置位逐 region 预载。
     for (DWORD local = 0U; local < L2P_REGIONS_PER_INSTANCE; local++)
     {
-        if ((cp->region_bitmap[local / 32U] & (1UL << (local & 31U))) == 0U)
+        if (bit_mask_any(cp->region_bitmap[local / 32U], BIT(local & 31U)) == false)
         {
             continue;
         }
@@ -2067,7 +2069,7 @@ static void pfr_boot_execute(ftl_ctx_s *ftl, pfr_plan_e plan, const pfr_boot_sca
             {
                 if (plan == PFR_PLAN_REPLAY)
                 {
-                    const WORD fg     = (led.fail_pba != NAND_PBA_INVALID) ? ftl_pba_gblock(led.fail_pba) : (WORD)UINT16_MAX;
+                    const WORD fg     = (led.fail_pba != NAND_PBA_INVALID) ? ftl_pba_gblock(led.fail_pba) : UINT16_MAX;
                     const WORD vc_end = (fg < FTL_BLOCK_TOTAL) ? ftl->alloc.blocks[fg].valid_count : 0U;
                     const WORD lv_end = (fg < FTL_BLOCK_TOTAL) ? md_live_count(ftl->metadata_dir, fg) : 0U;
 

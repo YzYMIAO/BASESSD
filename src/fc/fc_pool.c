@@ -17,9 +17,13 @@
 #include "fc_pool.h"
 
 #include "assertion.h"
+#include "bit_ops.h"
+#include "dma.h" /* dma_mem_copy_2d：页级 2D 拷贝 */
 #include "fc_internal.h"
+#include "field_mask.h"
 #include "nand_interface.h"
 #include "ssd_compiler.h"
+#include "ssd_types.h"
 #include "stats.h"
 
 #include <string.h>
@@ -30,7 +34,7 @@
  * 与总线视图不一致；也保证地址落在 DMA 可达区（DMA1/2 访问不到 DTCM）。 */
 static fc_cmd_s           g_fc_command_pool[FC_COMMAND_POOL_DEPTH];
 static fc_desc_s          g_fc_descriptor_pool[FC_DESCRIPTOR_POOL_DEPTH];
-static fc_buffer_cw_arr_t g_fc_buffer_pool[FC_BUFFER_POOL_DEPTH] NONCACHEABLE_BUFFER;
+static fc_buffer_cw_arr_t g_fc_buffer_pool[FC_BUFFER_POOL_DEPTH] NONCACHEABLE_BUFFER __attribute__((aligned(32)));
 static fc_cmd_id_t        g_fc_descriptor_owner[FC_DESCRIPTOR_POOL_DEPTH];
 static fc_cmd_state_e     g_fc_command_state[FC_COMMAND_POOL_DEPTH];
 static fc_cmd_id_t        g_fc_command_free_next[FC_COMMAND_POOL_DEPTH];
@@ -152,8 +156,8 @@ void fc_pool_init(fc_ctl_s *controller)
 
 #if SSD_STATS_ENABLE
     memset(&s_stats_fc_alloc, 0, sizeof(s_stats_fc_alloc));
-    (void)stats_register("fc.pool", STATS_INST_NONE, controller, s_stats_fc_pool_names, STATS_ENTRY_COUNT(s_stats_fc_pool_names));
-    (void)stats_register("fc.alloc", STATS_INST_NONE, &s_stats_fc_alloc, s_stats_fc_alloc_names, STATS_ENTRY_COUNT(s_stats_fc_alloc_names));
+    stats_register("fc.pool", STATS_INST_NONE, controller, s_stats_fc_pool_names, STATS_ENTRY_COUNT(s_stats_fc_pool_names));
+    stats_register("fc.alloc", STATS_INST_NONE, &s_stats_fc_alloc, s_stats_fc_alloc_names, STATS_ENTRY_COUNT(s_stats_fc_alloc_names));
 #endif
 }
 
@@ -205,6 +209,48 @@ void fc_pool_command_state_set(fc_ctl_s *controller, fc_cmd_id_t cmd_id, fc_cmd_
                        current,
                        next);
     controller->command_state[cmd_id] = next;
+}
+
+/**
+ * @brief 设置命令的数据就绪状态（异步页拷贝流水唯一 setter）
+ *
+ * @param cmd_id 命令 ID
+ * @param state  目标状态
+ * @note 合法转移 NONE→PENDING、PENDING→READY/ERROR；非法转移 debug 停机、
+ *       release 拒绝写（保持原状态）。
+ */
+SSD_CODE_FAST void fc_command_copy_state_set(fc_cmd_id_t cmd_id, fc_cmd_copy_state_e state)
+{
+    ASSERT_REJECT_VOID(cmd_id < FC_COMMAND_POOL_DEPTH, "cmd copy state: id=%hu out of range", cmd_id);
+
+    fc_cmd_s *cmd = &g_fc_controller.command_pool[cmd_id];
+
+    ASSERT(cmd->cmd_id == cmd_id);
+
+    const fc_cmd_copy_state_e current = (fc_cmd_copy_state_e)cmd->copy_state;
+    BOOL                      allowed = false;
+
+    switch (state)
+    {
+        case FC_CMD_COPY_PENDING:
+            allowed = (current == FC_CMD_COPY_NONE);
+            break;
+        case FC_CMD_COPY_READY:
+            allowed = (current == FC_CMD_COPY_PENDING);
+            break;
+        case FC_CMD_COPY_ERROR:
+            allowed = (current == FC_CMD_COPY_PENDING);
+            break;
+        case FC_CMD_COPY_NONE:
+            allowed = true;
+            break;
+        default:
+            allowed = false;
+            break;
+    }
+
+    ASSERT_REJECT_VOID(allowed, "cmd copy state: cmd=%hu %d -> %d not allowed", cmd_id, current, state);
+    cmd->copy_state = (DWORD)state;
 }
 
 /**
@@ -269,6 +315,147 @@ static void fc_pool_descriptor_body_release(fc_ctl_s *controller, fc_desc_id_t d
     controller->descriptor_free_next[desc_id] = controller->descriptor_free_head;
     controller->descriptor_free_head          = desc_id;
     controller->descriptor_used--;
+}
+
+/**
+ * @brief 申请 count 个连续 ID 的 buffer（页级写用；失败无副作用）
+ *
+ * @param out   输出：升序 ID（count 个）
+ * @param count 1..FC_BUFFER_POOL_DEPTH
+ * @return true 成功；false 额度不足 / 无连续空闲
+ */
+SSD_CODE_FAST BOOL fc_buffer_alloc_run(fc_buf_id_t out[], BYTE count)
+{
+    fc_ctl_s *controller = &g_fc_controller;
+
+    ASSERT(out != NULL);
+    ASSERT((count > 0U) && (count <= FC_BUFFER_POOL_DEPTH));
+
+    WORD limit = FC_BUFFER_POOL_DEPTH;
+    if (s_alloc_class == FC_CMD_CLASS_BG)
+    {
+        limit -= FC_CMD_RESERVE_CRIT_BUFS;
+    }
+    if (controller->buffer_used + count > limit)
+    {
+        STATS_INC(s_stats_fc_alloc.buf_fail);
+        return false;
+    }
+
+    /* 找一段连续 FREE ID（flat 编号 = 数组下标）。 */
+    WORD start = FC_BUF_ID_INVALID;
+    WORD run   = 0U;
+    for (WORD i = 0U; (i < FC_BUFFER_POOL_DEPTH) && (run < count); i++)
+    {
+        if (controller->buffer_state[i] == FC_BUFFER_STATE_FREE)
+        {
+            if (run == 0U)
+            {
+                start = i;
+            }
+            run++;
+        }
+        else
+        {
+            run = 0U;
+        }
+    }
+    if (run < count)
+    {
+        STATS_INC(s_stats_fc_alloc.buf_fail);
+        return false;
+    }
+
+    /* 从 free 链摘除这 count 个 ID，并登记为 OCCUPIED / owner INVALID。 */
+    WORD prev  = FC_BUF_ID_INVALID;
+    WORD cur   = controller->buffer_free_head;
+    WORD taken = 0U;
+    while ((cur < FC_BUFFER_POOL_DEPTH) && (taken < count))
+    {
+        const WORD next = controller->buffer_free_next[cur];
+
+        if ((cur >= start) && (cur < (WORD)(start + count)))
+        {
+            if (prev == FC_BUF_ID_INVALID)
+            {
+                controller->buffer_free_head = next;
+            }
+            else
+            {
+                controller->buffer_free_next[prev] = next;
+            }
+            controller->buffer_state[cur] = FC_BUFFER_STATE_OCCUPIED;
+            controller->buffer_owner[cur] = FC_CMD_ID_INVALID;
+            out[cur - start]              = cur;
+            taken++;
+        }
+        else
+        {
+            prev = cur;
+        }
+        cur = next;
+    }
+
+    ASSERT(taken == count);
+    controller->buffer_used += count;
+    if (controller->buffer_used > controller->buffer_high)
+    {
+        controller->buffer_high = controller->buffer_used;
+    }
+    return true;
+}
+
+/**
+ * @brief 归还 fc_buffer_alloc_run 申请的一组 buffer
+ *
+ * @param ids   连续 ID（升序）
+ * @param count 个数
+ */
+SSD_CODE_FAST void fc_buffer_release_run(const fc_buf_id_t ids[], BYTE count)
+{
+    ASSERT(ids != NULL);
+
+    for (BYTE i = 0U; i < count; i++)
+    {
+        fc_buffer_release(ids[i]);
+    }
+}
+
+/**
+ * @brief 启动一次异步 2D 拷贝：host 连续页 → 一组连续 FC buffer 的 USER 区
+ *
+ * @param ids   连续 ID（升序；count 个）
+ * @param src   count × 512B 连续源页
+ * @param count 1..CW_TOTAL_MAX
+ * @param owner 平台拷贝通道归属 cookie
+ * @return true 已启动；false 参数非法 / ID 不连续 / 通道忙 / DMA 失败
+ * @note 异步（仅主循环启动）。目的 USER 区在非缓存段；源 clean 由平台层完成。
+ */
+SSD_CODE_FAST BOOL fc_buffer_start_page_copy(const fc_buf_id_t ids[], const void *src, BYTE count, const void *owner)
+{
+    ASSERT(ids != NULL);
+    ASSERT(src != NULL);
+    ASSERT((count > 0U) && (count <= CW_TOTAL_MAX));
+
+    for (BYTE i = 0U; i < count; i++)
+    {
+        ASSERT(ids[i] < FC_BUFFER_POOL_DEPTH);
+        ASSERT(g_fc_controller.buffer_state[ids[i]] == FC_BUFFER_STATE_OCCUPIED);
+        if (i > 0U)
+        {
+            ASSERT(ids[i] == (fc_buf_id_t)(ids[i - 1U] + 1U)); /* 2D 拷贝要求连续槽 */
+            if (ids[i] != (fc_buf_id_t)(ids[i - 1U] + 1U))
+            {
+                return false;
+            }
+        }
+    }
+
+    BYTE *dst = fc_buffer_get_user_data(ids[0]);
+
+    const BOOL copied = (dma_mem_copy_2d_start(dst, FC_BUFFER_POOL_STRIDE, src, FC_BUFFER_USER_SIZE, FC_BUFFER_USER_SIZE, count, owner) == FUNC_STATUS_SUCCESS);
+
+    return copied;
 }
 
 /**
@@ -447,7 +634,7 @@ BOOL fc_pool_chain_check(const fc_ctl_s *controller, fc_cmd_id_t cmd_id)
         return false;
     }
 
-    (void)fc_command_plane_span(cmd, &plane_first, &plane_last);
+    SSD_DISCARD(fc_command_plane_span(cmd, &plane_first, &plane_last));
     if (plane_first >= PLANE_NUM)
     {
         return false;
@@ -478,14 +665,14 @@ BOOL fc_pool_chain_check(const fc_ctl_s *controller, fc_cmd_id_t cmd_id)
         {
             return false;
         }
-        if ((seen & (1UL << n)) != 0UL)
+        if (bit_mask_any(seen, BIT(n)))
         {
             return false;
         }
-        seen |= (1UL << n);
+        seen |= BIT(n);
 
         /* 同一 plane 的所有 desc 必须指向同一物理位置——一个 plane 一次只访问一个块/页。 */
-        if ((planes_with_desc & (1U << plane)) == 0U)
+        if (bit_mask_any(planes_with_desc, BIT(plane)) == false)
         {
             plane_row[plane] = paa_with_plane(paa_page_base(descriptor->paa), plane);
             planes_with_desc |= (1U << plane);
@@ -522,7 +709,7 @@ BOOL fc_pool_chain_check(const fc_ctl_s *controller, fc_cmd_id_t cmd_id)
     {
         if (nand_operation_has_data(cmd->config.operation) != 0U)
         {
-            const BYTE all_planes = (BYTE)((1U << cmd->config.multi_plane) - 1U);
+            const BYTE all_planes = SSD_FIELD_MASK(cmd->config.multi_plane);
 
             if ((planes_with_desc & all_planes) != all_planes)
             {
@@ -545,6 +732,27 @@ BOOL fc_pool_chain_check(const fc_ctl_s *controller, fc_cmd_id_t cmd_id)
     }
 
     return true;
+}
+
+/**
+ * @brief 命令槽位回 FREE（不含 desc/buffer）
+ *
+ * 单点维护 command_used / free 链 / cmd_id；调用者负责先处理链。
+ *
+ * @param controller FC 控制器
+ * @param cmd_id 命令 ID（已校验在池内）
+ */
+static void fc_pool_command_slot_release(fc_ctl_s *controller, fc_cmd_id_t cmd_id)
+{
+    ASSERT(controller->command_used > 0U);
+
+    memset(&controller->command_pool[cmd_id], 0, sizeof(controller->command_pool[cmd_id]));
+    /* memset 会清掉 cmd_id；槽位号在 FREE 状态仍保留，是否可操作由 command_state 判定。 */
+    controller->command_pool[cmd_id].cmd_id = cmd_id;
+    fc_pool_command_state_set(controller, cmd_id, FC_COMMAND_STATE_FREE);
+    controller->command_free_next[cmd_id] = controller->command_free_head;
+    controller->command_free_head         = cmd_id;
+    controller->command_used--;
 }
 
 /**
@@ -581,14 +789,62 @@ void fc_pool_command_release(fc_ctl_s *controller, fc_cmd_id_t cmd_id)
     // desc_id 是位域取不了地址，故按值传入；命令体随后整体清零。
     fc_pool_chain_release_all(controller, (fc_desc_id_t)cmd->desc_id);
 
-    ASSERT(controller->command_used > 0U);
-    memset(&controller->command_pool[cmd_id], 0, sizeof(controller->command_pool[cmd_id]));
-    /* memset 会清掉 cmd_id；槽位号在 FREE 状态仍保留，是否可操作由 command_state 判定。 */
-    controller->command_pool[cmd_id].cmd_id = cmd_id;
-    fc_pool_command_state_set(controller, cmd_id, FC_COMMAND_STATE_FREE);
-    controller->command_free_next[cmd_id] = controller->command_free_head;
-    controller->command_free_head         = cmd_id;
-    controller->command_used--;
+    fc_pool_command_slot_release(controller, cmd_id);
+}
+
+/**
+ * @brief 回滚尚未提交的上层 buffer 命令：释放 desc/命令槽，保留 buffer
+ *
+ * 每条 desc 的 buffer 若归属本命令且 buf_own 带 ALLOC_BY_UPPER：owner 清回
+ * INVALID、状态保持 OCCUPIED、desc buffer_id 抹 INVALID；随后释放 desc 本体。
+ * 这样调用者仍持有 buffer ID，可以重新建链或显式 `fc_buffer_release()`。
+ *
+ * @param controller FC 控制器
+ * @param cmd_id 命令 ID
+ */
+void fc_pool_command_release_keep_buffers(fc_ctl_s *controller, fc_cmd_id_t cmd_id)
+{
+    ASSERT(controller != NULL);
+    ASSERT_REJECT_VOID(cmd_id < FC_COMMAND_POOL_DEPTH, "keep buffers: id=%hu out of range", cmd_id);
+
+    fc_cmd_s      *cmd   = &controller->command_pool[cmd_id];
+    fc_cmd_state_e state = controller->command_state[cmd_id];
+    ASSERT(cmd->cmd_id == cmd_id);
+
+    if (state == FC_COMMAND_STATE_FREE)
+    {
+        return;
+    }
+    ASSERT_REJECT_VOID(state == FC_COMMAND_STATE_ALLOCATED, "keep buffers: cmd=%hu state=%d", cmd_id, state);
+    ASSERT_REJECT_VOID((cmd->config.buf_own & FC_BUF_OWN_ALLOC_BY_UPPER) != 0U, "keep buffers: cmd=%hu not upper-owned", cmd_id);
+
+    fc_desc_id_t desc_id = (fc_desc_id_t)cmd->desc_id;
+
+    for (WORD steps = 0U; (desc_id < FC_DESCRIPTOR_POOL_DEPTH) && (steps < FC_DESCRIPTOR_POOL_DEPTH); steps++)
+    {
+        fc_desc_s         *descriptor = &controller->descriptor_pool[desc_id];
+        fc_buf_id_t        buffer_id  = (fc_buf_id_t)descriptor->buffer_id;
+        const fc_desc_id_t next_id    = (fc_desc_id_t)descriptor->next_id;
+
+        if (buffer_id != FC_BUF_ID_INVALID)
+        {
+            if (controller->buffer_owner[buffer_id] == cmd_id)
+            {
+                controller->buffer_owner[buffer_id] = FC_CMD_ID_INVALID;
+            }
+            else
+            {
+                fc_pool_buffer_release(controller, buffer_id, cmd_id);
+            }
+            descriptor->buffer_id = FC_BUF_ID_INVALID;
+        }
+
+        fc_pool_descriptor_body_release(controller, desc_id);
+        desc_id = next_id;
+    }
+
+    ASSERT_REJECT_VOID(desc_id == FC_DESC_ID_INVALID, "keep buffers: chain not empty cmd=%hu", cmd_id);
+    fc_pool_command_slot_release(controller, cmd_id);
 }
 
 /**
@@ -787,7 +1043,7 @@ fc_status_e fc_command_configure_descriptor_with_buffer(fc_cmd_id_t cmd_id, BYTE
     ASSERT(cmd->cmd_id == cmd_id);
 
 #ifndef NDEBUG
-    (void)fc_command_plane_span(cmd, &plane_first, &plane_last);
+    SSD_DISCARD(fc_command_plane_span(cmd, &plane_first, &plane_last));
     ASSERT((cw < CW_NUM) && (plane >= plane_first) && (plane < plane_last));
     ASSERT(paa_to_plane(row_paa) == plane);
 #endif
@@ -913,6 +1169,11 @@ void fc_command_release(fc_cmd_id_t cmd_id)
     fc_pool_command_release(&g_fc_controller, cmd_id);
 }
 
+void fc_command_release_keep_buffers(fc_cmd_id_t cmd_id)
+{
+    fc_pool_command_release_keep_buffers(&g_fc_controller, cmd_id);
+}
+
 /**
  * @brief 释放上层预申请的 buffer（尚未挂到命令上）
  *
@@ -943,7 +1204,9 @@ BYTE *fc_buffer_get_user_data(fc_buf_id_t buffer_id)
     base = &g_fc_controller.buffer_pool[buffer_id][0];
 
     // 对外只暴露 USER 数据区，跳过 META(4) + CRC(4)
-    return base + FC_BUFFER_USER_OFFSET;
+    BYTE *user = base + FC_BUFFER_USER_OFFSET;
+
+    return user;
 }
 
 /**
@@ -1037,7 +1300,9 @@ BYTE *fc_buffer_get_meta(fc_cmd_id_t cmd_id, BYTE cw_index)
 
         if (paa_to_cw(d->paa) == cw_index)
         {
-            return (d->buffer_id != FC_BUF_ID_INVALID) ? &g_fc_controller.buffer_pool[d->buffer_id][0] : NULL;
+            BYTE *slot_base = (d->buffer_id != FC_BUF_ID_INVALID) ? &g_fc_controller.buffer_pool[d->buffer_id][0] : NULL;
+
+            return slot_base;
         }
         did = (fc_desc_id_t)d->next_id;
     }
@@ -1102,7 +1367,9 @@ BOOL fc_cmd_all_cw_empty_get(fc_cmd_id_t cmd_id)
         desc_id = (fc_desc_id_t)descriptor->next_id;
     }
 
-    return (n > 0U);
+    const BOOL any = (n > 0U);
+
+    return any;
 }
 
 /**

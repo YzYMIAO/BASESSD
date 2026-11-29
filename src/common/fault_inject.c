@@ -28,7 +28,7 @@ static fi_slot_s s_fi[FI_FAULT_NUM];
 
 void fi_reset(void)
 {
-    for (BYTE i = 0U; i < (BYTE)FI_FAULT_NUM; i++)
+    for (BYTE i = 0U; i < FI_FAULT_NUM; i++)
     {
         s_fi[i].left    = 0U;
         s_fi[i].key     = FI_KEY_ANY;
@@ -56,9 +56,9 @@ void fi_arm_ex(fi_fault_e f, DWORD key, DWORD count, DWORD arg)
 void fi_arm_ex2(fi_fault_e f, DWORD key, DWORD key_alt, DWORD count, DWORD arg)
 {
     // 枚举由调用者自己持有（测试代码的编译期常量）⇒ 越界属编程错误（C5 / H34）。
-    ASSERT((DWORD)f < (DWORD)FI_FAULT_NUM);
+    ASSERT(f < FI_FAULT_NUM);
 
-    if ((DWORD)f >= (DWORD)FI_FAULT_NUM)
+    if (f >= FI_FAULT_NUM)
     {
         return; // release UT：测试侧内部 API，越界直接忽略（不静默改介质）
     }
@@ -71,7 +71,7 @@ void fi_arm_ex2(fi_fault_e f, DWORD key, DWORD key_alt, DWORD count, DWORD arg)
 
 static BOOL fi_take_key(fi_fault_e f, DWORD key, DWORD *out_arg)
 {
-    if ((DWORD)f >= (DWORD)FI_FAULT_NUM)
+    if (f >= FI_FAULT_NUM)
     {
         return false;
     }
@@ -115,7 +115,7 @@ BOOL fi_take_ex(fi_fault_e f, DWORD key, DWORD *out_arg)
 
 DWORD fi_hits(fi_fault_e f)
 {
-    if ((DWORD)f >= (DWORD)FI_FAULT_NUM)
+    if (f >= FI_FAULT_NUM)
     {
         return 0U;
     }

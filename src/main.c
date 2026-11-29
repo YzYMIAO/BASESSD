@@ -35,6 +35,7 @@
 #include "pc_sample.h" /* 上一轮 PC 采样环的启动快照与提示 */
 #include "platform.h"
 #include "runtime.h"
+#include "ssd_types.h"
 #include "stack_guard.h"
 #include "stats.h"
 #include "stm32h7xx_hal.h"
@@ -146,9 +147,9 @@ SYS_LOOP_STATS_LIST(SYS_LOOP_STATS_CHECK)
 
 static void boot_section(const char *name)
 {
-    (void)usart_log_write("--- ", sizeof("--- ") - 1U);
-    (void)usart_log_write(name, strlen(name));
-    (void)usart_log_write(" ---\r\n", sizeof(" ---\r\n") - 1U);
+    SSD_DISCARD(usart_log_write("--- ", sizeof("--- ") - 1U));
+    SSD_DISCARD(usart_log_write(name, strlen(name)));
+    SSD_DISCARD(usart_log_write(" ---\r\n", sizeof(" ---\r\n") - 1U));
 }
 
 /* controller 分区：FC 池 / 拓扑 / 数据通路配置汇总（器件就绪后打印）。 */
@@ -192,7 +193,7 @@ static DWORD sys_stats_progress(void)
  * 可跨软复位保留（VBAT 未供电时 BKPSRAM 不可用）。 */
 static void boot_report_banner(void)
 {
-    (void)usart_log_write(g_boot_banner, sizeof(g_boot_banner) - 1U);
+    SSD_DISCARD(usart_log_write(g_boot_banner, sizeof(g_boot_banner) - 1U));
     fault_report_boot();
 
     /* 上一轮若留有 PC 采样环，提示一条；详细序列/排行由 CLI `pc` 打印。 */
@@ -486,7 +487,7 @@ void ssd_runtime_pump(void)
     }
     else
     {
-        (void)fc_service(); /* 回退路径不消费 FC 状态；H30 显式丢弃。 */
+        SSD_DISCARD(fc_service()); /* 回退路径不消费 FC 状态；H30 显式丢弃。 */
     }
 
     /* Controller 自己的异步命令（FLUSH / TRIM）：每轮推进 + 完成回执。
@@ -548,7 +549,7 @@ int main(void)
     if (sys_result != FUNC_STATUS_SUCCESS)
     {
         /* 时钟或串口初始化失败：串口可能不可用，尽力输出一句后停机。 */
-        (void)usart_log_write("sys_init failed\r\n", sizeof("sys_init failed\r\n") - 1U);
+        SSD_DISCARD(usart_log_write("sys_init failed\r\n", sizeof("sys_init failed\r\n") - 1U));
         while (1)
         {
         }
@@ -558,7 +559,7 @@ int main(void)
      * 必须在任务注册与首次 poll 之前运行；失败则全系统毫秒时基冻结，必须停机。 */
     if (!timer_port_hw_init(BOARD_TIM6_ARR, BOARD_TIM6_PSC))
     {
-        (void)usart_log_write("timer heartbeat init failed\r\n", sizeof("timer heartbeat init failed\r\n") - 1U);
+        SSD_DISCARD(usart_log_write("timer heartbeat init failed\r\n", sizeof("timer heartbeat init failed\r\n") - 1U));
         while (1)
         {
         }
@@ -653,7 +654,7 @@ int main(void)
     }
 
 #if SSD_STATS_ENABLE
-    (void)stats_register("sys.loop", STATS_INST_NONE, &s_stats_loop, s_stats_loop_names, STATS_ENTRY_COUNT(s_stats_loop_names));
+    stats_register("sys.loop", STATS_INST_NONE, &s_stats_loop, s_stats_loop_names, STATS_ENTRY_COUNT(s_stats_loop_names));
 #endif
 
     /* ── 主循环（裸机 superloop，无中断参与）──

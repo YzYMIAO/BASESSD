@@ -20,11 +20,15 @@
 
 #include "assertion.h"
 #include "bbt.h"
+#include "bit_ops.h"
+#include "delay.h" /* delay_time_now_us（rd_copy_us 直方图） */
+#include "field_mask.h"
 #include "ftl.h"
 #include "ftl_fc_interface.h"
 #include "ftl_op.h"
 #include "log.h"
 #include "read_recovery.h"
+#include "ssd_types.h"
 
 #include <string.h>
 
@@ -202,7 +206,7 @@ ftl_status_e ftl_confirm_write(ftl_ctx_s *ftl, const ftl_page_desc_s *d, BOOL *l
     // 页对基址：8 个 LBA 属于同一 region ⇒ 就绪只需探一次（原来逐 CW 8 次）。
     ASSERT(ftl_lba_is_pair_aligned(d->lba));
 
-    const DWORD mask = d->cw_bitmap & ((1U << FTL_LBA_PER_PAIR) - 1U);
+    const DWORD mask = d->cw_bitmap & SSD_FIELD_MASK(FTL_LBA_PER_PAIR);
 
     if ((mask != 0U) && (l2p_entries_is_ready(ftl->cache, d->lba, mask) == false))
     {
@@ -259,7 +263,7 @@ ftl_status_e ftl_confirm_write(ftl_ctx_s *ftl, const ftl_page_desc_s *d, BOOL *l
     /* ── 先 Journal（掉电回放顺序），再一次性更新 L2P 行 ── */
     for (BYTE bit = 0U; bit < FTL_LBA_PER_PAIR; bit++)
     {
-        if ((mask & (1U << bit)) == 0U)
+        if (bit_mask_any(mask, BIT(bit)) == false)
         {
             continue;
         }
@@ -284,7 +288,7 @@ ftl_status_e ftl_confirm_write(ftl_ctx_s *ftl, const ftl_page_desc_s *d, BOOL *l
         }
         else
         {
-            (void)jrn_append(ftl->journal, l, oldp[bit], newp[bit]);
+            SSD_DISCARD(jrn_append(ftl->journal, l, oldp[bit], newp[bit]));
         }
     }
 
@@ -294,11 +298,11 @@ ftl_status_e ftl_confirm_write(ftl_ctx_s *ftl, const ftl_page_desc_s *d, BOOL *l
     const ftl_status_e wst = l2p_entries_write(ftl->cache, d->lba, mask, newp);
 
     ASSERT(wst == FTL_OK);
-    (void)wst;
+    SSD_DISCARD(wst);
 
     for (BYTE bit = 0U; bit < FTL_LBA_PER_PAIR; bit++)
     {
-        if ((mask & (1U << bit)) == 0U)
+        if (bit_mask_any(mask, BIT(bit)) == false)
         {
             continue;
         }
@@ -437,6 +441,32 @@ void ftl_confirm_service(ftl_ctx_s *ftl)
 /* ── host_io ── */
 
 /**
+ * @brief 读页就绪通知：向组登记的回调报告一个读 subop 的数据已就位
+ *
+ * @param ftl     实例
+ * @param pending 已完成的读 subop
+ * @note 读的 owners 恒为单组；失败不在此回调（由组完成结算）。
+ */
+static void ftl_read_ready_note(ftl_ctx_s *ftl, const pend_req_s *pending)
+{
+    for (WORD gi = 0U; gi < FTL_GROUP_MAX; gi++)
+    {
+        if ((pending->owners & ftl_group_bit(gi)) == 0U)
+        {
+            continue;
+        }
+
+        const pend_group_s *g = &ftl->pending.groups[gi];
+
+        if (g->completion.read_ready != NULL)
+        {
+            g->completion.read_ready(g->completion.read_ready_ctx, (QWORD)pending->lba, (DWORD)pending->n_cw);
+        }
+        return;
+    }
+}
+
+/**
  * @brief 读成功：按链序把数据拷给 caller。
  * desc 链序 == LBA 升序（plane-major + 段内 CW 升序，与 LBA 的 [plane][cw] 布局同序）
  * ⇒ 按链序连续拷出即 LBA 序。
@@ -454,12 +484,31 @@ void ftl_confirm_service(ftl_ctx_s *ftl)
 ssd_status_e ftl_host_io_read_ok(ftl_ctx_s *ftl, fc_cmd_s *cmd, pend_req_s *pending, WORD cmd_id)
 {
     DWORD data_size = FTL_IU_BYTES * pending->n_cw; /* 子操作字节数 */
+#if SSD_STATS_ENABLE
+    DWORD      copy_start_us = 0U;
+    const BOOL copy_timed    = delay_time_now_us(&copy_start_us);
+#endif
 
     if (ftl_cmd_read_data(cmd, pending->buffer, data_size) != FTL_OK)
     {
         LOGE(LOG_TAG_FTL "read data short lba=%lu cmd=%hu\r\n", pending->lba, cmd_id);
         return SSD_STATUS_IO_ERROR;
     }
+
+#if SSD_STATS_ENABLE
+    if (copy_timed != false)
+    {
+        DWORD copy_end_us = 0U;
+
+        if (delay_time_now_us(&copy_end_us) != false)
+        {
+            stats_hist_observe(&ftl->stats.rd_copy_us, copy_end_us - copy_start_us);
+        }
+    }
+#endif
+
+    /* 数据已在 host buffer：通知流式读的页就绪（在组完成之前逐页交付）。 */
+    ftl_read_ready_note(ftl, pending);
 
     // Read Recovery：逐 plane 记录 ECC 与 read disturb，用于预测性退役。
     // ⚠ 不能只记 `ftl_cmd_pba()` 的首个 desc：一个 multi-plane 子操作在 Policy B 下
@@ -584,7 +633,7 @@ void ftl_host_io_write_fail(ftl_ctx_s *ftl, pend_req_s *pending, const fc_cmd_st
         }
         if (fc_cw_status_has_error(d->status))
         {
-            bad_plane_mask |= (1U << paa_to_plane(d->paa));
+            bad_plane_mask |= BIT(paa_to_plane(d->paa));
         }
         did = d->next_id;
     }
@@ -593,28 +642,28 @@ void ftl_host_io_write_fail(ftl_ctx_s *ftl, pend_req_s *pending, const fc_cmd_st
     {
         // 没有逐 CW 失败位（如无 desc 的命令）：按 plane0 表项标坏。
         // 带 desc 的 program 现在由 FC 把 NAND per-CW FAIL 并进 desc ⇒ 正常走上面的掩码。
-        bad_plane_mask = (1U << pba_to_plane(pending->new_pba));
+        bad_plane_mask = BIT(pba_to_plane(pending->new_pba));
     }
 
     char stbuf[48];
 
-    (void)fc_cmd_status_str(completion->status, stbuf, sizeof(stbuf));
+    SSD_DISCARD(fc_cmd_status_str(completion->status, stbuf, sizeof(stbuf)));
     LOGW(LOG_TAG_FTL "program-fail lba=%lu pl=0x%lx st=%s\r\n", pending->lba, bad_plane_mask, stbuf);
 
     if (((bad_plane_mask & 0x1U) != 0U) && (pending->new_pba != NAND_PBA_INVALID))
     {
         alc_trace_record(&ftl->alloc, pending->lba, pending->new_pba, ALC_TRACE_PROGRAM_FAIL);
         alc_trace_dump(&ftl->alloc, pending->lba, pending->new_pba);
-        (void)bbt_mark_bad(&ftl->alloc, ftl_pba_gblock(pending->new_pba));
+        SSD_DISCARD(bbt_mark_bad(&ftl->alloc, ftl_pba_gblock(pending->new_pba)));
     }
     if (((bad_plane_mask & 0x2U) != 0U) && (pending->new_pba1 != NAND_PBA_INVALID))
     {
         alc_trace_record(&ftl->alloc, pending->lba, pending->new_pba1, ALC_TRACE_PROGRAM_FAIL);
         alc_trace_dump(&ftl->alloc, pending->lba, pending->new_pba1);
-        (void)bbt_mark_bad(&ftl->alloc, ftl_pba_gblock(pending->new_pba1));
+        SSD_DISCARD(bbt_mark_bad(&ftl->alloc, ftl_pba_gblock(pending->new_pba1)));
     }
 
-    (void)alc_super_close(&ftl->alloc, FTL_TEMP_HOT);
+    SSD_DISCARD(alc_super_close(&ftl->alloc, FTL_TEMP_HOT));
 }
 
 /* ── write ── */

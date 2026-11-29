@@ -10,6 +10,7 @@
 
 #include "common.h"
 #include "pc_sample.h" /* 每次 SysTick 采被中断 PC（死循环定位） */
+#include "ssd_types.h"
 
 #include <string.h>
 
@@ -274,7 +275,7 @@ func_status_e sys_port_clock_init(void)
         return FUNC_STATUS_ERROR;
     }
 
-    (void)HAL_PWREx_EnableUSBVoltageDetector();
+    SSD_DISCARD(HAL_PWREx_EnableUSBVoltageDetector());
     /*
      * Crash Records 通过 BKPSRAM（备份 SRAM）在软复位后保留。
      * 要使 VDD 掉电后数据不丢，需要 VBAT 引脚供电并打开备份稳压器。
@@ -321,8 +322,8 @@ void SysTick_Handler(void)
 #ifdef USE_FULL_ASSERT
 void assert_failed(BYTE *file, DWORD line)
 {
-    (void)file;
-    (void)line;
+    SSD_DISCARD(file);
+    SSD_DISCARD(line);
     while (1)
     {
     }

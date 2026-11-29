@@ -59,7 +59,8 @@ typedef struct FTL_STATISTICS_S
     DWORD total_writes;   /* 累计 host 编程次数（功能量：mig 判 host 写流） */
     DWORD dangling_total; /* L2P 指向 valid_count==0 的累计覆盖写次数 */
 #if SSD_STATS_ENABLE
-    DWORD deferred_taken; /* host 取走 deferred error 的次数（非 FUA 写迟到失败） */
+    DWORD        deferred_taken; /* host 取走 deferred error 的次数（非 FUA 写迟到失败） */
+    stats_hist_s rd_copy_us;     /* 读 FC→host 拷贝延迟（µs） */
 #endif
 } ftl_stats_s;
 

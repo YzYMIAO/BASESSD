@@ -46,6 +46,11 @@ typedef uint64_t QWORD;
  * 项目代码统一用 BOOL；`bool` 只在本 typedef 与第三方/厂商边界出现。 */
 typedef bool BOOL;
 
+/* ── 显式丢弃（H30 / H34）──
+ * `SSD_DISCARD(x)` = `(void)(x)`：对返回值或 ASSERT 后未用的形参评值并丢弃，
+ * 用名字把「有意丢弃」写出来。它不改变 H38：恒被丢弃的返回值应改函数为 void。 */
+#define SSD_DISCARD(x) ((void)(x))
+
 /* ── 位掩码判断（H15）──
  * `bit_mask_any` = 任一位置位；`bit_mask_all` = 指定位全部置位。
  * 两个语义只差一个运算符，手写时靠人眼分辨；这里用名字把语义写出来。

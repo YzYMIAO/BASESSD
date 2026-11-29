@@ -12,8 +12,10 @@
  * 显式 flush / 空闲时**一次编程**（两 plane 都有数据即一条 multi-plane）⇒ 写指针
  * 按页推进，页内利用率回到 100%。
  *
- * data[slot] 的 slot = plane*CW_NUM + cw（与 LBA 低 3 位同构，见 ftl_lba_pair_slot），
- * occupied 逐位标记有效槽。owners 记录「哪些组向本页贡献过」——一页可能由多个组拼成，
+ * buf[slot] 的 slot = plane*CW_NUM + cw（与 LBA 低 3 位同构，见 ftl_lba_pair_slot），
+ * occupied 逐位标记有效槽。slot 有效 ⇔ buf[slot] 是已申请的 FC buffer；buffer 在
+ * APPEND 时持有（owner INVALID），flush 成功提交后所有权转给命令。
+ * owners 记录「哪些组向本页贡献过」——一页可能由多个组拼成，
  * 完成时必须**逐组**递减在飞数（见 pend_group_subop_finish_multi）。
  *
  * ⚠ 掉电语义（无电容）：缓冲里的数据**不落 journal/L2P**——只有 flush 编程成功的
@@ -28,10 +30,11 @@
  *   只持有 allocator / pending 表 / migrate handle 三个窄指针，调用它们的 owner API。
  */
 
-#include "allocator.h"  /* alc_s */
-#include "ftl_config.h" /* FTL_LBA_PER_PAIR / FTL_IU_BYTES / DWORD / ftl_status_e */
-#include "pending.h"    /* pend_req_s（端口出参类型） */
-#include "ssd_types.h"  /* ssd_status_e */
+#include "allocator.h"    /* alc_s */
+#include "fc_interface.h" /* fc_buf_id_t / FC_BUF_ID_INVALID */
+#include "ftl_config.h"   /* FTL_LBA_PER_PAIR / FTL_IU_BYTES / DWORD / ftl_status_e */
+#include "pending.h"      /* pend_req_s（端口出参类型） */
+#include "ssd_types.h"    /* ssd_status_e */
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -61,7 +64,7 @@ typedef struct FTL_MODULE_STATUS_S
 /* 取不到目的页对的兜底上限：连续失败超过该时长即判真无块，按 FTL_ERROR 结算
  * host 写，避免 host 命令永远等（USB BOT 超时 → 设备消失）。按容量上界，
  * 正常卷写满时 free+OP 仍有余量，触发说明真的无块可用（或 OP 被异常耗尽）。 */
-#define WBUF_ALLOC_STALL_TIMEOUT_MS (1000U)
+#define WBUF_ALLOC_STALL_TIMEOUT_MS (1000UL)
 
 /* ── 类型 ── */
 
@@ -85,11 +88,13 @@ typedef enum WB_STATE_E
 /* ── 写缓冲状态（handle）── */
 typedef struct WB_HANDLE_S
 {
-    BYTE  data[FTL_LBA_PER_PAIR * FTL_IU_BYTES]; /* 8 CW × 512B = 4096B 页镜像 */
-    BYTE  occupied;                              /* bit i = 槽 i 有数据（i = plane*CW_NUM+cw） */
-    BOOL  open;                                  /* true = 正持有某窗口 */
-    DWORD base;                                  /* 持有页的 pair 窗口基址（低 3 位清零） */
-    DWORD owners;                                /* bit gi = 组 gi 贡献过本页（FTL_GROUP_MAX=32） */
+    /* 页镜像改为 FC buffer ID 指针：host 数据在 APPEND 时已拷进 buffer USER 区，
+     * flush 直接把 ID 挂到命令 desc 链，不再整页拷贝。 */
+    fc_buf_id_t buf[FTL_LBA_PER_PAIR]; /* [slot] = 已申请 buffer；INVALID = 槽空 */
+    BYTE        occupied;              /* bit i = 槽 i 有数据（i = plane*CW_NUM+cw） */
+    BOOL        open;                  /* true = 正持有某窗口 */
+    DWORD       base;                  /* 持有页的 pair 窗口基址（低 3 位清零） */
+    DWORD       owners;                /* bit gi = 组 gi 贡献过本页（FTL_GROUP_MAX=32） */
 
     /* 观测计数（单调） */
     DWORD   flushed_pages;
