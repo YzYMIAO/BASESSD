@@ -10,8 +10,8 @@
 检查项：
   1. CLAUDE.md 体积预算（硬上限 220 行 / 28,000 字节；目标 200 行 / 25 KB）；
   2. CLAUDE.md 行首定义 R1~R12 / C1~C12 / P0~P14 各恰好一次；
-  3. .claude/rules/c-coding.md 行首定义 H1~H53 / S1~S6 各恰好一次；
-  4. docs/guides/coding_rules.md 中 ### H1~H53 各恰好一次；
+  3. .claude/rules/c-coding.md 行首定义 H1~H64 / S1~S8 各恰好一次；
+  4. docs/guides/coding_rules.md 中 ### H1~H64 各恰好一次；
   5. .claude/rules/*.md 必须有 YAML paths:；
   6. skill 目录名 = frontmatter name，统一 basessd- 前缀，ASCII kebab-case，
      有 description、必需小节，< 500 行；
@@ -55,8 +55,8 @@ EXPECTED_ROOT = {
     "P": set(range(0, 15)),
 }
 EXPECTED_C_CODING = {
-    "H": set(range(1, 54)),
-    "S": set(range(1, 7)),
+    "H": set(range(1, 65)),
+    "S": set(range(1, 9)),
 }
 EXPECTED_SKILLS = {
     "basessd-project",
@@ -320,7 +320,7 @@ def check_all(root: Path) -> list[str]:
             for match in [SECTION_RE.match(line)]
             if match
         ]
-        missing = sorted(set(range(1, 54)) - set(found))
+        missing = sorted(set(EXPECTED_C_CODING["H"]) - set(found))
         duplicates = sorted({value for value in found if found.count(value) > 1})
         if missing:
             errors.append(f"coding_rules.md: 缺少 H 小节 {missing}")
@@ -387,14 +387,14 @@ def self_test() -> int:
         return "\n".join(lines) + "\n"
 
     def c_coding_text(h_ids: set[int] | None = None) -> str:
-        h_ids = set(range(1, 54)) if h_ids is None else h_ids
+        h_ids = set(EXPECTED_C_CODING["H"]) if h_ids is None else h_ids
         lines = ["---", "paths:", '  - "src/**"', "---", ""]
         lines.extend(f"**H{i} rule.**" for i in sorted(h_ids))
-        lines.extend(f"**S{i} rule.**" for i in range(1, 7))
+        lines.extend(f"**S{i} rule.**" for i in range(1, 9))
         return "\n".join(lines) + "\n"
 
     def skill_text(name: str, h_ids: set[int] | None = None) -> str:
-        h_ids = set(range(1, 54)) if h_ids is None else h_ids
+        h_ids = set(EXPECTED_C_CODING["H"]) if h_ids is None else h_ids
         lines = ["---", f"name: {name}", "description: test", "---", ""]
         lines.extend(f"### H{i} rule" for i in sorted(h_ids))
         lines.extend(

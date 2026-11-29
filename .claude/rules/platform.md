@@ -14,6 +14,7 @@ paths:
 
 - DMA 缓冲区必须 Clean / Invalidate，地址与长度按 32 字节对齐（H17）。
 - 缓存维护不免费：不要对同一缓冲区反复做。
+- NAND FMC 数据窗口在初始化时 `dma_nand_set_window()` 绑定一次；`dma_nand_start` 不传窗口指针，底层不逐次 cast。
 - SWD 读**可缓存内存**绕过 D-Cache，可能读到陈旧值；不能当证据。
 
 ## 中断与并发

@@ -10,17 +10,17 @@ description: 架构与分层决策：新增或重构结构、模块拆解 / 文�
 ## 0. 先读
 
 - 分层：`docs/architecture.md`、`docs/design/fc_nand_design.md` §6.2
-  （HIL / FTL / FCC / DRAM + 队列·门铃·完成；§6.2.3 是「新接口比硬件寄存器表」的判据）。
+  （HIL / FTL / FC / DRAM + 队列·门铃·完成；§6.2.3 是「新接口比硬件寄存器表」的判据）。
 - 主流对照：`docs/design/storage_controller_design.md`、
   `docs/reference/README.md` A1 / A4（Cosmos+ / SPDK FTL 的模块分布）。
 - 文件 / 头布局：`docs/guides/coding_rules.md` H51。
 
 ## 1. 分层决策
 
-1. **定层**：HIL / FTL / FCC / DRAM；数据面 / 控制面 / 可靠性面。
+1. **定层**：HIL / FTL / FC / DRAM；数据面 / 控制面 / 可靠性面。
    答不出就停下补理解。
 2. **找出处**：§6.2 / SPDK FTL / `docs/reference/`。说不出出处标「本仓自拟」。
-3. **新接口**：比硬件 FCC 寄存器表；无对应项就上移或剔除。
+3. **新接口**：比硬件 FC 寄存器表；无对应项就上移或剔除。
 4. **场景轴**：DRAM 型 vs DRAM-less，说清对齐哪支。
 5. **过取舍清单**：`storage_controller_design.md` §十一。
 6. **偏离留痕**：代码注释写「偏离 Hxx，因为…」（P5）。
@@ -74,6 +74,8 @@ description: 架构与分层决策：新增或重构结构、模块拆解 / 文�
 ## 3. 稳定约束
 
 - 同一语义只允许一套坐标（C9）；跨层转换只允许在单一漏斗发生。
+- 指针转换只允许在端口 / 适配层一次；**禁止对象指针 typedef**（CERT C DCL05-C）；
+  类型别名只用于非指针语义类型（H50）；`(void)` 不是强转，按 H38 审。
 - 文件 / 头 / 条件编译布局按 H51；模块拆解先出「状态 → 模块 → 文件 → 头」表，再谈搬代码。
 - SoC 相关代码不进入 Controller / FTL / NAND **算法**模块；核心模块不直接 MMIO/HAL。
 - 内存预算以链接脚本为准；提高 CH/CE/LUN 维度前先重新规划（分区表快照可能过时）。
