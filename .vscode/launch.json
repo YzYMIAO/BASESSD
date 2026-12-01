@@ -93,6 +93,26 @@
       ],
       // "svdFile": "${workspaceFolder}/STM32H743xI.svd",
       "armToolchainPath": "/usr/bin"
+    },
+    {
+      // 临时优化档：build/tmp_opt/current.elf 是符号链接，切换目标即可换镜像。
+      // 例：ln -sfn O3-trim.elf build/tmp_opt/current.elf
+      "name": "⑤ 临时优化 · tmp_opt/current",
+      "cwd": "${workspaceFolder}",
+      "type": "cortex-debug",
+      "request": "launch",
+      "servertype": "external",
+      "device": "STM32H743II",
+      "gdbTarget": "localhost:2331",
+      "executable": "${workspaceFolder}/build/tmp_opt/current.elf",
+      "gdbPath": "/usr/bin/gdb-multiarch",
+      "preLaunchCommands": [
+        "monitor reset halt",
+        "load",
+        "monitor reset"
+      ],
+      // "svdFile": "${workspaceFolder}/STM32H743xI.svd",
+      "armToolchainPath": "/usr/bin"
     }
   ]
 }
