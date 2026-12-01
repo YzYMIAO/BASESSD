@@ -6,11 +6,11 @@ description: 修改 HIL / USB MSC / CLI 的流程与验收。用户说「改 USB
 # HIL / USB / CLI 改动
 
 ## Quick Start
-用 basessd-develop-hil 改 <请求拆分 / USB 路径 / CLI 命令>：先读 `hil_design.md` / `usb_msc.md` 与 `rules/hil.md`。
+用 basessd-develop-hil 改 <请求拆分 / USB 路径 / CLI 命令>：先读 `hil_design.md` §6 / `common/cli.md` 与 `rules/hil.md`。
 
 ## 入口
 - 目标在 `src/hil/`、`include/hil/`。
-- 已读 `docs/design/hil_design.md`、`docs/design/usb_msc.md`、`.claude/rules/hil.md`。
+- 已读 `docs/design/hil_design.md` §6、`docs/design/common/cli.md`、`.claude/rules/hil.md`。
 - 只是 FTL/FC 内部逻辑 → 转对应层 skill。
 
 ## 工作流
@@ -38,8 +38,7 @@ description: 修改 HIL / USB MSC / CLI 的流程与验收。用户说「改 USB
 
 ## 按需知识
 - `.claude/rules/hil.md`
-- `docs/design/hil_design.md`
-- `docs/design/usb_msc.md`
+- `docs/design/hil_design.md`（§6 = USB / CLI 前端）
 - `docs/design/common/cli.md`
 - `docs/design/known_open_items.md`
 
