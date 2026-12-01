@@ -26,7 +26,6 @@ POLICY: dict[str, dict[str, object]] = {
             "docs/hardware_contract.md",
             "docs/boot_flow.md",
             "docs/design/platform_design.md",
-            "docs/design/usb_msc.md",
             "docs/design/common/fault_capture.md",
             "docs/design/common/timer.md",
             "docs/design/common/cli.md",

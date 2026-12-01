@@ -79,7 +79,7 @@ QWORD ssd_controller_run_end(ssd_ctl_s *controller, QWORD lba, QWORD lba_limit);
  * 只检查 present die：对每个 die < DIE_MAX，ftl_by_die[die] 必须非空，且
  * 实例 topo 必须与 die 表分解出的 (ch,ce,lun) 一致（保证 LBA 路由与芯片
  * 定位语义一致）。当前实现要求前 DIE_MAX 项全部非空；稀疏拓扑尚未实现
- * （见 hil_design.md §2.1）。
+ * （见 hil_design.md §4.2）。
  *
  * @param controller Controller 上下文
  * @param ftl_by_die die → 实例指针表（长度 FTL_DIE_MAX，前 DIE_MAX 项有效）

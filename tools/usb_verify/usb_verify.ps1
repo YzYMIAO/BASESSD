@@ -72,7 +72,7 @@
 
     配套文档：
       · docs/guides/usb_msc_verify.md（步骤/判据/故障排查）
-      · docs/design/usb_msc.md Part A（方案/取舍）
+      · docs/design/hil_design.md §6（方案/取舍）
       · docs/design/known_open_items.md（RISK-WB-06 / RISK-USB-01）
 
 .EXAMPLE
