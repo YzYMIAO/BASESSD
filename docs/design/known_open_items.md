@@ -25,7 +25,7 @@
 | 待外部 | 等硬件/测试源/第三方 | 16 |
 | 信息 | 判定结论/维护不变量 | 20 |
 
-> 已闭合 / 不实现：411 / 44 → [known_closed_items.md](known_closed_items.md)
+> 已闭合 / 不实现：413 / 44 → [known_closed_items.md](known_closed_items.md)
 <!-- /ledger-stats:end -->
 
 ### 0.2 待用户裁决（待决策）

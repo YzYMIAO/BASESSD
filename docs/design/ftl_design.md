@@ -4702,7 +4702,7 @@ sequenceDiagram
 | --- | --- | --- |
 | host 驱动 | ~57 KiB / 命令（板端 3.58 × 16 KiB） | 板端 `wr chunk calls / sw starts`；具体驱动参数未在仓内查证 |
 | USB | 16 KiB / 传输段 | — |
-| 控制器 | 段边界不截断序列；末段也提前回执 | `usb_msc.md` Part A |
+| 控制器 | 段边界不截断序列；末段也提前回执 | `hil_design.md` §6.6 |
 | FTL 窗口 | 4 pair / 窗口 | `cache_batch.h` |
 | **FTL 写序列** | **≈63 pair = 252 KiB / 段**（页可跨命令续用；block 边界不是断点） | `jrn_seq_room` |
 | **FTL 读序列** | **128 pair = 512 KiB / 段**（31h 可跨 block，同 die） | `cache_batch.h` `FTL_CACHE_READ_MAX_RUN_PAIRS` |

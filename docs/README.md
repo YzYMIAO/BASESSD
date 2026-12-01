@@ -24,7 +24,7 @@
 | **项目水平 / 定位评估** | `archive/project_positioning_20261029.md`（对照 OpenSSD / SPDK FTL 的定性评估；不是基准报告） |
 | **模块接口 / 解耦判据** | `design/ftl_design.md` §5.1.1/§5.1.2（handle 契约 / 字段所有权 / 超时 / 多 LUN；全文在 `archive/ftl_module_contracts.md`） |
 | **主机接口层（HIL）/ 请求拆分 / 完成回执** | `design/hil_design.md`（主设计）→ `include/hil/*.h`（契约）→ `design/hil_ut_design.md`（测试设计） |
-| **USB MSC / U 盘** | `design/usb_msc.md` Part A（可行性 / TinyUSB / BOT 单命令 / 与主控差距）→ `guides/usb_msc_verify.md`（上板验证手册 + 判据 + 脚本）→ `guides/testing_guide.md`（分层测试 / 工具 / 性能方法 / 实测） |
+| **USB MSC / U 盘** | `design/hil_design.md` §6（USB 前端 / TinyUSB / BOT 单命令 / SCSI 映射；平台与差距见 `design/controller_target_features.md` §3/§6）→ `guides/usb_msc_verify.md`（上板验证手册 + 判据 + 脚本）→ `guides/testing_guide.md`（分层测试 / 工具 / 性能方法 / 实测） |
 | 多 LUN / 共享 L2P cache / 内存域 | `design/ftl_design.md` §2.1/§5.4 + `design/known_open_items.md` 模块 10（实施计划已归档） |
 | **未实现 / 未验证项（feature backlog）** | `design/known_open_items.md` |
 | **复查已知风险 / 判断是否该修** | **先读 `design/known_open_items.md`**（未闭合缺陷/残余风险；已闭合 / 不实现见 `design/known_closed_items.md`）→ 再进对应模块文档 |
@@ -62,7 +62,7 @@ docs/
 | 类别 | 放什么 | 典型位置 | 稳定性 |
 |---|---|---|---|
 | **design** | 需求、约束、数据流、不变量、状态机、策略、取舍、主流对照 | `design/*_design.md`、`architecture.md` | 跨实现稳定 |
-| **platform** | SoC、内存域、链接段、时钟、引脚、启动细节 | `hardware_contract.md`、`platform_design.md`、`boot_flow.md`、`usb_msc.md` | 随平台 |
+| **platform** | SoC、内存域、链接段、时钟、引脚、启动细节 | `hardware_contract.md`、`platform_design.md`、`boot_flow.md` | 随平台 |
 | **verification** | 测试设计、用例、上板结果、吞吐、日期 | `*_ut_design.md`、`guides/testing_guide.md` | 随时间 |
 | **ledger** | 未闭合风险 / 缺口（`RISK-*` / `ISS-*`） | `design/known_open_items.md` | 随修复 |
 | **ledger** | 已闭合 / 不实现条目 | `design/known_closed_items.md` | 只追加 |

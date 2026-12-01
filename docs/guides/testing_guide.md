@@ -1,7 +1,7 @@
 # 存储主控 / 软 SSD 测试指南
 
 > 定位：从板端 NAND/FC 到主机 USB 的**分层测试流程、工具、性能方法、当前实测**。
-> 配套：`docs/design/usb_msc.md` Part A（USB 架构）、`docs/guides/usb_msc_verify.md`
+> 配套：`docs/design/hil_design.md` §6（USB 前端架构）、`docs/guides/usb_msc_verify.md`
 > （上板验证手册）、`docs/design/known_open_items.md`（残余风险）、
 > `docs/design/fc_nand_ut.md`（FC UT）。
 >

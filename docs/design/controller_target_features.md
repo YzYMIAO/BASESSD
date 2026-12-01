@@ -174,7 +174,7 @@ ATA/SCSI 才是命令；UFS 是一整套栈（M-PHY + UniPro + UTP + SCSI）。
 | 当前平台 | **USB2_OTG_FS 全速 12 Mbps**；无 PCIe/SATA |
 | 设计取舍 | 当前板只有 OTG_FS 引出；USB 可直连 PC，代价是没有 NVMe/PCIe 队列 |
 | 学习点 | PHY ≠ 控制器 ≠ 协议；PHY 通常不可编程，能写的是控制器/NVMe/PL；SoC 需 EP 模式，板卡需引出 lane/REFCLK/PERST# |
-| 细节 | `docs/design/hil_design.md`、`docs/design/usb_msc.md` |
+| 细节 | `docs/design/hil_design.md` |
 
 ### 3.2 主机控制器
 
@@ -260,6 +260,10 @@ NVMe controller 负责命令语义。
 #### 3.2.5 当前平台：USB OTG controller + HIL 软件队列
 
 - 当前板是 **USB OTG controller + MSC BOT**；没有 PCIe 控制器。
+- 链路是 **USB 全速 12 Mbps**（OTG_FS，PLL 用 HSI48）；板上无 ULPI / HS PHY，
+  不存在 USB 2.0 高速路径，实际吞吐上限约 1.1–1.2 MB/s。
+- Type-C 数据脚复用本芯片 OTG_FS 控制器（PA11/PA12，AF10）；VBUS 检测未启用
+  （PA9 与 USART1_TX 复用），因此不依赖 VBUS 感知做插拔判定。
 - USB BOT 是**单命令**（CBW/CSW），没有 SQ/CQ/doorbell；
 - HIL 用软件补上队列/完成职责：请求拆分、run 排队、完成聚合、host 回执；
 - 代价：无多队列/中断聚合；好处：端到端可跑、PC 直连。
@@ -324,8 +328,10 @@ Host 提交命令 → 提交队列 → 设备取命令 → 执行 → 完成队�
 #### 3.3.4 USB BOT / UASP 与当前平台
 
 - **BOT**：CBW（31 B，含 SCSI CDB）→ 数据 → CSW（13 B）；**单命令**；
-- **UASP**：支持流式队列/多命令，比 BOT 快，但仍是 USB；
-- 当前平台是 **BOT**，所以没有 SQ/CQ/doorbell；HIL 用软件补队列/完成职责：
+- **UAS**：命令队列 + 带 tag 的 Information Unit；规范覆盖 USB 2.0 High-Speed 与
+  USB 3.0（USB 3 用 bulk streams 做 tag 匹配，USB 2 用 Read/Write Ready IU）；
+- 当前平台是 **全速 12 Mbps + BOT**，既没有 USB 3 的 bulk streams，协议栈也只实现
+  BOT MSC class，所以没有 SQ/CQ/doorbell；HIL 用软件补队列/完成职责：
   请求拆分（run）、排队、完成聚合、host 回执。
 
 #### 3.3.5 消费级 / 企业级与选型含义
@@ -3310,6 +3316,7 @@ host → HIL → DRAM/缓冲 → NAND → DRAM → HIL → host
 | 模块 | 选择 | 主流替代 | 代价 / 学习点 |
 |---|---|---|---|
 | HIL | USB MSC BOT + 软件请求拆分/排队/完成回执 | NVMe SQ/CQ + doorbell | 无多队列；学请求生命周期 |
+| USB 协议栈 | TinyUSB device class（主循环异步回调） | Cube USBD MSC（ISR 回调）/ CherryUSB | 主循环不被中断打断；学 class 异步回调模型 |
 | FTL 映射 | CW 级（IU=512 B）L2P | 页级/块级/DFTL | 表项多；学映射粒度与 ECC/GC 关系 |
 | L2P 驻留 | DRAM-less + cache + journal/checkpoint | DRAM 型 L2P | 复杂；学 cache/CP/PFR |
 | GC/WL | 水位/紧急 + victim 评分 + 静态 WL | Greedy/FASTer/DAC | 写放大/尾延迟；学 victim/OP/WL |

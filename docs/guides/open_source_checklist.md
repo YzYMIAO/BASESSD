@@ -449,7 +449,7 @@ git grep -n 'docs/ftl_design.md' -- README.md docs/*.md docs/design/*.md
 1. 不移动 `known_open_items.md` / `known_closed_items.md`：`CLAUDE.md` 与大量文档都按现路径引用，
    移动会产生大面积链接回扫。改为在 `docs/README.md` 明确标注：
    - **公开主干**：`architecture.md`、`hardware_contract.md`、`design/ftl_design.md`、
-     `design/fc_nand_design.md`、`design/hil_design.md`、`design/usb_msc.md`、
+     `design/fc_nand_design.md`、`design/hil_design.md`、
      `design/storage_controller_design.md`。
    - **工程内部账本**：`known_open_items.md`、`known_closed_items.md`、revision history、negative coverage、
      `docs/archive/`；保留路径，仅供维护者。

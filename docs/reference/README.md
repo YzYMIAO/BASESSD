@@ -49,6 +49,8 @@ docs/reference/
 | [T10 SBC-3 草案 03-388r1](https://t10.org/ftp/t10/document.03/03-388r1.pdf) §5.26 Table 6/7（WRITE(10)） | CDB **byte 1 位 3 = FUA**（位 7:5 WRPROTECT、位 4 DPO、位 1 FUA_NV）。**FUA=1** 时「设备不得在逻辑块真正写到介质之前返回 GOOD」；FUA=0 可写缓存即返回，后续错误走 deferred error | `known_open_items.md` RISK-USB-05（本仓**有意忽略** FUA：靠主机 fsync 的 SYNCHRONIZE CACHE 做持久性屏障；此条只记录被忽略位的语义） |
 | [NVM Express NVM Command Set Specification（1.0e / 1.1）](https://nvmexpress.org/wp-content/uploads/NVM-Express-NVM-Command-Set-Specification-1.0e-2024.07.29-Ratified.pdf) | ① Identify Namespace 的 **DLFEAT**（bits 2:0）规定**去分配 / 未写过 LBA** 的读值：`000b` = 全 0h 或全 FFh（实现自选）、`001b` = 全 0h、`010b` = 全 FFh；② Error Recovery feature（FID 05h）**CDW11 bit 16 = DULBE**（Deallocated or Unwritten Logical Block Error Enable，默认 0）：置 1 时读去分配区间**报错**。⇒ 主流是**命名空间级策略**，不是 per-LBA 持久丢失标记 | `docs/design/known_open_items.md` RISK-CACHE-28（本仓重启后失败 LBA 读零 = DLFEAT `001b` 行为） |
 | [ONFI Specifications](https://onfi.org/specifications/) | 器件命令集与时序的权威来源；具体版本按器件支持选择 | [E1](#ref-e1)；`include/nand/onfi_1_0.h` |
+| [USB Mass Storage Class Bulk-Only Transport (BOT) 1.0](https://www.usb.org/sites/default/files/usbmassbulk_10.pdf) | CBW 31 B → data → CSW 13 B；同一接口同时只有一条命令 | `docs/design/hil_design.md` §6.3、§9.1 |
+| [USB Attached SCSI Protocol (UASP) 1.0](https://www.usb.org/document-library/usb-attached-scsi-protocol-uasp-v10-and-adopters-agreement) | 命令队列 + 带 tag 的 Information Unit；规范覆盖 USB 2.0 High-Speed 与 USB 3.0 SuperSpeed；USB 3 用 bulk streams 匹配 tag，USB 2 用 Read/Write Ready IU | `docs/design/storage_controller_design.md` §6.2；`docs/design/hil_design.md` §6.3 |
 
 ### 网页
 
@@ -61,6 +63,7 @@ docs/reference/
 | [A1](#ref-a1) Cosmos+ OpenSSD 文档 | <https://cosmos-plus-openssd-doc.readthedocs.io/en/latest/OpenSSD/OpenSSD.html> |
 | [A1](#ref-a1) Cosmos+ 固件代码 / 软件层 / 硬件层 / NVMe 页 | 同上文档站子页（正文很薄，实质内容在 GitHub 仓库） |
 | [E3](#ref-e3) zns-tools | <https://github.com/stonet-research/zns-tools> |
+| TinyUSB（MIT）— MSC BOT device class 与主循环异步回调模型 | <https://github.com/hathach/tinyusb> |
 
 ### 开源代码仓库（按分析条目 ID）
 

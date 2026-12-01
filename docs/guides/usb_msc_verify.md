@@ -1,6 +1,6 @@
 # USB MSC 上板验证手册
 
-> 从 `docs/design/usb_msc.md` Part B 拆出；设计见 [`../design/usb_msc.md`](../design/usb_msc.md)。
+> 设计见 [`../design/hil_design.md`](../design/hil_design.md) §6（USB MSC 前端与并发）。
 
 > 状态：**基础数据面已上板通过；2026-11-15 release 全盘 H2testw 415/423 MB
 > `Test finished without errors`，写 950 / 读 885 KB/s（USB host 端到端）；

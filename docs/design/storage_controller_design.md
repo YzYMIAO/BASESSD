@@ -496,6 +496,7 @@ flowchart LR
 | **SATA** | AHCI → ATA/SCSI | 消费级 / 老平台 |
 | **M-PHY** | UniPro → UFS (SCSI) | 移动旗舰 |
 | **并行/SD** | eMMC / SD 命令 | 移动 / 嵌入式 |
+| **USB** | BOT → SCSI MSC；UAS 才带命令队列（覆盖 USB 2.0 HS 与 USB 3.0） | U 盘 / 移动存储 / 嵌入式 |
 
 ### 6.2 队列 + 门铃 + 完成 + 中断（所有现代接口的共同骨架）
 
@@ -523,10 +524,21 @@ sequenceDiagram
 - **eMMC CMDQ**：Task Descriptor List，`CMD44/45` 提交，Task 完成中断。
 - **UFS MCQ**：多循环队列。
 
+**USB BOT 是这个骨架的例外**：CBW（含 SCSI CDB）→ 数据 → CSW，主机侧没有 SQ/CQ、
+doorbell 与完成队列，同一个接口同时只允许一条命令。提供命令队列的是 UAS（USB
+Attached SCSI）：规范覆盖 USB 2.0 High-Speed 与 USB 3.0 SuperSpeed——USB 3.0 用
+bulk streams 做 tag 匹配，USB 2.0 用 Read/Write Ready IU 关联命令与完成。只有 BOT
+的平台把队列与完成职责放进设备固件——软件请求表 + 完成回执——而不是靠主机侧硬件
+队列。本仓的 HIL 就是这个形态，对照见
+`docs/design/hil_design.md` §9。
+
 ### 6.3 描述符：数据缓冲怎么指
 
 - **PRP (Physical Region Page)**：物理页列表（NVMe）。
 - **SGL (Scatter-Gather List)**：分散/聚集列表，支持更复杂的内存布局。
+- **BOT**：没有独立的数据描述符；SCSI READ/WRITE 的 CDB 只带 LBA 与长度，数据阶段
+  紧跟 CBW，缓冲由主机侧 USB 栈管理。NVMe 的 PRP/SGL 与 AHCI 的 PRD 是为多命令并发
+  与分散缓冲服务的，BOT 单命令用不到。
 - **要点**：描述符只谈**机制**（数据在哪、多长、什么方向），不谈**策略**（放哪个物理单元）。
 
 ### 6.4 ZNS / OCSSD / FDP：把 FTL 上移主机
