@@ -30,15 +30,15 @@
 /**
  * @brief 清零在飞请求状态。
  *
- * 在 `usb_device_init()` 之前调用一次；host queue 由 `ssd_controller_init` 初始化。
+ * 在 `usb_device_init()` 之前调用一次；host 请求表由 `ssd_controller_init` 初始化。
  */
 void usb_msc_init(void);
 
 /**
  * @brief 在主循环调用（`usb_device_task()` 之前）：推进在飞的 MSC 请求。
  *
- * 两件事：① 请求因 CLI 占用 **host busy gate（本仓自拟：同一时刻只允许一个
- *         host 前端提交 controller）** 而排队时，gate 释放后提交；
+ * 两件事：① 请求因 CLI 占用 **host busy mutex（本仓自拟：同一时刻只允许一个
+ *         host 前端提交 controller）** 而排队时，mutex 释放后提交；
  *         ② FTL 完成后把数据/状态交回 TinyUSB（tud_msc_async_io_done）。
  * 非阻塞，无在飞请求时立即返回。
  */

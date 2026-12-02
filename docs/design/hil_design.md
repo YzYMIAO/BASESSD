@@ -21,23 +21,23 @@
 ### 0.1 一页摘要
 
 **问题**：主机请求有两个来源（USB MSC 与 UART CLI），而底层 FTL 是多实例、每实例
-异步完成的模型。没有统一层时，两个前端会各自做校验、路由、完成聚合与资源回收；BOT
+异步完成的模型。没有统一层时，两个前端会各自做校验、归属、完成聚合与资源回收；BOT
 又没有硬件队列、门铃与完成中断，设备侧必须用软件补足这些职责。
 
 **方案要点**：
 
 1. 前端把协议命令归一成一条 **host request**；
-2. **host queue** 提供固定 tag 表，以及跨前端的单一闸门；
-3. **controller** 做入口校验、按 FTL 实例路由、把请求拆成连续 run；
-4. FTL 异步完成，每个 run 写回自己的状态；
-5. HIL 聚合 run 状态并置完成标志；FLUSH / TRIM 由 controller 每轮推进。
+2. **host_io** 是 entry + host mutex 的唯一受理入口；**host 请求表** 提供固定 tag 表；
+3. **controller** 做入口校验、按 FTL 实例分片（选后端）、把请求拆成连续子请求；
+4. FTL 异步完成，每个子请求写回自己的状态；
+5. HIL 聚合子请求状态并置完成标志；FLUSH / TRIM 由 controller 每轮推进。
 
 **范围**：HIL 的职责边界、请求表示、提交与完成、两个前端适配、失败语义、不变量。
 
 **非目标**：FTL / FC 的内部策略；USB 协议栈本身；NVMe 队列（只在 §9.4 列扩展方向）。
 
-**约定**：host 全局 LBA；1 LBA = 1 IU = 512 B；`run` 是本仓自拟术语，主流对应
-「按设备 / 通道边界切分后的 sub-command」。
+**约定**：host 全局 LBA；1 LBA = 1 IU = 512 B；主机请求按 FTL 实例边界拆成 sub-request（子请求）；
+实例选择在存储领域称分片（sharding）或归属（ownership）。
 
 ### 0.2 阅读路径
 
@@ -47,7 +47,7 @@
 | 术语、一层总览、主循环 | [§2](#s2) |
 | 请求对象、tag、完成状态字段 | [§3](#s3) |
 | READ / WRITE / FLUSH / TRIM 怎么提交；启动时容量 / 默认分区怎么定 | [§4](#s4) |
-| 多个 run 怎么汇聚成一次回执 | [§5](#s5) |
+| 多个子请求怎么汇聚成一次回执 | [§5](#s5) |
 | USB 与 CLI 为什么能同时在场、谁让路给谁 | [§6](#s6) |
 | 一条命令从进入到回执的完整路径 | [§7](#s7) |
 | 哪些不变量不能破、破了会怎样 | [§8](#s8) |
@@ -65,17 +65,17 @@
 
 1. **重复逻辑**：USB 与 CLI 各自做 LBA 校验、缓冲检查与完成判断，任一处漏掉就产生
    不一致的 host 语义。
-2. **路由缺失**：FTL 有多个实例，host 全局 LBA 必须按实例边界切开；前端不应知道
+2. **分片缺失**：FTL 有多个实例，host 全局 LBA 必须按实例边界切开；前端不应知道
    实例拓扑。
-3. **互斥缺失**：FTL 的组完成与单飞行假设要求同一时刻只有一个前端向 controller 提交；
-   调试命令与 PC IO 互相插队会破坏这个假设。
+3. **互斥缺失**：当前 FTL 的 host 组按近串行（在飞 ≤1~2）设计；调试命令与 PC IO
+   互相插队会抬高空闲组数并破坏时序假设。
 4. **完成语义分裂**：同步失败、异步失败、超时、撤销、迟到完成需要同一套规则；分散在
    两个前端就无法保证一致。
 
-HIL 的存在，就是把「主机协议差异」挡在 FTL 之外，并把请求生命周期收口到一个闸门。
+HIL 的存在，就是把「主机协议差异」挡在 FTL 之外，并把请求生命周期收口到一个互斥锁。
 
 主流 HIL 还承担协议解析、队列、门铃与完成中断；本仓是 BOT 前端，没有这些硬件机制，
-因此用 host queue 表与完成标志轮询替代。主流形态见
+因此用 host 请求表与完成标志轮询替代。主流形态见
 [`storage_controller_design.md`](storage_controller_design.md) §6.2。
 
 ### 1.2 在 SSD 分层中的位置
@@ -84,11 +84,11 @@ HIL 的存在，就是把「主机协议差异」挡在 FTL 之外，并把请�
 
 | 行业部件 | 本仓实现 | 说明 |
 |---|---|---|
-| HIL | HIL 模块 + 主循环 | 主机前端、请求表示、路由、完成回执 |
+| HIL | HIL 模块 + 主循环 | 主机前端、请求表示、分片（选实例）、完成回执 |
 | FTL | FTL 模块 | L2P、GC、WL、Journal、Checkpoint、BBT |
 | FC（硬件） | FC 模块 + NAND 模块 | 两者合起来才等于行业的一个硬件 FC |
 | DRAM | FC 缓冲池 + FTL 片上数组 | DRAM-less：片上缓冲即页缓冲 |
-| 队列 / 门铃 / 完成 | 无环形队列与门铃；host queue 表 + 完成标志轮询替代 | 见 §9 |
+| 队列 / 门铃 / 完成 | 无环形队列与门铃；host 请求表 + 完成标志轮询替代 | 见 §9 |
 
 ### 1.3 HIL 做什么、不做什么
 
@@ -96,8 +96,8 @@ HIL 拿到的是一条**已解析的主机请求**（地址 + 长度 + 数据缓
 
 1. **前端适配**：把 USB MSC（SCSI BOT）与 UART CLI 的命令归一成 host request；
 2. **入口校验**：运行时 LBA 容量、长度、缓冲容量与缓冲指针、controller 状态；
-3. **路由与拆分**：按 LBA 路由到 FTL 实例，在**实例边界**把请求切成连续 run；
-4. **完成回执**：聚合多个 run 的状态，经完成标志交回前端；FLUSH / TRIM 作为异步
+3. **分片与拆分**：按 LBA 选出负责的 FTL 实例（分片 / 归属），在**实例边界**把请求切成连续子请求；
+4. **完成回执**：聚合多个子请求的状态，经完成标志交回前端；FLUSH / TRIM 作为异步
    单飞行命令由 controller 每轮推进。
 
 以下属于 FTL 或 FC，**不得**在 HIL 里重复实现：
@@ -117,7 +117,7 @@ HIL 拿到的是一条**已解析的主机请求**（地址 + 长度 + 数据缓
 | USB MSC | USB BOT + SCSI READ / WRITE / SYNCHRONIZE CACHE / UNMAP / FUA | 面向 PC 文件系统；异步回调模型；允许写 lookahead |
 | UART CLI | 行命令 `wr` / `rd` / `tr` / `fl` 等 | 调试前端；命令 handler 内自带 runtime pump 同步等待 |
 
-两个前端共用同一个 controller、同一张 host queue 和同一套完成通道；差异只在
+两个前端共用同一个 controller、同一张 host 请求表和同一套完成通道；差异只在
 「命令怎么进来、结果怎么回去」。
 
 ### 1.5 需求、约束与非目标
@@ -149,19 +149,19 @@ HIL 拿到的是一条**已解析的主机请求**（地址 + 长度 + 数据缓
 
 | 术语 | 含义 | 主流对应 / 差异 |
 |---|---|---|
-| host request<br/>主机请求 | 已解析的主机命令：opcode + 全局 LBA + 长度 + 缓冲 | NVMe command / SCSI CDB 解析后的内部表示 |
-| run<br/>连续提交段 | 从某个 LBA 起、路由到同一 FTL 实例的最长连续区间 | 本仓自拟；主流是「按设备 / 通道边界切分的 sub-command」 |
-| region<br/>路由区间 | LBA 空间按实例划分的固定区间，一个 region 整体属于同一实例 | 主流：channel / die 归属区间 |
-| host entry<br/>请求表项 | 固定数组中的一项，保存一个 host request | NVMe SQ slot |
-| tag | entry 的数组下标，分配时写入 | NVMe command tag |
-| owner | 该 entry 由哪个前端分配 | 提交队列来源 |
-| host gate<br/>跨前端闸门 | 同一时刻只允许一个前端向 controller / FTL 提交 | 本仓自拟；主流由多队列 / 硬件仲裁承担 |
-| complete flag<br/>完成标志 | 前端轮询的唯一完成判据 | NVMe CQ entry + phase bit |
+| host request<br/>主机请求 | 已解析的主机命令：opcode + 全局 LBA + 长度 + 缓冲 | 本仓自定：内部归一化请求；主流对应 NVMe command / SCSI CDB 解析后的执行请求 |
+| sub-request<br/>子请求 | 从某个 LBA 起、分片到同一 FTL 实例的最长连续区间 | 本仓自定（无统一主流术语）；近似 SSD 控制器 request chopper 切出的调度单元 |
+| region<br/>分片区间 | 本仓复用 FTL 的 L2P region：512 LBA = 1 NAND 页主区，一个 region 整体属于同一 die | 不是主流 channel / die 归属区间的通用定义；只是本仓的分片键 |
+| host entry<br/>请求表项 | 固定数组中的一项，保存一个 host request | 本仓自定：概念近似 NVMe SQ slot，但没有环形队列 / doorbell |
+| tag | entry 的数组下标，分配时写入 | NVMe command tag（本仓固定 `SSD_HOST_ENTRY_NUM` 项） |
+| owner | 该 entry 由哪个前端分配 | 本仓自定：只记录归属，不参与调度 |
+| host mutex<br/>跨前端互斥锁 | 同一时刻只允许一个前端向 controller / FTL 提交 | 本仓自定：mutex-like 互斥；主流用多队列 + 硬件仲裁，但仲裁是并发选择，不是同一机制 |
+| complete flag<br/>完成标志 | 前端轮询的唯一完成判据 | 简化自 NVMe CQ 完成通知；本仓是单一标志 + 主循环轮询 |
 | completion status<br/>host 可见状态 | 一次请求最终对主机可见的结果 | SCSI sense / NVMe status |
-| sub status / agg status<br/>run 状态 / 聚合状态 | 单个 run 的结果 / 多 run 的首个非 OK 结果 | 设备内部中间状态 |
-| reclaimable<br/>可回收 | FTL / controller 不再引用该请求，entry 可以归还 | 主流：completion 后 descriptor 释放 |
-| tombstone<br/>墓碑 | 超时回执后不接受迟到完成改写状态 | 主流：abort 后的完成丢弃 |
-| session generation<br/>会话代次 | 每次 mount / umount 推进一次，用于判定旧会话的完成 | 主流：queue reset / namespace generation |
+| sub request status / aggregate status<br/>子请求状态 / 聚合状态 | 单个子请求的结果 / 多个子请求的首个非 OK 结果 | 本仓自定的两级聚合中间状态 |
+| can_release<br/>可释放 | FTL / controller 不再引用该请求，entry 可以归还 | 本仓自定：主流是 descriptor release / quiesce |
+| timeout latch<br/>超时终态 | 超时回执后不接受迟到完成改写状态 | 本仓自定：主流用 abort + 丢弃迟到完成 |
+| session generation<br/>会话代次 | 每次 mount / umount 推进一次，用于判定旧会话的完成 | 本仓自定：近似 queue reset / namespace generation |
 | IU<br/>映射单元 | FTL 的一个映射单位（本仓 = 512 B = 1 CW 用户区） | Indirection Unit（主流常为 4 KiB） |
 | VWC<br/>易失写缓存 | 写提交即回执，失败延迟上报 | volatile write cache (易失写缓存) |
 
@@ -175,30 +175,33 @@ flowchart TD
     end
     PC --> USB["USB MSC 前端"]
     CLI --> CLIF["CLI 前端"]
-    USB --> HQ["host queue<br/>entry / tag / owner / gate"]
-    CLIF --> HQ
-    HQ --> CTL["controller<br/>校验 / 路由 / 拆分"]
+    USB --> IO["host_io<br/>entry + mutex"]
+    CLIF --> IO
+    IO --> HQ["host 请求表<br/>tag / owner / used"]
+    IO --> CTL["controller<br/>校验 / 归属 / 拆分"]
     CTL --> FTL["FTL 实例"]
     FTL --> FC["FC / NAND"]
-    FTL -. "组完成 / run 状态" .-> CTL
+    FTL -. "组完成 / 子请求状态" .-> CTL
     CTL -. "聚合 / 完成标志" .-> HQ
 ```
 
-读图要点：两个前端只接触 host queue 与 controller；FTL 实例拓扑对前端不可见。
+读图要点：两个前端只接触 host_io 与 controller；host_io 统一分配 entry、占用 mutex
+并把 request 交给 controller。FTL 实例拓扑对前端不可见。
 
 ### 2.3 模块职责
 
 | 模块 | 职责 | 契约 |
 |---|---|---|
-| Controller | 生命周期、入口校验、路由、run 拆分编排、FLUSH / TRIM 异步 job | 初始化 / 提交入口 / 服务 / 撤销 / 路由 |
-| Request | 按 FTL 实例边界统计并提交 run；子请求完成聚合 | 请求拆分 / run 完成推进 / 子完成回调 |
-| Host queue | 请求归属、tag 分配与跨前端 host gate | 分配 / 释放 / 闸门 acquire / release |
-| CLI | UART CLI 解析、命令表、host IO 与诊断命令 | 轮询 / host 提交 / 闸门占用 |
+| Controller | 生命周期、入口校验、归属、子请求拆分编排、FLUSH / TRIM 异步 job | 初始化 / 提交入口 / 服务 / 撤销 / 归属 |
+| Request | 按 FTL 实例边界统计并提交子请求；子请求完成聚合 | 请求拆分 / 子请求完成推进 / 子完成回调 |
+| Host IO | entry 分配 / 归还、host mutex、调用 controller submit | begin / submit / end |
+| Host req table | 固定 tag 表：entry 存储、used 计数、mutex 计数 | 分配 / 释放 / 互斥锁 acquire / release |
+| CLI | UART CLI 解析、命令表、host IO 与诊断命令 | 轮询 / host 提交 / 互斥锁占用 |
 | USB MSC | TinyUSB MSC 回调 + SCSI → controller 适配 | 任务 / 回调 |
 | Runtime | 后台服务统一推进顺序 | runtime pump |
 | Main | 启动编排 + 超级循环 | 主循环 |
 
-模块依赖方向：**前端模块 → controller / host queue 契约 → FTL 公共接口**。FTL 不反向
+模块依赖方向：**前端模块 → host_io → controller / host 请求表 → FTL 公共接口**。FTL 不反向
 引用 HIL；controller 只通过 FTL 的提交 / FLUSH / TRIM 接口交互。
 
 ### 2.4 主循环推进顺序
@@ -241,20 +244,16 @@ runtime pump 的**固定顺序**：
 | `opcode` | 前端 | controller | READ / WRITE / FLUSH / TRIM |
 | `start_lba` / `block_count` | 前端 | controller / 请求拆分 | host 全局 LBA；count 是 IU 数（不是页数） |
 | `buffer` / `buffer_size` | 前端 | controller / FTL | 主机数据缓冲与容量；controller 入口校验 |
-| `completion_status` | 仅 HIL：提交初始化、超时标记、全部 run 完成后聚合 | 前端 | **host 可见**最终状态 |
-| `sub_status` | FTL 组完成 | 子完成回调 | 单个 run 的状态输入 |
-| `agg_status` | 子完成回调 / 提交失败路径 | 子完成回调 / controller | 多 run 聚合：**首个非 OK 胜出** |
-| `complete_flag` | HIL 各完成点 | 前端轮询 | 1 = 请求已完成；**唯一完成信号** |
-| `sub_remaining` | 请求拆分 / 子完成回调 / 提交失败路径 | 同上 | 尚未完成的 run 数 |
+| `sub_requests_remaining` | 请求拆分 / 子完成回调 / 提交失败路径 | 同上 | 尚未完成的子请求数 |
 | `start_ms` / `timed_out` | 提交入口 / 超时标记 | 前端 reclaim | 请求级 deadline；迟到完成不得改状态 |
-| `io` | controller / 请求拆分 | FTL | 子请求模板；每 run 只改 `lba` / `buffer` / `count` / `cmd_remaining` |
+| `io` | controller / 请求拆分 | FTL | 子请求模板；每个子请求只改 `lba` / `buffer` / `count` / `cmd_remaining` |
 
-完成标志、run 计数与超时标志都是普通字段：前端轮询与完成写入都在主循环上下文，
-本仓没有完成中断，不需要 `volatile`。
+完成状态与完成标志单独在下方说明，避免两处重复。完成标志、子请求计数与超时标志都是
+普通字段：前端轮询与完成写入都在主循环上下文，本仓没有完成中断，不需要 `volatile`。
 
 ### host entry、tag 与 owner
 
-host queue 是**固定 tag 表**，不是 NVMe SQ / CQ 的软件模型：
+host 请求表（`host_req_table`）是**固定 tag 表**，不是命令队列，也不是 NVMe SQ / CQ 的软件模型：
 
 ```text
 host entry（tag = 下标）  ≈ SQ slot / command tag
@@ -263,45 +262,50 @@ request.complete_flag     ≈ CQ 条目（前端轮询）
 owner                     ≈ 提交队列来源（USB / CLI）
 ```
 
-- 深度固定为 `SSD_HOST_QUEUE_DEPTH`，并维护 `used` 计数；
+- 表项数固定为 `SSD_HOST_ENTRY_NUM`，并维护 `used` 计数；
 - `tag` 恒等于数组下标，分配时写入；
-- entry 的 `owner` 只记录归属，不参与调度；**跨前端互斥**由 host gate 承担（§6.1），
+- entry 的 `owner` 只记录归属，不参与调度；**跨前端互斥**由 host mutex 承担（§6.1），
   二者不是同一套判据；
-- 表满时 host queue 分配返回 NULL，前端按「资源耗尽」拒绝命令；
-- 释放必须由**分配该 entry 的前端**在请求完成后执行（USB 槽释放 / CLI pending 回收）。
+- 表满时 `host_io_begin` 返回 `SSD_STATUS_BUSY`，前端按「资源耗尽」拒绝或重试；
+- entry 只由 `host_io_begin` 分配、`host_io_end` 归还；USB 槽与 CLI pending 都持有
+  自己的 `host_io_s`，不得直接调用 `host_req_table` 的 alloc / free（CLI `wp` 是
+  不建 entry 的例外）。
 
-### 完成状态的三个字段
+### 完成状态与完成标志
 
 | 字段 | 写者 | 典型写点 | 读者 | 约束 |
 |---|---|---|---|---|
-| `sub_status` | FTL | 每个 run 的组完成 | 子完成回调 | 只描述单个 run，不得写成 host 可见状态 |
-| `agg_status` | 子完成回调 / 提交失败 | 首个非 OK 锁存 | 子完成回调 / controller | 后续成功 run 不得覆盖 |
-| `completion_status` | 仅 HIL | 提交初始化、超时墓碑、全部 run 完成后聚合 | 前端 / host | 迟到完成不得覆盖 TIMEOUT |
+| `sub_request_status` | FTL | 每个子请求的组完成 | 子完成回调 | 只描述单个子请求，不得写成 host 可见状态 |
+| `aggregate_status` | 子完成回调 / 提交失败 | 首个非 OK 锁存 | 子完成回调 / controller | 后续成功子请求不得覆盖 |
+| `completion_status` | 仅 HIL | 提交初始化、超时超时终态、全部子请求完成后聚合 | 前端 / host | 迟到完成不得覆盖 TIMEOUT |
+| `complete_flag` | 仅 HIL | 同步完成 / 超时 | 前端轮询 | 必须在 `completion_status` 之后置 1（I3）；**唯一完成信号** |
 
-这三者是**同一请求的三个层级**，不能混写：
+前三个是**同一请求的三个状态层级**，`complete_flag` 是完成通知，不能混写：
 
-1. FTL 在回调前把本 run 的状态写进 `sub_status`；
-2. 子完成回调把首个非 OK 锁进 `agg_status`，并递减 run 计数；
-3. 计数归零且未超时，HIL 写 `completion_status = agg_status`，随后置完成标志。
+1. FTL 在回调前把本子请求的状态写进 `sub_request_status`；
+2. 子完成回调把首个非 OK 锁进 `aggregate_status`，并递减子请求计数；
+3. 计数归零且未超时，HIL 先写 `completion_status = aggregate_status`，随后置
+   `complete_flag`。
 
-超时路径先写 `completion_status = TIMEOUT` 并置完成标志；此后到达的 run 完成只递减
+超时路径先写 `completion_status = TIMEOUT` 并置完成标志；此后到达的子请求完成只递减
 计数，**不得**改写这两个字段。规则见 §8.1 的 I3 / I10。
 
-### run 与 io 模板
+### 子请求与 io 模板
 
-**run（连续提交段，本仓自拟术语）**：从某个 LBA 起、路由到同一 FTL 实例的最长连续
-LBA 区间。主流的对应概念是「按设备 / 通道边界切分后的 sub-command」；本仓粒度由
-`L2P_REGION_SHIFT`（512 LBA / region）与实例数决定。
+**sub-request（子请求）**：从某个 LBA 起、分片到同一 FTL 实例的最长连续 LBA 区间。
+这是本仓自定的调度单元，不对应某个统一的行业术语；它近似 SSD 控制器把主机请求按
+通道 / 芯片边界切开后并行调度的做法。本仓粒度由 `L2P_REGION_SHIFT`（512 LBA / region）
+与实例数决定。
 
-- 路由键是 region 序号；
-- 一个 region 整体属于同一实例，所以 run 只可能在 region 边界结束；
-- run 完成推进逐 region 前进，不逐 LBA 试探；
-- 每个 run 调用一次 FTL 读 / 写提交，长度交给 FTL，**plane 配对由 FTL 决定**。
+- 分片键是 region 序号；
+- 一个 region 整体属于同一实例，所以子请求只可能在 region 边界结束；
+- 子请求完成推进逐 region 前进，不逐 LBA 试探；
+- 每个子请求调用一次 FTL 读 / 写提交，长度交给 FTL，**plane 配对由 FTL 决定**。
 
 `request->io` 是**跨命令复用**的模板（USB 每次重置请求，CLI 是静态对象）。因此：
 
 - 完成回调指针在 split 前置 NULL，子请求用完成回调聚合；
-- 状态输出指向 `request->sub_status`，不是 host 可见的 `completion_status`；
+- 状态输出指向 `request->sub_request_status`，不是 host 可见的 `completion_status`；
 - `cmd_remaining` 只在本次 split 内有效，split 结束后必须还原模板值；
 - 缓冲区步进按 `FTL_IU_BYTES`（1 LBA = 1 IU = 512 B）。
 
@@ -311,12 +315,12 @@ LBA 区间。主流的对应概念是「按设备 / 通道边界切分后的 sub
 1. 坐标：host 全局 LBA（QWORD）+ block_count（DWORD，单位 = IU = 512 B）；
          buffer 是主机字节缓冲（READ 回填 / WRITE 数据源）。
 2. 表：固定 tag 表；entry 内含 host request；tag = 数组下标；owner = 前端。
-3. 计数：queue.used（上界 = 表深度）；request.sub_remaining（run 数）；
+3. 计数：table.used（上界 = 表深度）；request.sub_requests_remaining（子请求数）；
         io.cmd_remaining（每次 split 临时使用，不跨命令保留）。
-4. 归属：HIL 层；entry 由前端分配、完成由前端释放；FTL 只写 per-run 状态；
+4. 归属：HIL 层；entry 由前端分配、完成由前端释放；FTL 只写每个子请求的状态；
         completion_status / complete_flag 只由 HIL 写。
-5. 表示链：opcode → host request → host entry → controller → host queue 分配 / 释放
-        → 提交入口 → 前端轮询。
+5. 表示链：opcode → host request → host entry → host_io（分配 / mutex / submit）
+        → controller → 前端轮询完成标志。
 6. 判据：主流 NVMe 的 SQ slot / command tag / CQ entry 在本仓按 BOT 串行简化；
         层归属按 fc_nand_design.md §6.2.2。
 ```
@@ -333,14 +337,14 @@ LBA 区间。主流的对应概念是「按设备 / 通道边界切分后的 sub
 
 ```mermaid
 flowchart TD
-    A["前端解析命令<br/>占用 host gate（§6.1）"] --> B["host queue 分配 entry<br/>tag / owner"]
+    A["前端解析命令"] --> B["host_io begin<br/>分配 entry / 占 mutex（§6.1）"]
     B --> C["填 host request<br/>opcode + lba + count + buffer"]
-    C --> D["提交入口"]
+    C --> D["host_io submit → controller"]
     D --> E{"opcode"}
     E -->|"READ / WRITE"| F["入口校验<br/>状态 / LBA 区间 / block_count / buffer"]
     F --> G["请求拆分"]
-    G --> H["预统计 run 数<br/>置 sub_remaining"]
-    H --> I["逐 run：路由 → 填 io → FTL 读/写提交"]
+    G --> H["预统计子请求数<br/>置 sub_requests_remaining"]
+    H --> I["逐子请求：归属 → 填 io → FTL 读/写提交"]
     E -->|"FLUSH"| J{"flush_req 已占用?"}
     J -->|"是"| K["SSD_STATUS_BUSY"]
     J -->|"否"| L["为每个 FTL 实例启动 FLUSH<br/>再登记 flush_req"]
@@ -353,9 +357,11 @@ flowchart TD
 
 读图要点：
 
-1. READ / WRITE 的失败可能**同步**（第一个 run 就提交失败）或**异步**（部分 run 已受理）；
+1. READ / WRITE 的失败可能**同步**（第一个子请求就提交失败）或**异步**（部分子请求已受理）；
 2. FLUSH / TRIM 只登记状态并立即返回，完成由 controller 服务每轮推进；
-3. 未知 opcode、入参非法都在提交入口同步拒绝，并置完成标志。
+3. 未知 opcode、入参非法都在 controller 提交入口同步拒绝，并置完成标志；
+4. `host_io_begin` 在 mutex 被占用 / 请求表满时返回 `SSD_STATUS_BUSY`：USB 保持
+   `WAIT_MUTEX` 重试，CLI 直接报 busy；已分配的 entry 保留到 `host_io_end`。
 
 ### 4.2 controller 状态机与入口准入
 
@@ -383,7 +389,8 @@ HIL 是 host 入口，host 输入按不可信处理——来源是主机 / 介�
 | 校验 | 位置 | 失败返回 |
 |---|---|---|
 | controller 状态 | 提交入口 | `SSD_STATUS_INVALID_ARGUMENT` |
-| `block_count == 0` 或 LBA 区间越界 | LBA 区间校验 | `SSD_STATUS_INVALID_ARGUMENT` |
+| `block_count == 0` | 提交入口 | `SSD_STATUS_INVALID_ARGUMENT` |
+| LBA 区间越界 | LBA 区间校验 | `SSD_STATUS_OUT_OF_RANGE` |
 | `buffer_size ≥ block_count × 512 B` | 提交入口 | `SSD_STATUS_INVALID_ARGUMENT` |
 | `buffer == NULL` | 提交入口 | `SSD_STATUS_INVALID_ARGUMENT`（READ / WRITE） |
 | FLUSH / TRIM 单飞行 | 提交入口 | `SSD_STATUS_BUSY` |
@@ -396,7 +403,7 @@ L2P 表仍按 `FTL_LBA_MAX` 定尺寸。这是本仓自拟的容量折中：主�
 **启动序列与容量定稿**（主机可见之前完成，顺序不能换）：
 
 1. FTL 逐实例 boot：recover 回填 free / open / spare 池与映射；
-2. controller 初始化：校验每个 die 都有实例、拓扑与路由一致，通过后进 `READY`；
+2. controller 初始化：校验每个 die 都有实例、拓扑与归属一致，通过后进 `READY`；
 3. 定稿运行时 LBA 上限 `host_lba_max`（按 FTL 报告的实际坏块扣减，必须在 recover 之后）；
 4. 空白介质补默认 MBR：LBA0 已有引导签名或已有非零数据则保持，不覆盖用户布局；
    仅当 LBA0 全零（格式化后未映射）才写默认 MBR；
@@ -409,22 +416,22 @@ L2P 表仍按 `FTL_LBA_MAX` 定尺寸。这是本仓自拟的容量折中：主�
 
 请求拆分的步骤与不变量：
 
-1. **先统计** run 总数，再置 `sub_remaining`。
-   原因：某个 run 可能**同步**完成并触发子完成回调；计数为 0 时会被提前置完成。
-2. 逐 run 提交；每次提交前填 `io` 的 LBA / 缓冲 / 长度 / 剩余命令数。
-3. 提交失败时：本 run 及其后所有 run 都不会提交 ⇒ `sub_remaining` 必须扣除未提交的
-   run 数，不能覆盖成已提交数（已同步完成的 run 也计入已提交，覆盖会永久等待）。
-4. 首个非 OK 锁存到 `agg_status`；后续成功 run 不得覆盖。
+1. **先统计**子请求总数，再置 `sub_requests_remaining`。
+   原因：某个子请求可能**同步**完成并触发子完成回调；计数为 0 时会被提前置完成。
+2. 逐子请求提交；每次提交前填 `io` 的 LBA / 缓冲 / 长度 / 剩余命令数。
+3. 提交失败时：本子请求及其后所有子请求都不会提交 ⇒ `sub_requests_remaining` 必须扣除未提交的
+   子请求数，不能覆盖成已提交数（已同步完成的子请求也计入已提交，覆盖会永久等待）。
+4. 首个非 OK 锁存到 `aggregate_status`；后续成功子请求不得覆盖。
 5. 返回值的语义：
 
 | 情形 | 返回 | 完成标志 |
 |---|---|---|
-| 全部 run 受理 | `SSD_STATUS_OK` | 通常 0；若全部 run 已在 split 内同步完成则为 1 |
-| 部分 run 受理后失败 | `SSD_STATUS_OK`（已受理） | 0（错误走聚合，全部 run 完成后回执） |
-| 第一个 run 就失败（无在飞） | 具体错误 | 1（同步完成） |
+| 全部子请求受理 | `SSD_STATUS_OK` | 通常 0；若全部子请求已在 split 内同步完成则为 1 |
+| 部分子请求受理后失败 | `SSD_STATUS_OK`（已受理） | 0（错误走聚合，全部子请求完成后回执） |
+| 第一个子请求就失败（无在飞） | 具体错误 | 1（同步完成） |
 | 入参非法 / opcode 不支持 | `INVALID_ARGUMENT` / `NOT_SUPPORTED` | 1 |
 
-判据：**只要还有 run 在飞，调用者就不能释放请求对象或数据缓冲**，错误也不能同步
+判据：**只要还有子请求在飞，调用者就不能释放请求对象或数据缓冲**，错误也不能同步
 回执。资源归属见 §8.3，请求生命周期见 §8.1 的 I1。
 
 ### 4.4 FLUSH / TRIM 异步登记
@@ -433,7 +440,7 @@ L2P 表仍按 `FTL_LBA_MAX` 定尺寸。这是本仓自拟的容量折中：主�
   立即返回 `OK`，完成标志由 controller 服务置位。这样 host 回调（USB 任务内）不再自旋，
   USB 事件队列不会被饿死。
 - **TRIM**：submit 校验范围并登记 TRIM 请求指针、起点游标与「未开始」标志；
-  controller 服务每轮按 run 调 FTL TRIM 启动 / 推进，全部完成后回执。
+  controller 服务每轮按子请求调 FTL TRIM 启动 / 推进，全部完成后回执。
 - 两者都是**单飞行**：同类请求已有一条在飞时返回 `SSD_STATUS_BUSY`。
 
 ---
@@ -443,7 +450,7 @@ L2P 表仍按 `FTL_LBA_MAX` 定尺寸。这是本仓自拟的容量折中：主�
 
 ### 5.1 数据请求的完成聚合
 
-这张图回答：多个 run 的完成如何汇聚成一次 host 回执。
+这张图回答：多个子请求的完成如何汇聚成一次 host 回执。
 
 ```mermaid
 sequenceDiagram
@@ -453,29 +460,30 @@ sequenceDiagram
     participant S as 请求拆分
     participant T as FTL
 
-    F->>C: 提交请求（已占 host gate）
+    F->>C: 提交请求（已占 host mutex）
     C->>C: 入口校验：状态 / LBA 区间 / buffer
     C->>S: 拆分请求
-    S->>S: 预统计 run 数，置 sub_remaining
-    S->>T: 提交 run 1
-    S->>T: 提交 run 2..n
-    T-->>S: 每组完成：写 sub_status，再调完成回调
-    S->>S: 子完成回调：锁存首个非 OK，sub_remaining--
-    S->>F: sub_remaining == 0 → 写 completion_status 与完成标志
+    S->>S: 预统计子请求数，置 sub_requests_remaining
+    S->>T: 提交子请求 1
+    S->>T: 提交子请求 2..n
+    T-->>S: 每组完成：写 sub_request_status，再调完成回调
+    S->>S: 子完成回调：锁存首个非 OK，sub_requests_remaining--
+    S->>F: sub_requests_remaining == 0 → 写 completion_status 与完成标志
 ```
 
 读图要点：
 
-1. `sub_status` 是 per-run 输入，`completion_status` 是 host 可见结果，两者不能混写；
-2. 子完成回调必须锁存首个非 OK，否则后续成功 run 会覆盖错误；
-3. 一次已提交的 run **恰好调用一次**完成回调；计数归零时才回执。
+1. `sub_request_status` 是每个子请求的输入，`completion_status` 是 host 可见结果，两者不能混写；
+2. 子完成回调必须锁存首个非 OK，否则后续成功子请求会覆盖错误；
+3. 一次已提交的子请求 **恰好调用一次**完成回调；计数归零时才回执。
 
 关键契约：
 
-- FTL 在回调前把**本 run 的状态**写进状态输出（指向 `sub_status`）；
-- `completion_status` 只由 HIL 写：提交初始化、超时标记、全部 run 完成后聚合；
-- 计数归零时才写 `completion_status = agg_status`，再置完成标志；
-- 前端只以完成标志为完成判据（查询函数收到 NULL 视为已完成）。
+- FTL 在回调前把**本子请求的状态**写进状态输出（指向 `sub_request_status`）；
+- `completion_status` 只由 HIL 写：提交初始化、超时标记、全部子请求完成后聚合；
+- 计数归零时才写 `completion_status = aggregate_status`，再置完成标志；
+- 前端只以完成标志为完成判据；完成查询要求请求非空。没有请求时，调用者先判
+  「无请求」，不要把 NULL 交给完成查询（H55/H58：NULL 不承载状态）。
 
 ### 5.2 FLUSH 的完成
 
@@ -491,12 +499,12 @@ FLUSH 服务每轮：
 
 ### 5.3 TRIM 的完成
 
-TRIM 服务每轮处理一个 run：
+TRIM 服务每轮处理一个子请求：
 
-1. 取当前游标的 run 终点与路由实例；
+1. 取当前游标的子请求终点与归属实例；
 2. 未开始时调 FTL TRIM 开始；`FTL_AGAIN` ⇒ 下一轮重试；
 3. FTL TRIM 推进；`FTL_AGAIN` ⇒ 下一轮继续；
-4. 完成后推进游标到 run 终点；全部到终点时，若未超时则置 `completion_status = OK`
+4. 完成后推进游标到子请求终点；全部到终点时，若未超时则置 `completion_status = OK`
    与完成标志，超时请求保持 `TIMEOUT`（见 §8.4）。
 
 TRIM 没有 **host 侧** cancel 接口：未超时时推进到 FTL 自身收尾；请求级超时（§8.4）
@@ -517,29 +525,30 @@ FLUSH 撤销用于主机复位 / 拔出与 FLUSH 超时（§8.4）：
 <a id="s6" name="s6"></a>
 ## 6. 前端与并发
 
-### 6.1 host gate
+### 6.1 host mutex
 
 同一时刻只允许**一个 host 前端**向 controller / FTL 提交命令，避免调试命令与 PC 文件
-系统操作互相插队。闸门是 host queue 内的**唯一跨前端状态**（当前 owner + 占用计数），
-只经 acquire / release 两个入口修改；前端各自的在飞状态只描述自身，不承担互斥判定。
+系统操作互相插队。互斥锁是 host 请求表内的**唯一跨前端状态**（当前 owner + 占用计数），
+只经 acquire / release 两个入口修改。USB / CLI pending 都通过 `host_io_begin` /
+`host_io_end` 占用和释放；CLI `wp` 是直连 FTL 的例外，直接操作同一 mutex。
 
 | 前端 | 占用点 | 释放点 |
 |---|---|---|
-| USB MSC | 槽创建即尝试 acquire；未取得则保持 `WAIT_GATE` 排队，提交 controller 前再幂等确认（同前端多槽共享计数） | 槽归还 `FREE` 时释放 |
-| CLI `wr` / `rd` / `tr` / `fl` | pending 请求提交时占用 | 请求完成 / 超时回收 entry 时释放 |
-| CLI `wp` | 参数校验后占用（直连 FTL，不建 host entry） | 全部组完成后释放 |
+| USB MSC | 槽创建时 `host_io_begin`；未取得 mutex 则保持 `WAIT_MUTEX` 排队（entry 已分配，同前端多槽共享计数） | 槽归还 `FREE` 时 `host_io_end` |
+| CLI `wr` / `rd` / `tr` / `fl` | `host_io_begin` 成功后提交 | 完成 / 超时回收时 `host_io_end` |
+| CLI `wp` | 参数校验后直接 acquire（直连 FTL，不建 host entry） | 全部组完成后 release |
 
 规则：同一前端可重复占用（计数递增）；另一前端只能在计数归零后占用。
-USB 槽在 `WAIT_GATE` 期间保持排队，gate 释放后由 USB MSC 任务重试提交。
+USB 槽在 `WAIT_MUTEX` 期间保持排队，mutex 释放后由 USB MSC 任务重试 `host_io_begin`。
 CLI `wp` 虽绕过 controller 直接调 FTL 写提交（为了在飞多个组把页打包写缓冲填满），
-也占用同一 gate，因此不需要「`wp` 是否计入 CLI busy」这类第二判据。
+也占用同一 mutex，因此不需要「`wp` 是否计入 CLI busy」这类第二判据。
 
 ### 6.2 CLI 前端
 
 - CLI 同一时刻最多一条在飞请求；handler 提交后，CLI 等待自旋 runtime pump +
-  CLI pending 回收 + 看门狗喂狗，完成后打印并释放 host entry；
-- 命令级早拒只在 dispatcher **一处**执行（`CLI_FLAG_BUSY` ⇒ gate 忙时立即报错）；
-  权威占用由提交路径 acquire host gate，各 handler 不再自查对方状态；
+  CLI pending 回收 + 看门狗喂狗，完成后打印并 `host_io_end`；
+- 命令级早拒只在 dispatcher **一处**执行（`CLI_FLAG_BUSY` ⇒ mutex 被占用时立即报错）；
+  权威占用由 `host_io_begin` 完成，各 handler 不再自查对方状态；
 - `wp` 有自己的在飞计数（直连在飞计数）与完成回调，但泵仍是 runtime pump。
 
 命令清单与执行语义见 [`common/cli.md`](common/cli.md)。
@@ -559,35 +568,33 @@ USB MSC 把主机的 SCSI 命令映射到 host request。v1 的命令子集：
 | WRITE(10) FUA 位 | 该写命令在 FTL 完成后才回执 |
 | 其余 opcode | ILLEGAL REQUEST（`CHECK CONDITION`）；不静默成功 |
 
-`SYNCHRONIZE CACHE` 不要求 host gate 空闲：写 chunk 还在 FTL 完成前，主机可以紧跟
+`SYNCHRONIZE CACHE` 不要求 host mutex 空闲：写 chunk 还在 FTL 完成前，主机可以紧跟
 一条 FLUSH 并排队；屏障语义由 FTL 的 FLUSH 保证。
 
 **BOT 的单命令约束**：Bulk-Only Transport 的状态机是 CBW → data → CSW；同一个接口
-同时只有一条命令，下一条 CBW 必须等上一条 CSW。这不是命令集的限制，而是传输层的限制；
-提供命令队列的是 UAS（USB Attached SCSI）：UAS 规范覆盖 USB 2.0 High-Speed 与
-USB 3.0 SuperSpeed，USB 3.0 用 bulk streams 做 tag 匹配，USB 2.0 用 Read/Write Ready
-IU 关联命令与完成。本平台链路是全速档（不在 UAS 覆盖的高速档），且本仓所用协议栈
-只实现 BOT MSC class，没有 UAS 路径；链路速率与 PHY 见平台文档。主流对照见
-[`storage_controller_design.md`](storage_controller_design.md) §6.2。
+同时只有一条命令，下一条 CBW 必须等上一条 CSW。提供命令队列的是 UAS；本平台是
+USB 全速 + BOT，协议栈只实现 BOT MSC class，没有 SQ/CQ/doorbell。BOT / UAS 的
+完整对照见 [`storage_controller_design.md`](storage_controller_design.md) §6.2 与
+[`controller_target_features.md`](controller_target_features.md) §3.3.4。
 
 因此 host 侧无法让多条命令同时在飞；但同一条 WRITE 的两个 chunk 可以同时在飞，
-FTL 内部也能把一条大请求拆成多个 run。二者的区别：**host 命令串行，设备内部并行**。
+FTL 内部也能把一条大请求拆成多个子操作。二者的区别：**host 命令串行，设备内部并行**。
 
 USB 前端的槽状态机：
 
 ```mermaid
 stateDiagram-v2
     [*] --> FREE
-    FREE --> WAIT_GATE: 命令到达，参数已解析
-    WAIT_GATE --> IN_FLIGHT: host gate 可用 / 分配 entry 并提交
-    WAIT_GATE --> FREE: 超时 / 会话代次变化 / TinyUSB 未就绪
-    IN_FLIGHT --> FREE: 完成且可回收
+    FREE --> WAIT_MUTEX: 命令到达，参数已解析
+    WAIT_MUTEX --> IN_FLIGHT: host mutex 可用 / 分配 entry 并提交
+    WAIT_MUTEX --> FREE: 超时 / 会话代次变化 / TinyUSB 未就绪
+    IN_FLIGHT --> FREE: 完成且可释放
     IN_FLIGHT --> FREE: FLUSH 槽会话结束（撤销后）
 ```
 
 读图要点：
 
-1. `WAIT_GATE` 槽未提交 controller。**会话代次变化**导致的归还不配异步完成
+1. `WAIT_MUTEX` 槽未提交 controller。**会话代次变化**导致的归还不配异步完成
    （TinyUSB 已清 `pending_io`）；超时、提交失败、TinyUSB 未就绪（挂起）必须按原
    ASYNC 配对 `ERROR`，否则协议栈的 pending 状态永远落不下来（§6.7）；
 2. `IN_FLIGHT` 数据 / UNMAP 槽不能取消，必须等 FTL 完成（会话已变则按代次丢弃结果）；
@@ -607,8 +614,8 @@ SYNCHRONIZE CACHE / UNMAP 仍能排队并异步完成，而不是被 host busy �
 - READ 先取一块 ring 交给 FTL；FTL 把页数据直接写进该块的 stage，按 512 B 段置就绪位。
   整 chunk 发完且组完成才归还 ring。
 - 槽与 ring 引用活到 **FTL 组完成**（本页编程完成并回执组状态）；组完成后释放槽并
-  归还 host gate。FTL 的 cache 序列本身可能继续开着（空闲 / 下一条命令 / FLUSH 触发
-  padding END 才收尾），但这是序列生命周期，不再占用槽或 gate。
+  归还 host mutex。FTL 的 cache 序列本身可能继续开着（空闲 / 下一条命令 / FLUSH 触发
+  padding END 才收尾），但这是序列生命周期，不再占用槽或 mutex。
 - 主机复位 / 拔出时在飞槽标记丢弃（会话代次变化）：完成后只收尾，不交付数据，并归还
   ring 引用。
 - 不支持多 LUN；UNMAP 逐 range 走 controller 的异步 TRIM，全部 range 完成后才回 CSW，
@@ -634,6 +641,7 @@ flowchart LR
 
 ```mermaid
 sequenceDiagram
+    autonumber
     participant H as Host
     participant U as TinyUSB
     participant M as USB MSC 前端
@@ -657,6 +665,7 @@ sequenceDiagram
 
 ```mermaid
 sequenceDiagram
+    autonumber
     participant H as Host
     participant U as TinyUSB
     participant M as USB MSC 前端
@@ -679,15 +688,16 @@ sequenceDiagram
 
 | 层级 | 完成事件 | 推进者 | 可见结果 |
 |---|---|---|---|
-| FTL | 本页编程 / 本 run 组完成 | FTL → 子完成回调 | 写 `sub_status`，递减 `sub_remaining` |
-| HIL | 全部 run 完成 | 请求拆分 → `complete_flag` | `completion_status` 定稿 |
+| FTL | 本页编程 / 本子请求组完成 | FTL → 子完成回调 | 写 `sub_request_status`，递减 `sub_requests_remaining` |
+| HIL | 全部子请求完成 | 请求拆分 → `complete_flag` | `completion_status` 定稿 |
 | SCSI | 本命令最后一个 chunk 的传输完成（非 FUA 写例外：提交即回执） | USB 前端 → 异步完成 → TinyUSB | CSW + sense |
 
 - 一条 SCSI CDB 的数据相可以大于一个 chunk 缓冲：协议栈每 16 KiB 调一次 class 回调，
   USB 前端把**每个 chunk** 当成一条 host request。因此一条命令 = N 次 controller 提交，
   CSW 只在**最后一个 chunk** 完成后发出。
-- `cmd_remaining` 记录本 chunk 之后还剩多少 LBA，让 FTL 判断 cache 序列的 END 落点；
-  传输 chunk 的边界不是 FTL 的序列边界。
+- `cmd_remaining` 记录**本子请求之后**同一 host 命令还剩多少 LBA（本 chunk 余量 +
+  chunk 内后续子请求），让 FTL 判断 cache 序列的 END 落点；传输 chunk 的边界不是
+  FTL 的序列边界。
 - READ 的 partial 回执只是 chunk 内的数据交付，不表示 host request 完成；WRITE 非 FUA
   的 chunk 回执发生在提交时，FTL 组完成只回收槽与 ring。
 - 所以「host 看到 CSW」可以早于、也可以晚于某条 host request 的 `complete_flag`；
@@ -708,8 +718,9 @@ USB 写路径按主流 SSD 的 **volatile write cache (VWC，易失写缓存)** 
 VWC 让 cache 序列可以跨 host 命令连续（FTL 只在 Journal 顺序页满 / block 头 / 空闲 /
 LBA 不连续时主动收尾）。deferred error 是对 SCSI deferred error 的近似，不是完整实现。
 
-`cmd_remaining`：同一 SCSI 命令在本 chunk 之后还剩多少 LBA，FTL 只用它判断 cache 序列
-的 END 落点；传输段本身的边界不是 FTL 的序列边界。
+`cmd_remaining`：同一 SCSI 命令在**本子请求之后**还剩多少 LBA（本 chunk 余量 +
+chunk 内后续子请求），FTL 只用它判断 cache 序列的 END 落点；传输段本身的边界不是
+FTL 的序列边界。
 
 早回执后失败的结论可能只存在于 FTL 的粘性标志里，所以 USB 前端取 deferred error 时
 必须先问各 FTL 实例，再检查 USB 前端自己的标志（非 FUA 写组完成失败时置位，由下一条
@@ -720,6 +731,7 @@ LBA 不连续时主动收尾）。deferred error 是对 SCSI deferred error 的�
 | SSD 状态 | sense key | ASC |
 |---|---|---|
 | `INVALID_ARGUMENT` / `NOT_SUPPORTED` | ILLEGAL REQUEST | `0x24` invalid field in CDB |
+| `OUT_OF_RANGE` | ILLEGAL REQUEST | `0x21` LBA out of range |
 | `TIMEOUT` | ABORTED COMMAND | `0x00` no additional information |
 | `NO_SPACE` / `IO_ERROR` / 其它 | MEDIUM ERROR | 写 / FLUSH `0x0C`；读 `0x11` |
 
@@ -731,7 +743,7 @@ UNMAP 的参数错误另用 ILLEGAL REQUEST 的 parameter list / LBA out of rang
 **会话代次（session generation）**：TinyUSB mount 回调 / umount 回调各推进一次；
 bus reset 必然重新枚举并走到 mount，因此不需要 ISR 参与应用状态机。会话代次的消费：
 
-- `WAIT_GATE` 槽直接归还（未提交，无 controller 请求；不调异步完成）；
+- `WAIT_MUTEX` 槽直接归还（未提交，无 controller 请求；不调异步完成）；
 - `IN_FLIGHT` FLUSH 槽撤销 controller job 后立即归还；
 - `IN_FLIGHT` 数据 / UNMAP 槽保留到 FTL 完成，完成路径按代次判 stale 并丢弃结果
   （不配对异步完成，避免误配给新会话的命令）；
@@ -770,20 +782,20 @@ sequenceDiagram
     participant T as FTL
     H->>U: CBW + READ(10)
     U->>M: 读回调
-    M->>M: 占 host gate / 分配 entry / 填请求
+    M->>M: 占 host mutex / 分配 entry / 填请求
     M->>C: 提交
-    C->>C: 入口校验 + 按 region 拆 run
-    C->>T: 逐 run 提交读
-    T-->>M: 页就绪 / run 完成
+    C->>C: 入口校验 + 按 region 拆子请求
+    C->>T: 逐子请求提交读
+    T-->>M: 页就绪 / 子请求完成
     M->>M: 标记 ring 就绪位，取连续前缀
     M-->>U: 异步完成（partial）
     U-->>H: data
-    T-->>C: 全部 run 完成
-    M->>M: 释放 entry / 释放 gate
+    T-->>C: 全部子请求完成
+    M->>M: 释放 entry / 释放 mutex
     U-->>H: CSW
 ```
 
-关键点：READ 的数据按页 / 段流式交付；完成标志只表示「整条请求的 run 都完成」，
+关键点：READ 的数据按页 / 段流式交付；完成标志只表示「整条请求的子请求都完成」，
 不代表主机已经收完数据。
 
 ### 7.2 一条 WRITE(10)
@@ -798,15 +810,15 @@ sequenceDiagram
     participant T as FTL
     H->>U: CBW + WRITE(10)
     U->>M: 写回调（DMA 填 ring）
-    M->>M: 占 host gate / 分配 entry / 槽接管 ring
+    M->>M: 占 host mutex / 分配 entry / 槽接管 ring
     M->>C: 提交
-    C->>C: 入口校验 + 拆 run
-    C->>T: 逐 run 提交写
+    C->>C: 入口校验 + 拆子请求
+    C->>T: 逐子请求提交写
     M-->>U: 提交即回执（非 FUA）
     U-->>H: CSW
-    T-->>C: run 完成
-    C->>M: 全部 run 完成 → 完成标志
-    M->>M: 释放 ring 引用 / entry / gate
+    T-->>C: 子请求完成
+    C->>M: 全部子请求完成 → 完成标志
+    M->>M: 释放 ring 引用 / entry / mutex
 ```
 
 关键点：host 看到的 CSW 可能早于 FTL 完成；ring 块与 entry 必须活到 FTL 完成。
@@ -816,25 +828,25 @@ FUA 写把回执推迟到 FTL 完成，失败直接回 CSW failed。
 
 - **SYNCHRONIZE CACHE**：前端提交 FLUSH，controller 每轮推进全部实例；全部完成后
   置完成标志，前端回 CSW。它在写序列中充当缓存屏障。
-- **UNMAP**：前端把多个 range 转成一条 TRIM 请求；controller 每轮推进一个 run；
+- **UNMAP**：前端把多个 range 转成一条 TRIM 请求；controller 每轮推进一个子请求；
   全部 range 完成后才回 CSW，保证调用之后的写不会越过这些 range 的解除映射。
 
 ### 7.4 CLI `wr` / `rd` / `wp`
 
 - `wr` / `rd` / `tr` / `fl` 走与 USB 相同的 controller 提交路径，但 handler 在提交后
   自旋 runtime pump，直到完成标志置位，然后打印结果并归还 entry。
-- `wp` 直连 FTL 写提交，用多个组把页打包写缓冲填满；它仍占用 host gate，因此 USB
+- `wp` 直连 FTL 写提交，用多个组把页打包写缓冲填满；它仍占用 host mutex，因此 USB
   前端会在它完成前排队。
-- CLI 命令与 USB 命令不会同时提交 controller；这是 host gate 的职责，不是两套
+- CLI 命令与 USB 命令不会同时提交 controller；这是 host mutex 的职责，不是两套
   busy 判据。
 
 ### 7.5 超时与拔出收尾
 
 - 请求超过 deadline 时，HIL 只做两件事：标记超时并置完成标志；**延迟释放**资源，
-  等可回收判据为真。
+  等可释放判据为真。
 - 拔出 / 复位推进会话代次：未提交的槽立即归还；数据槽等 FTL 完成后丢弃结果；
   FLUSH 槽撤销 controller job 后归还。
-- 迟到完成不得覆盖超时状态，只递减 run 计数。完整规则见 §8.4。
+- 迟到完成不得覆盖超时状态，只递减子请求计数。完整规则见 §8.4。
 
 ---
 
@@ -845,45 +857,46 @@ FUA 写把回执推迟到 FTL 完成，失败直接回 CSW failed。
 
 | 编号 | 不变量 | 执行点 | 破了会怎样 |
 |---|---|---|---|
-| I1 | 请求对象与数据缓冲必须活到完成标志置位；发生过超时还必须活到可回收判据为真 | 前端；controller 注释契约 | 在飞 run 持有悬垂指针 ⇒ 释放后使用 / 数据踩踏 |
+| I1 | 请求对象与数据缓冲必须活到完成标志置位；发生过超时还必须活到可释放判据为真 | 前端；controller 注释契约 | 在飞子请求持有悬垂指针 ⇒ 释放后使用 / 数据踩踏 |
 | I2 | host entry 由分配它的前端在完成后释放，且恰好一次 | USB 槽释放 / CLI pending 回收 | 表泄漏或重复归还 |
 | I3 | 先写 `completion_status`，再置完成标志 | 所有完成点 | 前端看到「完成」但状态仍是旧值 |
-| I4 | 每个已提交 run 恰好一次子完成回调 | FTL 组完成契约 | 计数不归零 ⇒ 永久等待；归零过早 ⇒ 提前释放 |
+| I4 | 每个已提交子请求恰好一次子完成回调 | FTL 组完成契约 | 计数不归零 ⇒ 永久等待；归零过早 ⇒ 提前释放 |
 | I5 | FLUSH / TRIM 同类单飞行 | 提交入口 | 回执指针被覆盖，旧请求永远完不成 |
 | I6 | FLUSH 每轮推进全部 FTL 实例 | FLUSH 服务 | 后面的实例得不到推进 ⇒ FLUSH 卡死 |
-| I7 | split 结束后还原 `io` 模板的 per-run 字段 | 请求拆分 | 下一条命令继承上一条的剩余长度 |
-| I8 | 两个 host 前端不同时提交 controller | host gate（单一闸门） | 调试命令与 PC IO 互相插队，FTL 单飞行假设被破坏 |
+| I7 | split 结束后还原 `io` 模板的 每个子请求的字段 | 请求拆分 | 下一条命令继承上一条的剩余长度 |
+| I8 | 两个 host 前端不同时提交 controller | host mutex（单一互斥锁） | 调试命令与 PC IO 互相插队，破坏当前 FTL 的近串行时序假设 |
 | I9 | VWC 回执后的写失败必须记录 deferred | USB 槽完成 | 静默丢错误，主机不知道数据没落盘 |
-| I10 | `completion_status` 只由 HIL 写；FTL 只写 `sub_status` | 提交初始化 / 超时 / 聚合 | 迟到完成覆盖 TIMEOUT，主机看到成功 |
+| I10 | `completion_status` 只由 HIL 写；FTL 只写 `sub_request_status` | 提交初始化 / 超时 / 聚合 | 迟到完成覆盖 TIMEOUT，主机看到成功 |
 
 ### 8.2 状态码语义
 
 | 值 | 含义 | HIL 中的典型来源 |
 |---|---|---|
 | `SSD_STATUS_OK` | 成功 / 已受理 | 提交受理、完成成功 |
-| `SSD_STATUS_INVALID_ARGUMENT` | 入参 / 状态 / 范围 / 缓冲非法 | controller 入口校验 |
-| `SSD_STATUS_NO_SPACE` | 写路径资源不足 | run 提交失败（写） |
-| `SSD_STATUS_IO_ERROR` | 设备侧失败 | run 提交失败（读）、TRIM 失败 |
+| `SSD_STATUS_INVALID_ARGUMENT` | 入参 / 状态 / 缓冲 / 长度非法 | controller 入口校验 |
+| `SSD_STATUS_OUT_OF_RANGE` | LBA 区间越界 | controller 入口校验 |
+| `SSD_STATUS_NO_SPACE` | 写路径资源不足 | 子请求提交失败（写） |
+| `SSD_STATUS_IO_ERROR` | 设备侧失败 | 子请求提交失败（读）、TRIM 失败 |
 | `SSD_STATUS_NOT_SUPPORTED` | 未知 opcode | 提交入口 `default` |
 | `SSD_STATUS_BUSY` | 同类请求已有在飞 | 第二条 FLUSH / TRIM |
 | `SSD_STATUS_TIMEOUT` | 请求超过 `SSD_REQUEST_TIMEOUT_MS` | 请求级 deadline（§8.4） |
 
-注意：**「部分 run 受理后失败」返回 `OK`**，最终错误只出现在 `completion_status`。
+注意：**「部分子请求受理后失败」返回 `OK`**，最终错误只出现在 `completion_status`。
 这是 HIL 的异步契约，不是错误被吞掉。
 
 ### 8.3 失败后的资源归属
 
-- run 提交失败：未提交的 run 数从计数中扣除；已提交 run 继续完成；错误锁存
-  `agg_status`；
-- 前端放弃（复位 / 拔出）：会话代次推进，旧槽标 stale；`WAIT_GATE` 立即归还，
+- 子请求提交失败：未提交的子请求数从计数中扣除；已提交子请求继续完成；错误锁存
+  `aggregate_status`；
+- 前端放弃（复位 / 拔出）：会话代次推进，旧槽标 stale；`WAIT_MUTEX` 立即归还，
   FLUSH 槽撤销 controller 回执，数据操作完成后丢弃、不回滚；
-- host queue 满：命令被拒绝，不分配 entry；
+- host 请求表满：命令被拒绝，不分配 entry；
 - FLUSH / TRIM 在飞：返回 `BUSY`，请求对象立即完成，前端自行释放。
 
 ### 8.4 请求级超时与尽力中止
 
 **起点与判据**：每个请求在提交入口记录 `start_ms`；前端按 `SSD_REQUEST_TIMEOUT_MS`
-判断是否超时。USB 槽在 `WAIT_GATE` 排队时以命令到达时刻计时，避免「还没提交就无限
+判断是否超时。USB 槽在 `WAIT_MUTEX` 排队时以命令到达时刻计时，避免「还没提交就无限
 等待」。
 
 **超时回执**：只做两件事：
@@ -891,8 +904,8 @@ FUA 写把回执推迟到 FTL 完成，失败直接回 CSW failed。
 1. 标记超时：置 `timed_out`、`completion_status = SSD_STATUS_TIMEOUT`、完成标志。
    USB 对**未回执**的命令回 `ABORTED COMMAND`（非 FUA 写已提前回执，不再发 host 错误）；
    CLI 打印超时。
-2. **延迟释放**：entry / USB 槽 / ring chunk 必须等可回收判据为真才能归还：
-   - READ / WRITE：run 计数归零（FTL 的 run 全部完成）；
+2. **延迟释放**：entry / USB 槽 / ring chunk 必须等可释放判据为真才能归还：
+   - READ / WRITE：子请求计数归零（FTL 的子请求全部完成）；
    - FLUSH：`flush_req` 不再指向该请求（超时路径调用 FLUSH 撤销）；
    - TRIM：`trim_req` 不再指向该请求（超时路径中止 TRIM job 后摘除）。
 
@@ -902,7 +915,7 @@ controller 的 FLUSH / TRIM 完成只摘指针、不写状态。非 FUA 写的�
 
 **尽力中止（best-effort abort）**：
 
-- READ / WRITE：FTL 请求中止把该请求在所有实例上的组置为完成、`agg_status = TIMEOUT`
+- READ / WRITE：FTL 请求中止把该请求在所有实例上的组置为完成、`aggregate_status = TIMEOUT`
   并试触发完成；在飞 NAND 命令完成后组照常回调（HIL 的 `timed_out` 分支只递减计数），
   随后即可 reclaim；
 - TRIM：controller 超时路径对该实例调 FTL TRIM 中止，清 job 状态后立即摘 `trim_req`；
@@ -928,7 +941,7 @@ controller 的 FLUSH / TRIM 完成只摘指针、不写状态。非 FUA 写的�
 | 完成队列 | CQ | 命令完成 | Task 完成 | 完成标志轮询 |
 | 完成通知 | MSI-X 中断 | 中断 | 中断 | **无中断**，主循环轮询 |
 | 数据描述符 | PRP / SGL | 数据地址 | 数据地址 | CPU 指针（host 缓冲） |
-| 并发度 | 多队列 / 多大 tag | NCQ 深度 | 多 task | gate 视角：一个前端在飞；槽视角：USB 2 数据 + 1 控制 |
+| 并发度 | 多队列 / 多大 tag | NCQ 深度 | 多 task | mutex 视角：一个前端在飞；槽视角：USB 2 数据 + 1 控制 |
 | 超时 / 中止 | abort / timeout | 超时 | — | 请求级 deadline + 尽力中止；无 host 发起的中止命令 |
 
 共同点（本仓已对齐）：设备侧拿到的是**已解析请求**；HIL 只负责排队、执行、回完成；
@@ -937,32 +950,30 @@ controller 的 FLUSH / TRIM 完成只摘指针、不写状态。非 FUA 写的�
 ### 9.2 本仓缺什么、为什么现在不补
 
 - **SQ / CQ 环形 + doorbell**：USB BOT 本身串行（CBW → data → CSW），没有第二个
-  消费者；host queue 契约明确要求接 NVMe 时在**本模块**扩展环形队列 / 完成队列，
+  消费者；host 请求表契约明确要求接 NVMe 时在**本模块**扩展环形队列 / 完成队列，
   不要把 USB 前端的槽状态再复制一份。
 - **MSI-X / 中断完成**：本仓完成全部在主循环轮询；数据面本来就是主循环驱动。
 - **PRP / SGL**：主机缓冲是指针，没有 IOMMU / 页表；USB 环缓冲已由前端管理。
-- **多 outstanding + 仲裁**：只有两个 host 前端、一个 BOT 通道，host gate 把并发
+- **多 outstanding + 仲裁**：只有两个 host 前端、一个 BOT 通道，host mutex 把并发
   收窄到「一个前端在飞」。
 - **host 发起的 abort / 强制丢弃**：本仓有请求级 deadline 与尽力中止，但 BOT 没有
   host 可发起的 abort 语义，也不能强制丢弃已进入硬件队列的命令；后一种情形只能靠
   控制器复位（§8.4 残余）。
 
-U 盘是 USB-to-NAND bridge，不是完整的 SSD 主控。逐维度的平台差距表见
+本仓是 DRAM-less USB SSD controller（有 FTL / L2P / GC），不是无 FTL 的
+USB-to-NAND bridge。逐维度的平台差距表见
 [`controller_target_features.md`](controller_target_features.md) §6.2。
 
 ### 9.3 USB 协议栈选型
 
-**不重写 USB 协议栈**：只写 MSC class 回调与 host request 适配。选 TinyUSB，理由：
-
-- 设备任务在**主循环**执行，MSC 回调不在 ISR 上下文，适合本仓的裸机超级循环；
-- 芯片的 USB 设备控制器已有 TinyUSB port，MSC device class 与裸机模式可直接使用；
-- MIT 许可，协议栈本身（枚举、控制传输、BOT、SCSI 子集）不用自己写；
-- 备选 Cube USBD 的 MSC 回调默认在中断里执行，FTL 不能进 ISR，必须改成主循环
-  deferred；CherryUSB 也适配，但本仓已选 TinyUSB。
+**不重写 USB 协议栈**：只写 MSC class 回调与 host request 适配。选 TinyUSB 的关键
+理由：MSC 回调在**主循环**执行，避免 FTL 进 ISR。协议栈备选（Cube USBD / CherryUSB）、
+许可与 port 细节见 [`controller_target_features.md`](controller_target_features.md)
+的 USB 平台与协议栈选型。
 
 ### 9.4 接 NVMe 时的扩展点（方向，未实现）
 
-1. host queue 扩成 SQ / CQ 环形，tag 从固定 8 个扩到设备支持深度；
+1. host 请求表扩成 SQ / CQ 环形，tag 从固定 `SSD_HOST_ENTRY_NUM` 个扩到设备支持深度；
 2. controller 增加 doorbell 处理与 CQ 写入；
 3. 完成通道从完成标志轮询改为 CQ 条目 + 中断 / 轮询模式；
 4. buffer 从裸指针改为 PRP list / SGL 解析；
@@ -980,7 +991,7 @@ U 盘是 USB-to-NAND bridge，不是完整的 SSD 主控。逐维度的平台差
 - **稀疏拓扑不实现**：要求全部 die 都有 FTL 实例；缺槽直接初始化失败。
 - **没有 host 发起的中止**：只有请求级 deadline 与尽力中止；已进入硬件队列的命令
   不能强制丢弃，只能等控制器复位。
-- **host 命令串行**：BOT 单命令；设备内部可以并行（两个写 chunk、多个 run）。
+- **host 命令串行**：BOT 单命令；设备内部可以并行（两个写 chunk、多个子请求）。
 - **不支持多 LUN**：单 LUN、固定容量、512 B 块。
 - **VWC 掉电窗口**：非 FUA 写提交即回执，回执后数据可能仍在易失缓存 / 未编程；
   掉电会丢。持久性由 FUA / SYNCHRONIZE CACHE 提供，主机不能把普通写回执当作落盘证据。
@@ -1000,8 +1011,8 @@ U 盘是 USB-to-NAND bridge，不是完整的 SSD 主控。逐维度的平台差
 | 常量 | 值 | 语义 |
 |---|---|---|
 | `FTL_IU_BYTES` | 512 B | 1 LBA = 1 IU；host 与 FTL 的映射单位 |
-| `L2P_REGION_SHIFT` | 512 LBA / region | 路由区间大小；run 只在 region 边界结束 |
-| `SSD_HOST_QUEUE_DEPTH` | 8 | host queue 的固定 tag 数 |
+| `L2P_REGION_SHIFT` | 512 LBA / region | 分片区间大小；子请求只在 region 边界结束 |
+| `SSD_HOST_ENTRY_NUM` | 4 | 固定 tag 数（3 USB 槽 + 1 CLI pending） |
 | `SSD_REQUEST_TIMEOUT_MS` | 5000 ms | 请求级 deadline；超时只解 host 回执 |
 | USB 槽数 | 3（2 数据 + 1 控制） | BOT 单命令下的缓冲并发度 |
 | chunk 粒度 | 16 KiB | SCSI 数据相按端点缓冲切 chunk；1 chunk = 1 条 host request |

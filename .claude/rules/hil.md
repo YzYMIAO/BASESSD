@@ -12,7 +12,7 @@ paths:
 ## 请求与完成
 
 - 一个 host 请求只允许一个拆分/完成闸门；子请求全部完成前不得回 host 成功。
-- 超时只解 host 回执（tombstone）；迟到完成不得覆盖 TIMEOUT；slot/entry 必须等 reclaimable 才释放。
+- 超时只解 host 回执（timeout latch）；迟到完成不得覆盖 TIMEOUT；slot/entry 必须等 can_release 才释放。
 - 完成/abort 必须配对；不得静默丢完成项或永久占用槽位。
 - bounce buffer 静态；host 输入按不可信处理（H29）。
 

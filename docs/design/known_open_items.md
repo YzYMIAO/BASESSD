@@ -19,18 +19,19 @@
 |---|---|---:|
 | 待决策 | 需要用户裁决 | 0 |
 | 待定位 | 根因未明 | 9 |
-| 待验证 | 实现完成，缺板端证据 | 1 |
+| 待验证 | 实现完成，缺板端证据 | 4 |
 | 待实现 | 功能/验证未开始 | 26 |
 | 进行中 | 已做一部分 | 7 |
 | 待外部 | 等硬件/测试源/第三方 | 16 |
-| 信息 | 判定结论/维护不变量 | 20 |
+| 信息 | 判定结论/维护不变量 | 21 |
 
 > 已闭合 / 不实现：413 / 44 → [known_closed_items.md](known_closed_items.md)
 <!-- /ledger-stats:end -->
 
 ### 0.2 待用户裁决（待决策）
 
-> 2026-11-27 全部裁决完成，当前无待决策项；裁决记录见 [0.8](#08-用户裁决记录2026-11-27)。
+> 2026-11-27 全部裁决完成；2026-12-02 `ISS-HIL-09` 已裁决（只做 L1），当前无待决策项。
+> 裁决记录见 [0.8](#08-用户裁决记录2026-11-27)。
 
 ### 0.3 完全未上板（待验证且无板端证据）
 
@@ -72,7 +73,7 @@
 | RISK-NAND-05 | 风险 | NAND / FMC / 拓扑 / 时序 | used 介质不可纠读页，L2P 仍指向坏块，每次读重试 8 次 |
 | RISK-DP-28 | 风险 | FC-NAND（队列 / 池 / 引擎 / ECC / CRC / PAA） | CRC 初始化失败在 release 下静默，校验恒通过 |
 | RISK-IF-12 | 风险 | FTL↔FC 接口 / handle 契约 | 确认待入账 × 序列门控可能退化到 1s idle 守卫 |
-| RISK-USB-02 | 风险 | HIL（USB MSC / host queue / controller） | MSC 异步完成 / deferred / 会话切换路径未实测 |
+| RISK-USB-02 | 风险 | HIL（USB MSC / host 请求表 / controller） | MSC 异步完成 / deferred / 会话切换路径未实测 |
 | RISK-BIT-01 | 风险 | 类型 / 契约 / 架构 / 跨模块 | 通用掩码构造器挂在 NAND 层，FTL/FC 各自另写字面量宏 |
 | RISK-CACHE-32 | 风险 | FTL 映射与缓存（L2P cache / cache read / cache program） | 环满在 release 下静默丢已回执写 |
 
@@ -91,7 +92,7 @@
 | 8. FTL↔FC 接口 / handle 契约 | 0 | 0 | 0 | 2 | 0 | 1 | 0 | 3 |
 | 9. FC-NAND（队列 / 池 / 引擎 / ECC / CRC / PAA） | 0 | 0 | 0 | 2 | 0 | 2 | 0 | 4 |
 | 10. NAND / FMC / 拓扑 / 时序 | 0 | 3 | 0 | 1 | 1 | 11 | 2 | 18 |
-| 11. HIL（USB MSC / host queue / controller） | 0 | 0 | 0 | 3 | 0 | 0 | 3 | 6 |
+| 11. HIL（USB MSC / host 请求表 / controller） | 0 | 0 | 3 | 3 | 0 | 0 | 4 | 10 |
 | 12. CLI / 观测 / 调试 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | 13. 平台（timer / watchdog / logging / fault capture / build） | 0 | 0 | 0 | 3 | 0 | 0 | 4 | 7 |
 | 14. UT / 测试基础设施 | 0 | 0 | 0 | 1 | 1 | 2 | 5 | 9 |
@@ -157,6 +158,9 @@
 
 > **2026-11-28 待验证 12 条复核**：8 条按“已验证/场景不可达/已有覆盖”闭合；
 > 2 条降为信息（BBT-02 / USB-13）；JN-12 按用户裁决闭合；仅保留 `RISK-MD-26` 待验证。
+
+> **2026-12-02 裁决（`ISS-HIL-09`）**：只做 L1（`host_io` 受理层，行为不变）；
+> L2 描述符 / L3 ring 文件拆分不实施。L1 暂不排期，开工前按条目「下一步」执行。
 
 ## 1. 启动 / 掉电恢复
 
@@ -514,7 +518,7 @@
 #### RISK-IF-09 放弃序列不发设备 LAST
 
 - **后果**：跨 chunk 序列在「命令上下文不同 / 续接点不一致 / 续窗口首 pair 收不到 / 组被弃或失败 / 空闲超时」时由 `ftl_cache_seq_release()` 释放状态，但 NAND 侧仍停在 cache read 模式（预取页未消费）。若器件要求显式 `47h LAST` 或 `FFh RESET`，残序列会让后续读出错/挂起。
-- **缓解**：只有异常入口才发生（正常路径必在 run 头 `START`、run 尾 `LAST`）；放弃后立刻允许普通读，并由 `ftl_cache_seq_idle_guard()` 限时 1s；读数据错误按 D7 逐页上报。
+- **缓解**：只有异常入口才发生（正常路径必在 序列头 `START`、序列尾 `LAST`）；放弃后立刻允许普通读，并由 `ftl_cache_seq_idle_guard()` 限时 1s；读数据错误按 D7 逐页上报。
 - **下一步**：读中途拔线/主机中止 → 再读同一/相邻 LBA 逐字节比对；若错页/超时，改为放弃时下发 `FFh RESET` 并复核 datasheet（R12）。
 - **证据**：`src/ftl/cache_batch.c:ftl_cache_read_try`；`src/ftl/ftl.c:ftl_cache_seq_release` / `ftl_cache_seq_idle_guard`；`src/ftl/ftl.h:ftl_cache_seq_s`。
 - **历史/验证**：
@@ -790,7 +794,7 @@
 - **下一步**：按器件 datasheet 做长时/高温/反复读写的保持与干扰测试；判据 = 误码率、ECC 触发、坏块增长在可接受范围。
 - **文档指针**：`docs/reference/README.md`；`docs/design/ftl_design.md` WL/RR。
 
-## 11. HIL（USB MSC / host queue / controller）
+## 11. HIL（USB MSC / host 请求表 / controller）
 
 ### 索引
 
@@ -802,18 +806,22 @@
 | RISK-PLAT-07 | 风险 | 信息 | 各构建配置共用 debug.elf，UT 互相覆盖 | 2026-11-11 编译通过 |
 | RISK-USB-11 | 风险 | 信息 | TinyUSB 本地补丁清单不完整（cbw_info 钩子） | 2026-11-15 判定 K |
 | ISS-HOST-01 | 缺口 | 待实现 | 主机兼容矩阵（OS/文件系统/suspend-resume/bus reset/SCSI error recovery） | 见文档指针 |
+| ISS-HIL-09 | 缺口 | 待验证 | 受理管线 entry/mutex/admission/submit 复制 5 份：L1（`host_io`）已落地 | 2026-12-02 构建三关通过；未上板 |
+| ISS-HIL-10 | 缺口 | 信息 | `usb_msc.c` 的 `#include "cli.h"` 无任何引用（死依赖） | 2026-12-02 静态核对；未改 |
+| ISS-HIL-11 | 缺口 | 待验证 | controller / request 可读性与守卫缺口（L1 未覆盖） | 2026-12-02 已修；构建通过；未上板 |
+| ISS-HIL-12 | 缺口 | 待验证 | HIL 校验与 status→sense 双路径：`OUT_OF_RANGE` + 单点映射已落地 | 2026-12-02 构建通过；未上板 |
 
 ### 详情
 
 #### RISK-USB-02 MSC 异步完成路径未实测
 
 - **后果**：`tud_msc_async_io_done()` 的 deferred 回调、主机复位/拔出后的会话切换收尾都只在静态路径成立。
-- **缓解**：会话代次 `session_gen`（`tud_mount_cb` / `tud_umount_cb` 推进）+ `tud_ready()` 守卫；`usb_msc_session_apply()` 退役 WAIT_GATE、撤销 stale FLUSH，完成路径按代次判 stale 且不配对 `async_io_done`；ISR 不参与应用状态机。FTL 只持有 chunk ring 指针，不持有 USB 端点缓冲。
+- **缓解**：会话代次 `session_gen`（`tud_mount_cb` / `tud_umount_cb` 推进）+ `tud_ready()` 守卫；`usb_msc_session_apply()` 退役 WAIT_MUTEX、撤销 stale FLUSH，完成路径按代次判 stale 且不配对 `async_io_done`；ISR 不参与应用状态机。FTL 只持有 chunk ring 指针，不持有 USB 端点缓冲。
 - **下一步**：读写过程中拔线/总线复位/重新枚举，确认无死命令、无残留 CSW 错误；确认 `pending_io` 不会永久为真；确认重插后第一条命令不继承旧会话 deferred error（已知残留：旧会话在飞写可能在会话清错之后才置位，见下）。
 - **证据**：`src/hil/usb_msc.c:usb_msc_session_apply` / `usb_msc_task` / `tud_mount_cb` / `tud_umount_cb`。
 - **已知边界**：新会话开始时清 `s_deferred_write_error` 与 FTL 粘性 deferred；但旧会话的在飞写在清错**之后**失败仍会置位 FTL 错误，可能让新会话第一条命令误报一次（无数据损坏，host 重试可恢复）。彻底区分需要 FTL 按会话打标，当前不做。
 - **历史/验证**：
-  - 2026-11-18 会话代次模型替代 `discard` 标志：ISR 不再写 slot；mount/umount 推进代次。顺带修：FUA 回执先存 length、非 READY 同步拒绝置 complete_flag、READ/WRITE 拒绝 NULL 数据缓冲、`s_cmd_fua` 随 init 复位、移除 WAIT_GATE 槽回收分支；构建四关零告警 → 未上板
+  - 2026-11-18 会话代次模型替代 `discard` 标志：ISR 不再写 slot；mount/umount 推进代次。顺带修：FUA 回执先存 length、非 READY 同步拒绝置 complete_flag、READ/WRITE 拒绝 NULL 数据缓冲、`s_cmd_fua` 随 init 复位、移除 WAIT_MUTEX 槽回收分支；构建四关零告警 → 未上板
   - （日期未记录）静态实现 → 未上板
 
 #### RISK-USB-08 写 lookahead 提前回执/BUSY 背压
@@ -860,6 +868,43 @@
 - **后果**：目前只在 Windows + FAT32/NTFS 上验证；Linux/macOS、exFAT、suspend/resume、bus reset、SCSI error recovery/MODE SENSE 等未覆盖。
 - **下一步**：按 OS × 文件系统 × 异常事件建矩阵；判据 = 枚举、读写、flush、拔插、错误恢复均无挂死/数据错。
 - **文档指针**：`docs/guides/usb_msc_verify.md`；`docs/guides/testing_guide.md`。
+
+#### ISS-HIL-09 HIL 受理管线多所有者
+
+- **后果**：entry 分配 / host mutex / 写准入 / controller submit 这组生命周期不变量由 5 个入口各自手工维护（USB READ/WRITE、USB FLUSH、USB UNMAP 尾段、`usb_msc_task` 的 WAIT_MUTEX 重试、CLI `cli_host_submit`）。任一入口漏一步即 mutex 永久 busy（全系统不再受理 host 命令）或 entry 泄漏（host 请求表满），不报错、不崩溃；失败形态同 §3.1 的「不变量靠外部模块手工维护」。
+- **缓解**（2026-12-02 裁决：只做 L1）：在 `host_req_table`（tag 表）与 `ssd_controller_submit`（dispatch）之间抽单一受理入口 `host_io_begin/submit/end`；entry 与 mutex 只在 begin/end 分配与归还，返回码沿用 `SSD_STATUS_OK/BUSY/其余` 三态。
+- **下一步**：板端回归 USB 读写 + CLI 并发（`write → fsync → read`、CLI 命令在飞时主机 IO 排队）；通过后闭合。阶段 B（LBA 校验与 status→sense 单点）仍未裁决；L2 描述符 / L3 ring 文件拆分不实施。
+- **证据**：`include/hil/host_io.h`、`src/hil/host_io.c`；`src/hil/usb_msc.c` 5 个入口改走 `ssd_host_io_begin/submit/end`；`src/hil/cli.c:cli_host_submit / cli_pending_release`；`tests/unit/test_hil.c:test_hil_host_io`。
+- **历史/验证**：
+  - 2026-12-02 L1 落地（行为不变）：新增 `host_io`；USB 槽/CLI pending 内嵌 `ssd_host_io_s`；删除 `usb_msc_slot_gate_acquire/_release` 与 `slot->entry` / `mutex_held`；`make all` / `make release` / `make tests UT=HIL` 通过，`make check` 全绿；新增 `host_io` UT（mutex 冲突 / 表满 / 重复 end / 未 begin 就 submit）。**未上板**。
+
+#### ISS-HIL-10 usb_msc.c 死 include
+
+- **后果**：`usb_msc.c` 引入 `cli.h` 但无任何 CLI 符号引用；`cli.h` 变动会触发该 TU 重编，属增量构建噪声，不构成功能风险。
+- **缓解**：随 ISS-HIL-09 同批删除 `src/hil/usb_msc.c:9` 的 `#include "cli.h"`。
+- **下一步**：删除后跑 `make all`；纯依赖删除，不改变语义。
+- **证据**：`src/hil/usb_msc.c:9`；`grep -E "cli_|CLI_|g_cli" src/hil/usb_msc.c` 无输出。
+- **历史/验证**：2026-12-02 静态核对；未改代码，未构建。
+
+#### ISS-HIL-11 controller / request 可读性与守卫缺口
+
+- **后果**：L1（`ISS-HIL-09`）只收受理管线；controller / `ssd_request` 仍有 4 类会误导或静默出错的点：① `on_sub_request_complete` 在 `sub_requests_remaining == 0` 后再次收到完成时不拒绝，会二次写 `completion_status`、重复终身计数，极端情况下写已复用的 request；② `ssd_controller_request_can_release` 对未知 opcode 返回 true，未来新增 opcode 时超时路径可能提前释放仍在 FTL 的请求；③ CLI 自己按 `lba_2_die` 选实例，绕过 `ssd_controller_route` 的唯一分片实现；④ USB 前端直接比较 `g_ctrl.flush_req` 判断是否撤销，controller 内部状态泄漏到前端。
+- **缓解**：① `on_sub_request_complete` 在正常完成后再收到回调时 `ASSERT` 并早退；② `can_release` 的 `default` 改 `ASSERT(false); return false;`；③ `cli_ftl_for_lba` 改调 `ssd_controller_route`；④ controller 增加无副作用的 `ssd_controller_flush_is_inflight(const ssd_req_s *)` 查询，前端不再摸 `flush_req`。
+- **结构 / 注释问题（不改变当前行为）**：`controller.c` 混入默认 MBR 启动代码（H13；文件头未提该职责）；`ssd_controller_submit` 有 9 处重复的 `completion_status + complete_flag`（C2 / I3，建议提取 `ssd_request_complete_now()`）；`ssd_controller_sub_request_end` 的循环首轮 `route(lba + 1)` 冗余且形参非 const（H54）；`ssd_controller_init` 注释「重复 init」与状态机忽略 `READY → INITIALIZING` 不一致；`ssd_request_split` 把 `FTL_AGAIN` 当 `NO_SPACE / IO_ERROR` 并放弃剩余子请求，需明确写成 host-retry 策略。
+- **注释误导**：`ssd_controller_route` 写「唯一调用者 submit / split」，实际还有 `sub_request_end / host_write_admit / trim_service`；`host_write_admit` 写「USB/CLI 写前端在提交前调用」，CLI 实际不调用（`wp` 直连 FTL）；`host_req_table.h` 把 host mutex 写成「多队列 / 硬件仲裁的简化」，互斥不是仲裁。
+- **下一步**：板端回归 HIL UT（含新增 `host_io`）。`ssd_controller_is_complete(NULL)` 已按 H55/H58 收掉（request 非空为 ASSERT 前置）；文档已按新结构重写。
+- **证据**：`src/hil/ssd_request.c:on_sub_request_complete` / `ssd_request_complete_now`；`src/hil/controller.c:ssd_controller_request_can_release` / `ssd_controller_flush_is_inflight`；`src/hil/cli.c:cli_ftl_for_lba`；`src/hil/usb_msc.c` 的 flush 查询调用点；`include/hil/boot_mbr.h`、`src/hil/boot_mbr.c`；`docs/design/hil_design.md`。
+- **历史/验证**：
+  - 2026-12-02 ①~④ + 结构/注释落地：`on_sub_request_complete` 拒绝重复完成；`can_release` default 改为 `ASSERT(false) + false`；CLI 改走 `ssd_controller_route`；USB 改问 `ssd_controller_flush_is_inflight`；MBR 移出 controller 到 `boot_mbr`；完成状态/标志收口到 `ssd_request_complete_now`；`sub_request_end` 改 const 并补循环注释；四条误导注释修正。`make all` / `make release` / `make tests UT=HIL` 通过，`make check` 全绿；**未上板**。
+  - 2026-12-02 `ssd_controller_is_complete(NULL)` 按 H55/H58 收掉：`request` 非空改为 ASSERT 前置，NULL 不再表示「已完成」；UT 删除 NULL 断言；`hil_design.md` §5.1 同步。构建通过；未上板。
+
+#### ISS-HIL-12 HIL 校验与 status→sense 双路径
+
+- **后果**：`ssd_controller_submit` 把「LBA 越界」与「参数非法」都归 `INVALID_ARGUMENT`；USB READ/WRITE 又自己再做一次范围检查并直设 sense（0x21），与 `usb_msc_note_submit_error` 的 0x24 路径分叉。同一失败可能因入口不同给出不同 sense；改状态码时容易漏掉某一侧。
+- **缓解**：新增 `SSD_STATUS_OUT_OF_RANGE`（7U）；controller 入口把 count==0 归 `INVALID_ARGUMENT`、LBA 越界归 `OUT_OF_RANGE`；删除 USB READ/WRITE 的重复范围检查（UNMAP 逐 descriptor 检查保留，必须在任何 TRIM 前原子拒绝整条命令）；status→sense 收敛到 `usb_msc_set_sense_status()`，FUA / FLUSH / 超时 / UNMAP start 共用；UNMAP parse 的 0x26 / 0x21 仍由 parse 路径直接设置（不是 `ssd_status_e`）。
+- **下一步**：板端跑 `submit_edges` / `trim_edges` + USB 越界 READ/WRITE，确认返回 `OUT_OF_RANGE` 且 sense 为 ILLEGAL REQUEST / 0x21；通过后闭合。
+- **证据**：`include/common/ssd_types.h`（新状态码）；`src/hil/controller.c:ssd_controller_submit`；`src/hil/usb_msc.c:usb_msc_set_sense_status` / `usb_msc_transfer`；`tests/unit/test_hil.c:submit_edges / trim_edges`；`docs/design/hil_design.md` §4.2 / §6.6 / §8.2。
+- **历史/验证**：2026-12-02 落地：`make all` / `make release` / `make tests UT=HIL` 通过，`make check` 全绿；C10 回扫 USB / CLI / UT 的 `INVALID_ARGUMENT` 消费点；**未上板**。
 
 ## 12. CLI / 观测 / 调试
 
@@ -948,11 +993,11 @@
 | ID | 类型 | 状态 | 一句话 | 验证 |
 |---|---|---|---|---|
 | ISS-FTL-16 | 缺口 | 进行中 | 注入类验证工程化；CLI/deferred-error 端到端未做 | 2026-10-31 上板通过（部分） |
-| ISS-HIL-01 | 缺口 | 信息 | HIL UT 已上板；buffer NULL 已运行通过；剩余跨重启/多 run/USB 矩阵 | 2026-11-28 全量 UT `/hil/` 22 例通过 |
+| ISS-HIL-01 | 缺口 | 信息 | HIL UT 已上板；buffer NULL 已运行通过；剩余跨重启/多个子请求/USB 矩阵 | 2026-11-28 全量 UT `/hil/` 22 例通过 |
 | ISS-HIL-02 | 缺口 | 信息 | HIL L2 验收 24 例无逐条上板记录 | 未上板；2026-11-20 发布收敛：测试/观测缺口，不阻塞发布 |
 | ISS-UT-01 | 缺口 | 信息 | FTL UT 已上板；剩余注入/空白片/白盒缺口 | 2026-11-28 release 全量 318/318（3 SKIP）；剩余缺口未覆盖 |
 | ISS-UT-06 | 缺口 | 信息 | 负例框架 + 48 条负例已写完；teardown 夹具缺口已修 | 2026-11-28 release 全量 318/318（3 SKIP） |
-| RISK-UT-34 | 风险 | 信息 | HIL 契约覆盖缺口：buffer NULL 已运行通过；剩余跨重启、多 run、USB 矩阵 | 2026-11-28 全量 UT 318/318；`submit_edges` 通过 |
+| RISK-UT-34 | 风险 | 信息 | HIL 契约覆盖缺口：buffer NULL 已运行通过；剩余跨重启、多个子请求、USB 矩阵 | 2026-11-28 全量 UT 318/318；`submit_edges` 通过 |
 | ISS-HIL-03 | 缺口 | 待外部 | CH/CE/LUN>1 的 HIL 扩维用例 | 未上板 |
 | RISK-UT-43 | 风险 | 待外部 | Mode 0 构建下 `timing_rollback_on_set_timing_fail` 断言与实现契约相反，用例静态必红 | 默认 Mode 5 不受影响；Mode 0 专项当前未验证 |
 | ISS-SOAK-01 | 缺口 | 待实现 | 长时 soak / 反复重启 / 坏块增长上限 | 见文档指针 |
@@ -975,9 +1020,9 @@
   - 2026-11-28 复核：注入框架与负例已上板；CLI/deferred-error 端到端未做。
 #### ISS-HIL-01 HIL 板端 UT
 
-- **当前事实**：`tests/unit/test_hil.c` / `tests/unit/test_hil.h` 导出 `g_hil_contract_tests[]` + `g_hil_io_tests[]`（`make tests UT=HIL`）。拆分后套件为 `/hil/contract/` + `/hil/io/`，共 **17 个注册用例**：contract 10（9 条 HIL 契约 + 1 条跨层平台守卫 `uart_dma_init_returns`）+ io 7。覆盖 controller 状态机 / init（缺槽、topo 不符）/ `lba_range_ok` / submit 边界（buffer 不足、0 长度、越界、未知 opcode、NULL controller/request）/ `is_complete` / host queue tag/owner/used / 经 controller 的真实 READ/WRITE/FLUSH/TRIM / `write→flush→read` / FLUSH/TRIM 单飞行背压 / TRIM 越界。**不 format**，读写固定用容量尾部 8-LBA 窗口；不 mock，复用主 boot 的 FTL/NAND。USB 侧另跑主机矩阵（write→fsync 0x35/0x91、两写 lookahead→读、相同 LBA 连写、总线复位/拔出），由 PC 主机侧执行，不在 `/hil/` 套件内。
-- **影响**：未覆盖 buffer NULL、跨重启、多 run 拆分/跨实例部分失败（单 die；需多 die 或 submit 注入）、USB 槽状态机（需 PC 主机侧矩阵）、`cancel_flush`。这些是 HIL 契约的剩余缺口；测试设计见 `docs/design/hil_ut_design.md`。
-- **下一步 / 判据**：按 `RISK-UT-34` 补：buffer NULL 负例（代码校验已落地，见 `RISK-CTRL-04`）、跨重启、多 run / USB 槽矩阵、`cancel_flush`（host 复位 / 拔出路径）。跨重启需把 `ftl_ut_common.c` 链入 `UT=HIL` 或走 `UT=` 全量构建。
+- **当前事实**：`tests/unit/test_hil.c` / `tests/unit/test_hil.h` 导出 `g_hil_contract_tests[]` + `g_hil_io_tests[]`（`make tests UT=HIL`）。拆分后套件为 `/hil/contract/` + `/hil/io/`，共 **23 个注册用例**：contract 13（12 条 HIL 契约 + 1 条跨层平台守卫 `uart_dma_init_returns`）+ io 10。覆盖 controller 状态机 / init（缺槽、topo 不符）/ `lba_range_ok` / submit 边界（buffer 不足、0 长度、越界、未知 opcode、NULL controller/request）/ `is_complete` / host 请求表 tag/owner/used / `host_io` entry/mutex 生命周期 / 经 controller 的真实 READ/WRITE/FLUSH/TRIM / `write→flush→read` / FLUSH/TRIM 单飞行背压 / TRIM 越界。**不 format**，读写固定用容量尾部 8-LBA 窗口；不 mock，复用主 boot 的 FTL/NAND。USB 侧另跑主机矩阵（write→fsync 0x35/0x91、两写 lookahead→读、相同 LBA 连写、总线复位/拔出），由 PC 主机侧执行，不在 `/hil/` 套件内。
+- **影响**：未覆盖 buffer NULL、跨重启、多个子请求拆分/跨实例部分失败（单 die；需多 die 或 submit 注入）、USB 槽状态机（需 PC 主机侧矩阵）、`cancel_flush`。这些是 HIL 契约的剩余缺口；测试设计见 `docs/design/hil_ut_design.md`。
+- **下一步 / 判据**：按 `RISK-UT-34` 补：buffer NULL 负例（代码校验已落地，见 `RISK-CTRL-04`）、跨重启、多个子请求 / USB 槽矩阵、`cancel_flush`（host 复位 / 拔出路径）。跨重启需把 `ftl_ut_common.c` 链入 `UT=HIL` 或走 `UT=` 全量构建。
 - **来源**：`docs/design/hil_ut_design.md`；`tests/unit/test_hil.c` / `tests/unit/test_hil.h`；`tests/unit/ut_main.c`（`/hil/`）；`tests/makefile.mk` / `makefile`（`UT=HIL`）
 - **关联**：`RISK-UT-34`、`ISS-HIL-02`、`ISS-HIL-03`
 - **历史/验证**：
@@ -987,7 +1032,7 @@
   - 2026-11-11 22:32:57 `test /hil/ --log-visible debug` → 15/15，0 skip，8.99 ms
   - 2026-11-11 22:14:53 `test /hil/` → 12/12，0 skip
   - 2026-11-11 22:25:23 15 例跑到 `write_flush_readback` 时用例体通过、teardown `timed_out`（只泵 `ftl_service`，未推进 CP/Journal）
-  - 2026-11-28 release 全量 UT：`/hil/` 22 例全部通过（含 `submit_edges`）；跨重启、多 run / USB 矩阵仍无覆盖
+  - 2026-11-28 release 全量 UT：`/hil/` 22 例全部通过（含 `submit_edges`）；跨重启、多个子请求 / USB 矩阵仍无覆盖
 
 #### ISS-HIL-02 HIL L2 验收 24 例
 
@@ -1189,10 +1234,10 @@
 
 #### RISK-UT-34 HIL 契约覆盖缺口
 
-- **后果**：剩余缺口：① 跨重启 / 真 POR 未覆盖；② 多 run / 跨实例部分失败不可构造（单 die，`RISK-CTRL-01`）；③ `cancel_flush` 无 UT；④ USB 槽状态机与 host 前端时序需 PC 主机矩阵。`buffer == NULL` 负例已补在 `test_hil_submit_edges`（`RISK-CTRL-04`）。已覆盖状态机 / init / LBA / submit / 单飞行 / `is_complete` / host_queue / TRIM；17/17 全绿不代表剩余路径正确。
-- **缓解**：已补 `is_complete`、状态机 NULL、host_queue owner/used/释放、submit NULL / buffer NULL、TRIM BUSY/越界（`trim_edges`）、`write_flush_readback`，总数 17 例（contract 10 / io 7；contract 含 1 条平台守卫 `uart_dma_init_returns`）。
-- **下一步**：已上板 17 例；本轮新增 buffer NULL 断言只在 `UT=HIL` 构建链接通过，**未运行、未上板**；剩余补跨重启 / 多 run / USB 槽矩阵 / `cancel_flush`。跨重启需把 `ftl_ut_common.c` 链入 `UT=HIL` 或走 `UT=` 全量构建。多 run/USB 槽留待多 die / PC 主机矩阵。**2026-11-13 用户决定：除 buffer NULL 外的剩余缺口留以后检验**；测试设计见 `docs/design/hil_ut_design.md`。
-- **证据**：`tests/unit/test_hil.c` `test_hil_is_complete` / `test_hil_trim_busy` / `test_hil_write_flush_readback` 等；`include/hil/controller.h`；`src/hil/host_queue.c`；`docs/design/hil_ut_design.md` §6。
+- **后果**：剩余缺口：① 跨重启 / 真 POR 未覆盖；② 多个子请求 / 跨实例部分失败不可构造（单 die，`RISK-CTRL-01`）；③ `cancel_flush` 无 UT；④ USB 槽状态机与 host 前端时序需 PC 主机矩阵。`buffer == NULL` 负例已补在 `test_hil_submit_edges`（`RISK-CTRL-04`）。已覆盖状态机 / init / LBA / submit / 单飞行 / `is_complete` / host_req_table / TRIM；17/17 全绿不代表剩余路径正确。
+- **缓解**：已补 `is_complete`、状态机 NULL、host_req_table owner/used/释放、submit NULL / buffer NULL、TRIM BUSY/越界（`trim_edges`）、`write_flush_readback`，总数 17 例（contract 10 / io 7；contract 含 1 条平台守卫 `uart_dma_init_returns`）。
+- **下一步**：已上板 17 例；本轮新增 buffer NULL 断言只在 `UT=HIL` 构建链接通过，**未运行、未上板**；剩余补跨重启 / 多个子请求 / USB 槽矩阵 / `cancel_flush`。跨重启需把 `ftl_ut_common.c` 链入 `UT=HIL` 或走 `UT=` 全量构建。多个子请求/USB 槽留待多 die / PC 主机矩阵。**2026-11-13 用户决定：除 buffer NULL 外的剩余缺口留以后检验**；测试设计见 `docs/design/hil_ut_design.md`。
+- **证据**：`tests/unit/test_hil.c` `test_hil_is_complete` / `test_hil_trim_busy` / `test_hil_write_flush_readback` 等；`include/hil/controller.h`；`src/hil/host_req_table.c`；`docs/design/hil_ut_design.md` §6。
 - **历史/验证**：
   - 2026-11-27 用户裁决补 buffer NULL 负例（`test_hil_submit_edges`）→ `UT=HIL` 链接通过；未运行、未上板
   - 2026-11-15 板端 `test /hil/` → 17/17（contract 10 / io 7）；TRIM 越界由 `trim_edges` 覆盖
@@ -1200,12 +1245,12 @@
   - 2026-11-13 用户裁决：以上剩余缺口留以后检验 → 本轮不补
   - 2026-11-13 13:21:29 镜像 `test /hil/` → 15/15，0 skip，10.56 ms（seed `0x5a4f21e4`）；残余缺口不变
   - 2026-11-11 补 6 类用例至 15 例 → 上板 15/15 通过（剩余覆盖缺口）
-  - 2026-11-28 release 全量 UT：`/hil/contract/submit_edges`（含 buffer NULL 负例）通过；跨重启、多 run / USB 矩阵仍未覆盖
+  - 2026-11-28 release 全量 UT：`/hil/contract/submit_edges`（含 buffer NULL 负例）通过；跨重启、多个子请求 / USB 矩阵仍未覆盖
 
 #### ISS-HIL-03 HIL 扩维用例
 
-- **当前事实**：CH/CE/LUN>1 后的 HIL 扩维用例（route / run_end 在 1 维下过于平凡）尚未编写。
-- **影响**：多实例路由/run 边界没有 HIL 覆盖；1 维下测不出真实分片问题。
+- **当前事实**：CH/CE/LUN>1 后的 HIL 扩维用例（route / sub_request_end 在 1 维下过于平凡）尚未编写。
+- **影响**：多实例归属/子请求边界没有 HIL 覆盖；1 维下测不出真实分片问题。
 - **下一步 / 判据**：等真实多实例硬件或 N=2 影子构建；勿在 1 维伪造覆盖。
 - **来源**：`docs/archive/hil_ut_design.md` §3
 - **关联**：`ISS-ML-01`
@@ -1287,7 +1332,7 @@
 - **证据**：`include/fc/fc_interface.h:427`（stride 544）、`include/common/media_layout.h:22-23`（USER 偏移 8/512B）、`src/fc/fc_nand_dispatch.c:490-519`（8 段/CW）、`src/fc/fc_pool.c`（buffer free list，地址不保证连续）。
 - **关联**：`ISS-DOC-03`；`.claude/review/DMA_MEM2MEM_DISCUSSION.md §9.36/§9.37`。
 - **历史/验证**：
-  - 2026-11-28 用户裁决先做阶段 1 再统一上板；方案 1（页级连续 run + MDMA 2D）实现完成，未上板。
+  - 2026-11-28 用户裁决先做阶段 1 再统一上板；方案 1（页级连续序列 + MDMA 2D）实现完成，未上板。
   - 2026-11-28 release 21:16→23:08：8 KiB chunk 版在 near-full 出现 host 写超时（`hil.cmd_us` 10–50ms 翻倍、`wb_declines` 51 万）；chunk 恢复 16 KiB（控制缓冲独立 1 KiB）后 H2testw 415/423 MB 0 错误，`complete_err=0`、`erase_kick_blocked=0`、`nogain=0`、`free=48`；write 952 / read 907 KB/s（write 较 973/975 基线低约 2%，待判是否 Stage 1 同步拷贝成本）。全量 UT / format / 掉电未跑。
   - 2026-11-28 用户裁决追回 2%：实现 Stage 1b 异步页拷贝流水（release 23:49，未上板）；下一步上板看写速是否回到 ≥971 KB/s 噪声带。
   - 2026-11-29 00:11 上板：H2testw 415/423 MB 0 错误，write **1.06 MB/s**（较 23:08 同步版 +13.9%，较 21:16 基线 +11.5%），read 906 KB/s；`complete_err=0`、`bad=0`、`nogain=0`、`sys.loop over_1ms=67`（同步版 859）。异步拷贝去掉的 0.5 ms/页主循环阻塞是关键；全量 UT / format / 掉电未跑。

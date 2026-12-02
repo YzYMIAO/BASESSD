@@ -361,7 +361,7 @@ ssd> stats --clear          # 只清 counter，不动 gauge
 | `sys.loop` | `rounds` / `progress_rounds` + gauge `idle_streak` / `idle_streak_max` | 主循环 `ssd_runtime_pump`（比较 FC/FTL 进展签名） | 绝大多数轮无进展；高水位大 = 空转 |
 | `ftl.l2p`（扩展 `l2p_cache_stats_s`） | `load_start` / `load_done_ok` / `load_done_err` / `load_fail_no_cmd` / `load_fail_gate` / `load_fail_submit` / `degrade` / `flush_start` / `flush_ok` / `flush_fail` | `l2p_load_submit` / `ftl_l2p_callback` / `l2p_load_fail_settle` | 满盘时判断加载卡在哪一步 |
 | `ftl.gc`（扩展 `mig_counters_s`） | `job_start` / `job_end` / `abort_l2p_timeout` / `abort_submit_timeout` / `abort_read_fail` / `abort_jrn_timeout` / `abort_other` | `mig_job_start` / `mig_job_abort` / `mig_job_wait` / `mig_job_stall` | abort 原因分项；配合 `abort_other` 兜底 |
-| `hil` | `cmd_read` / `cmd_write` / `cmd_flush` / `cmd_trim` / `timeout` / `bad_status` | `ssd_controller_submit` / `ssd_request_mark_timeout` / `on_sub_complete` | 主机侧总量与异常 |
+| `hil` | `cmd_read` / `cmd_write` / `cmd_flush` / `cmd_trim` / `timeout` / `bad_status` | `ssd_controller_submit` / `ssd_request_mark_timeout` / `on_sub_request_complete` | 主机侧总量与异常 |
 | `ftl.stats`（扩展 `ftl_stats_s`） | `deferred_taken` | `ftl_take_deferred_error` | 迟到失败被 host 取走的次数（单写者在 FTL 层） |
 
 **`mig_abort_e`（P1）**：`mig_job_abort` / `mig_job_wait` 收具名枚举（`MIG_ABORT_L2P_TIMEOUT` 等）；

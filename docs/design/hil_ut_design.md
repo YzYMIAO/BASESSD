@@ -17,7 +17,7 @@
 
 本文回答三个问题：
 
-1. HIL 各模块的设计要点（状态机、路由、拆分、单飞行、回执、账本）是什么；
+1. HIL 各模块的设计要点（状态机、归属、拆分、单飞行、回执、账本）是什么；
 2. 这些要点靠哪些测试层、什么判据覆盖；
 3. 哪些点当前没有覆盖，原因是什么。
 
@@ -34,7 +34,7 @@
 | USB 主机侧矩阵 | `docs/guides/usb_msc_verify.md` | §2.5 / §6 只给入口 |
 
 > HIL 是**主机接口层**，不是 FTL 的一部分：本文不重复 FTL 的 L2P/GC/CP 契约；
-> FTL 行为由 `ftl_ut_design.md` 覆盖，HIL 只钉「请求解析、路由、拆分、回执」这一层。
+> FTL 行为由 `ftl_ut_design.md` 覆盖，HIL 只钉「请求解析、归属、拆分、回执」这一层。
 
 ---
 
@@ -42,16 +42,19 @@
 
 ### 1.1 测试项清单
 
-顺序按模块依赖：controller → request 拆分 → host queue → 真实 I/O；前端模块不在固件 UT。
+顺序按模块依赖：controller → request 拆分 → host_io / host 请求表 → 真实 I/O；前端模块不在固件 UT。
 
 | 测试项 | 源文件 | 主要接口 / 状态 | 测试层 |
 |---|---|---|---|
 | `ssd_controller` | `src/hil/controller.c`、`include/hil/controller.h` | `ssd_controller_state_transition`、`init`、`lba_range_ok`、`submit`、`is_complete`、`service`、`cancel_flush`、`host_lba_max` | contract / io |
-| `ssd_request` | `src/hil/ssd_request.c`、`include/hil/ssd_request.h` | `ssd_controller_run_end`、`ssd_request_split`、`on_sub_complete` | contract / io（间接） |
-| host_queue | `src/hil/host_queue.c`、`include/hil/host_queue.h` | `ssd_host_queue_init/alloc/free`、`tag/owner/used` | contract |
+| `ssd_request` | `src/hil/ssd_request.c`、`include/hil/ssd_request.h` | `ssd_controller_sub_request_end`、`ssd_request_split`、`on_sub_request_complete` | contract / io（间接） |
+| host_req_table | `src/hil/host_req_table.c`、`include/hil/host_req_table.h` | `ssd_host_req_table_init/alloc/free`、`ssd_host_mutex_*`、`tag/owner/used` | contract |
+| host_io | `src/hil/host_io.c`、`include/hil/host_io.h` | `ssd_host_io_begin/submit/end`、entry/mutex 生命周期 | contract |
 | `hil_io`（真实 I/O 路径） | `tests/unit/test_hil.c` 经 `src/hil/controller.c` → FTL → FC/NAND | READ / WRITE / FLUSH / TRIM、尾窗读写 | io |
-| `cli` | `src/hil/cli.c`、`include/hil/cli.h` | 行编辑、命令表、host gate 占用 | 不覆盖（手工 CLI） |
-| `usb_msc` | `src/hil/usb_msc.c`、`include/hil/usb_msc.h` | BOT class 回调、SCSI → controller、host gate 占用 | 不覆盖（PC 主机矩阵） |
+
+> 命名区分：`host_io` 是受理上下文模块（entry + mutex）；`hil_io` 是真实 I/O 测试层。
+| `cli` | `src/hil/cli.c`、`include/hil/cli.h` | 行编辑、命令表、host mutex 占用 | 不覆盖（手工 CLI） |
+| `usb_msc` | `src/hil/usb_msc.c`、`include/hil/usb_msc.h` | BOT class 回调、SCSI → controller、host mutex 占用 | 不覆盖（PC 主机矩阵） |
 | `runtime` | `src/main.c`（`ssd_runtime_pump`）、`include/hil/runtime.h` | `ssd_runtime_pump` 的服务顺序 | 不覆盖（主循环间接） |
 | 跨层平台守卫 | `src/platform/soc/stm32h743/dma_port.c` | `dma_port_usart_tx_init` 返回值语义 | contract（跨层） |
 
@@ -63,8 +66,8 @@
 
 | 层 | 根套件 | 环境 | 能证明什么 | 不能证明什么 |
 |---|---|---|---|---|
-| **HIL contract** | `/hil/contract/` | 主 boot 的 `g_ctrl` + 真 FTL/NAND；不写介质 | 状态机、init、LBA 范围、submit 分类、host queue、完成轮询 | 持久化、真实 I/O、跨实例 |
-| **HIL io** | `/hil/io/` | 真 FTL / NAND，容量尾部 8-LBA 窗口 | 经 controller 的真实 READ/WRITE/FLUSH/TRIM 闭环 | 真 POR、多 run、错误注入 |
+| **HIL contract** | `/hil/contract/` | 主 boot 的 `g_ctrl` + 真 FTL/NAND；不写介质 | 状态机、init、LBA 范围、submit 分类、host 请求表、完成轮询 | 持久化、真实 I/O、跨实例 |
+| **HIL io** | `/hil/io/` | 真 FTL / NAND，容量尾部 8-LBA 窗口 | 经 controller 的真实 READ/WRITE/FLUSH/TRIM 闭环 | 真 POR、多个子请求、错误注入 |
 | **平台守卫** | `/hil/contract/` 内 | 真板 UART DMA | `dma_port_usart_tx_init` 成功路径 | 失败路径、DMA 中断时序 |
 | **PC 主机矩阵** | 不在 `/hil/` | PC + USB host | BOT / SCSI / fsync / UNMAP / 热插拔 | 不是固件 UT 判据 |
 
@@ -117,7 +120,7 @@
 - LBA 范围是半开区间 `[lba, lba + count)`：`count == 0`、`lba >= max`、
   `lba + count > max` 都拒绝。`count` 与 `lba` 的上界之和小于 2^33，`QWORD` 加法不回绕。
 - `submit` 要求 `controller != NULL`、`request != NULL`、`state == READY`；进入后先清
-  `complete_flag` / `completion_status` / `agg_status`，再按 opcode 分派。
+  `complete_flag` / `completion_status` / `aggregate_status`，再按 opcode 分派。
 - READ/WRITE 在拆分前做 LBA 范围与 `buffer_size` 校验（`block_count * 512B`）；
   FLUSH/TRIM 是异步命令，`flush_req` / `trim_req` 单飞行，重复提交返回 `BUSY`。
 - 未知 opcode → `NOT_SUPPORTED`。进入 opcode 分支后的参数拒绝都要置
@@ -126,7 +129,7 @@
   可用的请求对象。
 - FLUSH 提交只为各 present die 调 `ftl_flush_begin`；TRIM 只登记
   `trim_req/trim_lba/trim_started`。完成由 `ssd_controller_service` 每轮推进后回执。
-- `is_complete(NULL)` 返回 1（视为已完成）；非 NULL 直接读 `complete_flag`。
+- `is_complete` 要求请求非空（H55/H58）；NULL 是调用者契约错误，由 ASSERT 守。
 - `cancel_flush` 摘掉 `flush_req` 并清各实例 flush job，避免旧 job 完成时写到已复用的
   请求对象上；当前无 UT。
 
@@ -139,82 +142,88 @@
 | init 拓扑不符 | `slot.topo.ch = 0xFF` → `INVALID_ARGUMENT` + `FAILED` | `init_topo_mismatch` | 只覆盖 ch；ce/lun 未逐项构造 |
 | LBA 半开区间 | `count=0`、`lba=max`、`[max-1,2)` 拒绝；`[0,1)`、`[max-1,1)` 接受 | `lba_range_ok` | 容量 <2 LBA 时边界分支跳过 |
 | submit 非 READY / NULL | RESET/FAILED、controller=NULL、request=NULL → `INVALID_ARGUMENT` | `submit_not_ready` | — |
-| submit 参数分类 | buffer 不足、buffer NULL、count=0、越界 LBA → `INVALID_ARGUMENT`；未知 opcode → `NOT_SUPPORTED`；均置 `complete_flag=1` | `submit_edges` | — |
-| 完成轮询 | NULL → 1；flag 0 → 0；flag 1 → 1 | `is_complete` | — |
+| submit 参数分类 | buffer 不足、buffer NULL、count=0 → `INVALID_ARGUMENT`；越界 LBA → `OUT_OF_RANGE`；未知 opcode → `NOT_SUPPORTED`；均置 `complete_flag=1` | `submit_edges` | — |
+| 完成轮询 | flag 0 → 0；flag 1 → 1；NULL 是契约错误（ASSERT） | `is_complete` | — |
 | FLUSH 异步完成 | submit → 泵到 `complete_flag=1` → `status=OK`、`flush_req == NULL` | `flush_job` | 无失败注入 |
 | FLUSH 单飞行 | 第一条在飞时第二条 → `BUSY`、`complete_flag=1`；第一条最终 OK | `flush_busy` | — |
-| TRIM 非法范围 | OOB / count=0 → `INVALID_ARGUMENT`、`complete_flag=1`、`trim_req` 保持 NULL | `trim_edges` | — |
+| TRIM 非法范围 | OOB → `OUT_OF_RANGE`；count=0 → `INVALID_ARGUMENT`；`complete_flag=1`、`trim_req` 保持 NULL | `trim_edges` | — |
 | TRIM 单飞行 | 第一条在飞时第二条 → `BUSY`、`complete_flag=1`；第一条最终 OK | `trim_busy` | — |
 | `cancel_flush` | 摘掉回执指针并取消各实例 flush job，旧请求不再被完成 | 无 | 未覆盖 |
-| 多 die 路由 | `route` 指向对应实例；`run_end` 在实例边界截断 | 无 | 1 die，`route` 恒 `ftl[0]`（ISS-HIL-03） |
+| 多 die 归属 | `route` 指向对应实例；`sub_request_end` 在实例边界截断 | 无 | 1 die，`route` 恒 `ftl[0]`（ISS-HIL-03） |
 
 **负例 / 守卫**
 
 - `state_machine`：非法转换、FAILED 终态、NULL 守卫必须不崩且状态不变。
 - `init_missing_slot` / `init_topo_mismatch`：缺槽和拓扑不符必须拒绝并进 `FAILED`，
-  不能继续 READY 把错误路由到 NULL/错误 chip。
+  不能继续 READY 把请求归属到 NULL/错误 chip。
 - `submit_not_ready` / `submit_edges` / `lba_range_ok` / `trim_edges`：host 入口是
   不可信输入（H29），参数拒绝必须发生在分配/拆分之前；通过 guard 后的拒绝要置
   `complete_flag=1`。controller/request NULL、非 READY 属 guard 级拒绝，只返回码。
 - `submit_edges` 已补 `buffer == NULL` 负例（`RISK-CTRL-04`）：构建通过、未运行。
 
-### 2.2 `ssd_request` — run 拆分、`sub_remaining`、聚合回执
+### 2.2 `ssd_request` — 子请求拆分、`sub_requests_remaining`、聚合回执
 
 **设计要点**
 
-- `ssd_controller_run_end` 从 `lba` 起找「路由到同一 FTL 实例」的最长连续 run；
-  路由按 `L2P_REGION_SHIFT` 粒度分片，所以 run 只在 region 边界或实例切换处结束。
-  返回 `> lba` 且 `<= lba_limit`；路由失败只可能是宏配置错误，用 `ASSERT` 守。
-- `ssd_split_count` 在提交前精确统计 run 段数：子请求可能同步完成（如整段未映射读），
-  先置 `sub_remaining`，否则同步回调会把父请求提前置完成。
-- `ssd_request_split` 逐 run 填 `io.lba/buffer/count/cmd_remaining`，再调
+- `ssd_controller_sub_request_end` 从 `lba` 起找「归属到同一 FTL 实例」的最长连续子请求；
+  归属按 `L2P_REGION_SHIFT` 粒度分片，所以子请求只在 region 边界或实例切换处结束。
+  返回 `> lba` 且 `<= lba_limit`；分片失败只可能是宏配置错误，用 `ASSERT` 守。
+- `ssd_split_count` 在提交前精确统计子请求数：子请求可能同步完成（如整段未映射读），
+  先置 `sub_requests_remaining`，否则同步回调会把父请求提前置完成。
+- `ssd_request_split` 逐子请求填 `io.lba/buffer/count/cmd_remaining`，再调
   `ftl_submit_write/read`；`buffer` 步进按 `FTL_IU_BYTES`（512B，1 LBA = 1 CW）。
-- 部分 run 提交失败时，从 `sub_remaining` 扣掉「未提交数」，错误锁存到 `agg_status`；
-  若已有 run 在飞，`submit` 返回 `OK`（请求已受理），最终状态由完成后回执；
-  若第一个 run 就失败，直接返回错误并置完成。
-- `on_sub_complete` 一次 run 恰好一次：首个非 OK 状态胜出，`sub_remaining` 递减，
-  归零时把 `agg_status` 写回 `completion_status` 并置 `complete_flag`。
+- 部分子请求提交失败时，从 `sub_requests_remaining` 扣掉「未提交数」，错误锁存到 `aggregate_status`；
+  若已有子请求在飞，`submit` 返回 `OK`（请求已受理），最终状态由完成后回执；
+  若第一个子请求就失败，直接返回错误并置完成。
+- `on_sub_request_complete` 一次子请求恰好一次：首个非 OK 状态胜出，`sub_requests_remaining` 递减，
+  归零时把 `aggregate_status` 写回 `completion_status` 并置 `complete_flag`。
 - `io` 是跨命令复用模板：`cmd_remaining` 在 `split` 前后保存/还原，不能把上一条命令的
   剩余长度留给下一条。
 
 | 设计点 | 判据 | 代表用例 | 缺口 |
 |---|---|---|---|
-| run 边界 | 只在 region 边界或实例切换处结束；不产生零长度 run | `write_read_roundtrip`（单 run） | 1 die，跨实例边界未测 |
-| 预统计 run 数 | 提交前置 `sub_remaining`；同步完成不提前回执 | `write_read_roundtrip` 断言完成后归零 | 只测终值，未测同步完成的中间态 |
-| 每 run 字段 | `lba/buffer/count/cmd_remaining` 正确步进；模板还原 | `write_read_roundtrip`、`write_flush_readback` | `cmd_remaining` 未断言 |
-| 部分提交失败 | 未提交数从 `sub_remaining` 扣除；首个非 OK 胜出 | 无 | 无 HIL 注入 seam（RISK-CTRL-01） |
-| 完成聚合 | 全部 run 完成后 `completion_status = agg_status`，`complete_flag=1` | `write_read_roundtrip` | 多 run 失败路径未测 |
-| 路由 | `route` 非 NULL；LBA 到实例映射一致 | 间接覆盖 | 多 die 未测 |
+| 子请求边界 | 只在 region 边界或实例切换处结束；不产生零长度子请求 | `write_read_roundtrip`（单个子请求） | 1 die，跨实例边界未测 |
+| 预统计子请求数 | 提交前置 `sub_requests_remaining`；同步完成不提前回执 | `write_read_roundtrip` 断言完成后归零 | 只测终值，未测同步完成的中间态 |
+| 每个子请求字段 | `lba/buffer/count/cmd_remaining` 正确步进；模板还原 | `write_read_roundtrip`、`write_flush_readback` | `cmd_remaining` 未断言 |
+| 部分提交失败 | 未提交数从 `sub_requests_remaining` 扣除；首个非 OK 胜出 | 无 | 无 HIL 注入 seam（RISK-CTRL-01） |
+| 完成聚合 | 全部子请求完成后 `completion_status = aggregate_status`，`complete_flag=1` | `write_read_roundtrip` | 多个子请求失败路径未测 |
+| 归属 | `route` 非 NULL；LBA 到实例映射一致 | 间接覆盖 | 多 die 未测 |
 
 **负例 / 守卫**
 
 - `submit_edges` 在拆分前拒绝无效参数；`ssd_request_split` 内部用
-  `ASSERT(ftl != NULL)` 守路由，release 不产生额外分支。
-- `sub_remaining` 扣减有 `not_submitted <= sub_remaining` 断言；release 下异常收敛到 0，
+  `ASSERT(ftl != NULL)` 守归属，release 不产生额外分支。
+- `sub_requests_remaining` 扣减有 `not_submitted <= sub_requests_remaining` 断言；release 下异常收敛到 0，
   宁可立即回执错误也不挂死。
-- 已知缺口：HIL 没有 `fi_*` 注入 seam，无法构造「部分 run 已提交、后续 run 失败」；
-  多 run 只在单 die 下退化为单 run（RISK-CTRL-01）。
+- 已知缺口：HIL 没有 `fi_*` 注入 seam，无法构造「部分子请求已提交、后续子请求失败」；
+  多个子请求只在单 die 下退化为单个子请求（RISK-CTRL-01）。
 
-### 2.3 `host_queue` — tag / owner / used
+### 2.3 `host_req_table` / `host_io` — tag / owner / used / mutex
 
 **设计要点**
 
-- `SSD_HOST_QUEUE_DEPTH = 8`；entry 的 `tag == 数组下标`，`owner` 是 USB / CLI；
+- `SSD_HOST_ENTRY_NUM = 4`（3 个 USB 槽 + 1 条 CLI pending）；entry 的 `tag == 数组下标`，`owner` 是 USB / CLI；
   `used` 是当前占用数。
-- `ssd_host_queue_alloc` 扫描第一个 `in_use == false` 的 entry，置 `in_use/tag/owner`，
+- `ssd_host_req_table_alloc` 扫描第一个 `in_use == false` 的 entry，置 `in_use/tag/owner`，
   `used++` 后返回；表满返回 NULL。`request` 字段不由队列清零，调用者负责填充。
-- `ssd_host_queue_free` 要求 entry 已分配、`used > 0`，`memset` 整个 entry 后 `used--`；
+- `ssd_host_req_table_free` 要求 entry 已分配、`used > 0`，`memset` 整个 entry 后 `used--`；
   释放后 `in_use == 0`，旧 `request` 不再可见。
-- 这张表只做**请求归属与 tag 分配**，不是 host 前端的互斥闸门；USB/CLI 的单闸门
-  仍在各自模块（RISK-HOST-20）。
+- 这张表同时承载跨前端**单一 host mutex**（`mutex_owner` + `mutex_hold_count`），
+  acquire / release 只经 `ssd_host_mutex_*`；表项分配与 mutex 是两套独立判据。
+- `host_io` 是 USB / CLI pending 的唯一受理上下文：`begin` 分配 entry 并尝试占 mutex，
+  `submit` 调 controller，`end` 归还两者并幂等。mutex 被另一前端持有时 `begin` 返回
+  `BUSY` 但保留已分配的 entry，供 USB `WAIT_MUTEX` 下一轮重试。
 
 | 设计点 | 判据 | 代表用例 | 缺口 |
 |---|---|---|---|
-| 表满 | 填满 8 entry 后 alloc 返回 NULL，`used == 8` | `host_queue` | — |
-| tag 唯一 | `entry->tag == i`，分配顺序与下标一致 | `host_queue` | — |
-| owner 归属 | USB / CLI owner 正确写入 | `host_queue` | 非法 owner 未构造 |
-| 释放 / 复用 | 释放 tag0 后可再分配 tag0；释放后 entry 归零 | `host_queue` | — |
-| 全量归还 | 全部 free 后 `used == 0`、`in_use == 0` | `host_queue` | — |
+| 表满 | 填满 `SSD_HOST_ENTRY_NUM` 个 entry 后 alloc 返回 NULL | `host_req_table` / `host_io` | — |
+| tag 唯一 | `entry->tag == i`，分配顺序与下标一致 | `host_req_table` | — |
+| owner 归属 | USB / CLI owner 正确写入 | `host_req_table` | 非法 owner 未构造 |
+| 释放 / 复用 | 释放 tag0 后可再分配 tag0；释放后 entry 归零 | `host_req_table` | — |
+| 全量归还 | 全部 free 后 `used == 0`、`in_use == 0` | `host_req_table` | — |
+| mutex 冲突 | CLI 持 mutex → USB `begin` 返回 BUSY 且 entry 已占；`end` 后 used 回落 | `host_io` | — |
+| 重复 end | 第二次 `host_io_end` 不改变 used / mutex | `host_io` | — |
+| 未 begin 就 submit | 返回 `SSD_STATUS_BUSY`，不裸调 controller | `host_io` | — |
 | 并发 / 互斥 | 同一时刻只有一个 host 前端提交 | 无 | RISK-HOST-20 |
 | 重复释放 | 第二次 free 被 ASSERT 拒绝 | 无 | 未构造 |
 
@@ -223,7 +232,7 @@
 - 表满返回 NULL，不得覆盖已分配 entry；`free` 清整项，避免旧 `request` 被复用。
 - `alloc` 的 owner 合法域与 `free` 的 `in_use/used` 前置条件由 `ASSERT` 守；
   debug 下非法调用停机，release 下没有等价运行期拒绝（H14 / P3 判据 9）。
-- 已知缺口：单线程 UT 不证明并发安全；host 前端互斥不是单一闸门（RISK-HOST-20）。
+- 已知缺口：单线程 UT 不证明并发安全；host 前端互斥不是单一互斥锁（RISK-HOST-20）。
 
 ### 2.4 `hil_io` — 真实 READ/WRITE/FLUSH/TRIM
 
@@ -242,7 +251,7 @@
 
 | 设计点 | 判据 | 代表用例 | 缺口 |
 |---|---|---|---|
-| 写→读（不 flush） | 4 LBA 逐字节一致；`sub_remaining == 0` | `write_read_roundtrip` | 只证明当前映射，不证明持久化 |
+| 写→读（不 flush） | 4 LBA 逐字节一致；`sub_requests_remaining == 0` | `write_read_roundtrip` | 只证明当前映射，不证明持久化 |
 | 写→FLUSH→读 | FLUSH `status=OK`、`flush_req == NULL`；读回一致 | `write_flush_readback` | 无真 POR / 掉电窗口 |
 | FLUSH 异步完成 | 泵到 `complete_flag=1`，`status=OK` | `flush_job` | 无失败注入 |
 | FLUSH 单飞行 | 第二条 `BUSY` + `complete_flag=1`；第一条最终 OK | `flush_busy` | — |
@@ -256,7 +265,7 @@
 - `trim_edges`、`flush_busy`、`trim_busy` 覆盖非法范围与单飞行拒绝；拒绝必须置
   `complete_flag=1`，避免调用者等一个不会完成的请求。
 - teardown `hil_quiesce()` 检查 FC/FTL 账本归零；超时先恢复 `bg_suspend` 再让 munit 失败。
-- 真 NAND 安全模型见 §4.5：`io` 是破坏性套件，跑前拔 USB；`test` 命令只检查 host gate
+- 真 NAND 安全模型见 §4.5：`io` 是破坏性套件，跑前拔 USB；`test` 命令只检查 host mutex
   是否空闲，不替用例检查 USB 主机侧状态，由操作者保证。
 
 ### 2.5 `cli` / `usb_msc` / `runtime` — 前端与主循环（不覆盖）
@@ -269,7 +278,7 @@
 - 数据缓冲是两块 16 KiB chunk ring：DWC2 直接 DMA 进 ring；WRITE 由槽接管后交给
   FTL，READ 按 512 B 段就绪后 partial 交付。USB 侧没有 bounce 拷贝，也不在 `/hil/` UT。
 - `cli` 是 UART 调试前端：行编辑、命令表、`wr/rd/tr/fl/wp` 等；`wp` 的诊断组不占
-  host queue，但与 CLI pending 请求共用同一 host gate。
+  host 请求表，但与 CLI pending 请求共用同一 host mutex。
 - `runtime` 的唯一入口 `ssd_runtime_pump()` 固定顺序：FTL/FC → controller → USB → timer；
   主循环和 CLI 的同步等待共用它，避免命令 handler 手抄服务顺序。
 - 这三个模块都**不在 `/hil/` UT**：USB 需要 PC 主机 + TinyUSB 协议栈；CLI 本身是测试
@@ -279,7 +288,7 @@
 | 设计点 | 判据 | 代表用例 | 缺口 |
 |---|---|---|---|
 | USB BOT / SCSI 映射 | PC 枚举、READ/WRITE、fsync、UNMAP、热插拔 | PC 主机矩阵（`docs/guides/usb_msc_verify.md`） | 整个模块不在固件 UT |
-| host gate（单一闸门） | 同一时刻只有一个前端提交 controller | 手工观察（未上板） | RISK-HOST-20 |
+| host mutex（单一互斥锁） | 同一时刻只有一个前端提交 controller | 手工观察（未上板） | RISK-HOST-20 |
 | host 超时 / 中止 | 命令不悬挂；复位/拔出可恢复 | 无 | RISK-HOST-21 |
 | CLI 同步命令 | `wr/rd/tr/fl` 在命令返回前完成 | 手工 CLI | 无逐条 UT |
 | runtime 服务顺序 | controller 在 USB 之前推进；timer 补齐 credit | 间接 | 无顺序断言 |
@@ -288,7 +297,7 @@
 
 - 不在 `/hil/` 内造 mock；不能把 PC 主机矩阵的通过算成固件 UT 覆盖。
 - 破坏性 `io` 用例的前置条件由操作者保证：拔 USB、确认没有 host 在飞请求。
-- host gate 已收口为单一 claim / release（destructive `io` 前仍需操作者确认），
+- host mutex 已收口为单一 claim / release（destructive `io` 前仍需操作者确认），
   但未上板验证（RISK-HOST-20）；host 命令没有超时/中止（RISK-HOST-21）。
 
 ### 2.6 跨层平台守卫 — `uart_dma_init_returns`
@@ -325,13 +334,13 @@
 
 | 场景 | 涉及模块 | 判据 | 代表用例 |
 |---|---|---|---|
-| 写→读（不 flush） | `ssd_controller` + `ssd_request` + FTL cache | 4 LBA 逐字节一致；`sub_remaining` 归零 | `write_read_roundtrip` |
+| 写→读（不 flush） | `ssd_controller` + `ssd_request` + FTL cache | 4 LBA 逐字节一致；`sub_requests_remaining` 归零 | `write_read_roundtrip` |
 | 写→FLUSH→读 | controller + request + FTL flush/CP | FLUSH 完成、`flush_req` 清空、读回一致 | `write_flush_readback` |
 | TRIM 不复活 | controller trim service + FTL 映射 | 写后 TRIM，回读全零 | `trim_job` |
 | FLUSH / TRIM 单飞行 | `ssd_controller` | 第二条 `BUSY` + `complete_flag`，第一条最终 OK | `flush_busy`、`trim_busy` |
-| 非法范围统一拒绝 | controller + request | `INVALID_ARGUMENT` + `complete_flag` + 不登记在飞请求 | `submit_edges`、`trim_edges` |
+| 非法参数 / 越界范围统一拒绝 | controller + request | `INVALID_ARGUMENT` / `OUT_OF_RANGE` + `complete_flag` + 不登记在飞请求 | `submit_edges`、`trim_edges` |
 | teardown 账本归零 | controller + FTL + FC | `INV-FC` / `INV-REQ` / `INV-JOB` / `INV-BG` 全过 | 所有用例的 `hil_quiesce` |
-| 多 run / 跨实例部分失败 | `ssd_request` + route | run 在实例边界拆开；首个非 OK 聚合 | 无（1 die，RISK-CTRL-01） |
+| 多个子请求 / 跨实例部分失败 | `ssd_request` + route | 子请求在实例边界拆开；首个非 OK 聚合 | 无（1 die，RISK-CTRL-01） |
 | 跨重启 / 真 POR | 全链路 | 重启后映射/账本一致 | 无（§4.6 / §6.1） |
 
 ### 3.1 写读与持久化的分界
@@ -350,20 +359,20 @@
   泵 controller，才能稳定构造在飞状态。若后台 timer/ISR 推进了 service，可能不成立
   （§6.2）。
 
-### 3.3 多 run / 跨实例（未覆盖）
+### 3.3 多个子请求 / 跨实例（未覆盖）
 
-- 当前 `DIE_MAX = 1`，`ssd_controller_route` 恒返回 `ftl[0]`；`run_end` 的多实例分支
+- 当前 `DIE_MAX = 1`，`ssd_controller_route` 恒返回 `ftl[0]`；`sub_request_end` 的多实例分支
   与 `ssd_split_count > 1` 都没有真实输入。
-- 因此「部分 run 已提交、后续 run 失败」「父请求提前完成 / 错误被覆盖」无法在 HIL UT
+- 因此「部分子请求已提交、后续子请求失败」「父请求提前完成 / 错误被覆盖」无法在 HIL UT
   构造。需要多 die / N=2 影子构建，或在 `ftl_submit` 加注入 seam；见 `ISS-HIL-03`、
   `RISK-CTRL-01`。
-- 1 维下不要用「单 run 通过」声称多 run 拆分已覆盖（R1）。
+- 1 维下不要用「单个子请求通过」声称多个子请求拆分已覆盖（R1）。
 
 ### 3.4 覆盖模型（`HIL-CP-*`）
 
 | 覆盖点 | 要覆盖什么 | 典型用例 |
 |---|---|---|
-| `HIL-CP-CTRL` | controller 状态机、init 槽位/拓扑、host tag/owner/used | `state_machine`、`init_*`、`host_queue` |
+| `HIL-CP-CTRL` | controller 状态机、init 槽位/拓扑、host tag/owner/used、host_io 上下文 | `state_machine`、`init_*`、`host_req_table`、`host_io` |
 | `HIL-CP-SUBMIT` | LBA 范围、buffer 容量、非法 opcode、NULL 入参、`complete_flag` | `lba_range_ok`、`submit_not_ready`、`submit_edges` |
 | `HIL-CP-IO` | 经 controller 的真实 READ/WRITE/TRIM 闭环 | `write_read_roundtrip`、`trim_job` |
 | `HIL-CP-DUR` | FLUSH 完成与写后读一致 | `write_flush_readback`、`flush_job` |
@@ -443,7 +452,7 @@
 ### 4.5 真 NAND 安全模型
 
 - 破坏性：会写容量尾部 8-LBA 窗口；不 format、不恢复 host 数据。
-- 运行前必须拔掉 USB，并确认没有 host 在飞请求；`test` 命令只检查 host gate 空闲，
+- 运行前必须拔掉 USB，并确认没有 host 在飞请求；`test` 命令只检查 host mutex 空闲，
   **不**替用例检查 USB 主机侧状态，由操作者保证。
 - 跑完不要求 `format`（尾窗不是文件系统区），但正式交付前仍按 `../guides/testing_guide.md` 收尾。
 - `contract` 不写 NAND；`io` 才破坏性。不要把 `contract` 的通过当成介质已验证。
@@ -560,19 +569,19 @@ build/test-results/<YYYYMMDD-HHMMSS>_<build>_<target>/
 | 真 POR / 掉电 | 人工流程；HIL UT 只复用主 boot 实例，不做 reboot | `RISK-UT-34` |
 | 跨重启 | `ftl_ut_common.c` 不在 `UT=HIL` 编入（§4.6） | `RISK-UT-34` |
 | 多 die / 跨实例部分失败 | 1 CH / 1 CE / 1 LUN，`DIE_MAX=1`，`route` 恒 `ftl[0]` | `RISK-CTRL-01`、`ISS-HIL-03` |
-| 多 run 拆分 | 单 die 下退化为单 run；无 `ftl_submit` 注入 seam | `RISK-CTRL-01` |
+| 多个子请求拆分 | 单 die 下退化为单个子请求；无 `ftl_submit` 注入 seam | `RISK-CTRL-01` |
 | buffer NULL | 入口已拒绝 NULL；`submit_edges` 负例已补（未运行） | `RISK-CTRL-04` |
 | `cancel_flush` | host 复位 / 拔出路径；当前无 UT | `RISK-UT-34` |
 | USB 槽状态机 | 需要 PC 主机侧矩阵（flush 槽 / read BUSY / 0x91 / 相同写匹配 / 总线复位） | `RISK-USB-09` / `RISK-USB-10` / `RISK-USB-11` / `RISK-USB-12` / `RISK-USB-13` |
 | host 超时 / 中止 | 超时机制已实现；故障注入 UT 未覆盖 | `RISK-HOST-21` |
-| host 前端互斥 | 单一 host gate 已实现；板端并发未验证 | `RISK-HOST-20` |
+| host 前端互斥 | 单一 host mutex 已实现；板端并发未验证 | `RISK-HOST-20` |
 | host 命令 / CLI 前端 | CLI 是测试执行入口；USB 需要 PC host | `ISS-HIL-02` |
 | soak / 性能 | `/bench/speed/` 与主机工具，不是 `/hil/` | — |
 | `uart_dma_init_returns` 失败路径 | 无注入 / fake UART 实例 | `RISK-PLAT-13` |
 | FTL 内部 L2P / GC / CP / Journal 契约 | HIL 只钉接口层；由 FTL UT 覆盖 | `ftl_ut_design.md` |
 | HIL L2 验收 24 例 | 需 PC 主机侧逐条记录 | `ISS-HIL-02`、`docs/guides/usb_msc_verify.md` |
 
-**2026-11-13 用户裁决**：跨重启、多 run、USB 槽等剩余缺口**留以后检验**；本轮已补的
+**2026-11-13 用户裁决**：跨重启、多个子请求、USB 槽等剩余缺口**留以后检验**；本轮已补的
 TRIM 越界由 `trim_edges` 覆盖。`buffer NULL` 入口已校验，`submit_edges` 负例已补（未运行，`RISK-CTRL-04`）。
 
 ### 6.2 判据盲区
@@ -590,14 +599,13 @@ TRIM 越界由 `trim_edges` 覆盖。`buffer NULL` 入口已校验，`submit_edg
   时边界判据不完整。
 - `lba_range_ok(NULL, …)` 没有 NULL 守卫：`host_lba_max(NULL)` 回退编译期上限，
   有效数字范围会返回 true；只约定调用者传 controller，未测 NULL。
-- `host_queue` 是单线程测试：不能证明并发下 tag/used 一致；非法 owner、重复 free
-  只由 `ASSERT` 守，未构造失败输入。
+- `host_req_table` / `host_io` 是单线程测试：不能证明并发下 tag/used 一致；非法 owner、
+  重复 free / end 只由 `ASSERT` 守，未构造失败输入。`host_io` 未覆盖 controller 拒绝后
+  的归还路径（由 `submit_edges` 间接覆盖）。
 - `flush_busy` / `trim_busy` 依赖两次 submit 之间没有 service 推进；若后台 timer/ISR
   推进 controller，在飞状态可能变化。
 - `submit_edges` 已纳入 `buffer == NULL` 负例，但本轮只验证编译链接，未在板端运行
   （`RISK-CTRL-04`）。
-- `is_complete(NULL) == 1` 把 NULL 与「已完成」混为一谈；调用者无法区分空指针和
-  真正完成，契约只保证不悬挂。
 - `uart_dma_init_returns` 只测成功返回；失败返回 `FUNC_STATUS_ERROR` 与重入中止
   在飞 TX 的路径未注入。
 - `hil_quiesce` 超时是失败判据，但超时日志只列计数，不证明哪个 job 卡住；定位仍需
@@ -620,12 +628,12 @@ TRIM 越界由 `trim_edges` 覆盖。`buffer NULL` 入口已校验，`submit_edg
 | `RISK-USBC-01` | `usb_msc` | deferred error 以下一条命令失败近似，非标准 sense | PC 主机矩阵 |
 | `RISK-USBC-03` | `usb_msc` | USB 盘间歇报无介质；主机侧止血，固件未复现 | PC 主机矩阵 |
 | `RISK-USB-13` | `usb_msc` | 两写槽占用时 READ 统一 BUSY；BOT 单命令下实际顺序不触发 | PC 主机矩阵 |
-| `RISK-UT-34` | `ssd_controller` / `ssd_request` / `host_queue` / `hil_io` | HIL 契约剩余缺口：跨重启、多 run、USB 矩阵 | `is_complete`、`host_queue`、`write_flush_readback` |
-| `ISS-HIL-01` / `ISS-HIL-02` | HIL UT | 剩余跨重启 / 多 run / USB 矩阵、24 例逐条记录 | `submit_edges` 等 |
+| `RISK-UT-34` | `ssd_controller` / `ssd_request` / `host_req_table` / `host_io` / `hil_io` | HIL 契约剩余缺口：跨重启、多个子请求、USB 矩阵 | `is_complete`、`host_req_table`、`host_io`、`write_flush_readback` |
+| `ISS-HIL-01` / `ISS-HIL-02` | HIL UT | 剩余跨重启 / 多个子请求 / USB 矩阵、24 例逐条记录 | `submit_edges` 等 |
 | `ISS-HIL-03` | HIL UT | CH/CE/LUN>1 扩维（多 die 硬件未接） | — |
 
 > 已闭合项回归用例仍在 `/hil/contract/` / `/hil/io/` 执行：`instance_init_twice`、
-> `request_timeout_boundary`、`request_timeout_flush`、`request_timeout_tombstone`、
+> `request_timeout_boundary`、`request_timeout_flush`、`request_timeout_latched`、
 > `request_timeout_trim`；状态见 `known_closed_items.md`。
 
 ### 7.2 负例判定台账（HIL / USB / CLI 层）

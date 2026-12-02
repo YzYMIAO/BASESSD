@@ -7,7 +7,7 @@
 
 - CLI 是 HIL 的调试前端：消费 `usart_rx_read` / `usart_log_write`，驱动
   `ssd_controller_*` / FTL。
-- 它是**唯一直接引用 `g_ctrl`** 的调试入口（USB MSC 走自己的 host 队列）。
+- 它是**唯一直接引用 `g_ctrl`** 的调试入口（USB MSC 走自己的 host 请求表）。
 - 命令处理函数返回 `void`：失败原因由 handler 自己打印，dispatcher 只做语法与
   策略检查，不做返回码分派。
 
@@ -17,7 +17,7 @@
 |---|---|---|
 | `cli_init()` | `sys_init()` 之后、superloop 之前 | 预填 `g_wr_buf` 的 0x55/0xAA pattern；`.sram2_data` 是 NOLOAD，必须主动填 |
 | `cli_service_poll()` | 主循环每轮 | **绝不能在 ISR 中调用**；负责回显、组行、执行命令、轮询未决请求 |
-| host gate（host queue） | CLI 提交时 acquire、完成 / 超时回收时 release | 与 USB MSC 共用；`wp` 直连 FTL 也占同一 gate（`hil_design.md` §6.1） |
+| host mutex（`host_io` / `host_req_table`） | CLI 提交前 `host_io_begin`、完成 / 超时回收时 `host_io_end` | 与 USB MSC 共用；`wp` 直连 FTL 直接占同一 mutex（`hil_design.md` §6.1） |
 
 ## 3. 行输入与解析
 
@@ -63,7 +63,7 @@ typedef struct CLI_COMMAND_S {
   命令返回时请求已结束。因此断言现场 CLI 里这些命令仍能独立跑完。
 - `wr/rd` 使用 `g_wr_buf`（约 16 KiB，AXI `.bss`）；`n` 超过容量直接拒绝。
   ⚠ `rd` 会把读到的数据写回同一块缓冲，**覆盖 pattern**；需要再次 `--compare` 前先重写。
-- `wp` 组直连 `ftl_submit_write`，不占 host 队列，但从参数校验后到全部组完成期间占用 host gate。
+- `wp` 组直连 `ftl_submit_write`，不占 host 请求表 entry，但从参数校验后到全部组完成期间占用 host mutex。
 
 ## 7. 断言现场 CLI
 
@@ -87,5 +87,5 @@ typedef struct CLI_COMMAND_S {
 
 - 命令行 128 B / 24 token；超长命令被整行丢弃。
 - 破坏性命令在 release 镜像中不可用（编译期不注册）。
-- CLI 与 USB MSC 共用 host gate（单一闸门）；CLI 在飞期间 USB 槽保持 `WAIT_GATE` 排队。
+- CLI 与 USB MSC 共用 host mutex（单一闸门）；CLI 在飞期间 USB 槽保持 `WAIT_MUTEX` 排队。
 - ISR 中不得调用任何 CLI/日志接口。

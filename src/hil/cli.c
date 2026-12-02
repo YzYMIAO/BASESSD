@@ -21,6 +21,7 @@
 #include "ftl_fc_interface.h" /* ftl_sync_read_page / FTL_PAGE_CFG_DATA_ANY（rdpaa 诊断）*/
 #include "ftl_op.h"           /* ftl_op_req_count（q 的同步等待在飞数） */
 #include "gc.h"               /* gc_read_page_with_lba（rdpaa 打印页内 META）*/
+#include "host_io.h"
 #include "l2p_cache.h"
 #include "lifetime.h" /* 终身计数（P3）*/
 #include "log.h"
@@ -75,7 +76,7 @@
  */
 #define CLI_FLAG_NONE 0x00U
 
-#define CLI_FLAG_BUSY 0x01U /* 命令级早拒：host gate 忙（任一前端在飞）时拒绝 */
+#define CLI_FLAG_BUSY 0x01U /* 命令级早拒：host mutex 忙（任一前端在飞）时拒绝 */
 
 #define CLI_FLAG_DESTRUCTIVE 0x02U /* 危险操作标记：当前无命令使用（format 走 BUSY+自身警告，bbt 子命令编译期隐藏），留给未来命令 */
 
@@ -161,11 +162,11 @@ typedef struct CLI_COMMAND_S
  * 自旋等待完成（同步语义），完成后由 cli_pending_poll 打印并释放。 */
 typedef struct CLI_PENDING_S
 {
-    BYTE              busy;    /* 1=有未决 CLI 请求 */
-    ssd_host_entry_s *entry;   /* HIL host queue entry（tag/owner/request） */
-    BYTE              compare; /* rd: 1=compare 模式，0=hex dump */
-    QWORD             lba;     /* 本次请求起始 LBA（结果打印用） */
-    DWORD             nblocks; /* 本次请求块数 */
+    BYTE          busy;    /* 1=有未决 CLI 请求 */
+    ssd_host_io_s io;      /* entry + host mutex 的唯一所有者 */
+    BYTE          compare; /* rd: 1=compare 模式，0=hex dump */
+    QWORD         lba;     /* 本次请求起始 LBA（结果打印用） */
+    DWORD         nblocks; /* 本次请求块数 */
 } cli_pend_s;
 
 /*
@@ -210,8 +211,8 @@ static volatile BYTE g_wp_done[FTL_LBA_PER_PAIR];
 
 static volatile ssd_status_e g_wp_status[FTL_LBA_PER_PAIR];
 
-/* 在飞组数：wp 绕过 CLI 的 pending gate（要在飞多组），但 g_wp_buf 的切片
- * 在**未下发的 run** 里仍被组持有 ⇒ 上一批没走完前不许再 wp。 */
+/* 在飞组数：wp 绕过 CLI 的 pending busy 标志（要在飞多组），但 g_wp_buf 的切片
+ * 在**未下发的写段** 里仍被组持有 ⇒ 上一批没走完前不许再 wp。 */
 static BYTE g_wp_inflight;
 
 static cli_pend_s g_cli_pending;
@@ -248,7 +249,7 @@ static void cli_wait_host(void);
 
 static void cli_wait_wp(void);
 
-/* pending entry / host gate 的唯一释放点；handler 早于其定义，故前置声明。 */
+/* pending entry / host mutex 的唯一释放点；handler 早于其定义，故前置声明。 */
 static void cli_pending_release(void);
 
 /**
@@ -284,14 +285,15 @@ static DWORD cli_expect_word(DWORD byte_offset)
 }
 
 /**
- * @brief 按 LBA 路由到所属 FTL 实例
+ * @brief 按 LBA 选出所属 FTL 实例（分片 / 归属）
  *
  * @param lba 起始 LBA
  * @return 实例指针；NULL = 未就绪
+ * @note 唯一分片实现是 ssd_controller_route；CLI 不得再自己按 lba_2_die 选实例。
  */
 static ftl_ctx_s *cli_ftl_for_lba(QWORD lba)
 {
-    return g_ctrl.ftl[lba_2_die(lba)];
+    return ssd_controller_route(&g_ctrl, lba);
 }
 
 /**
@@ -425,11 +427,11 @@ static BOOL cli_parse_dword(const char *text, DWORD *out)
 }
 
 /**
- * @brief wr/rd/tr/fl 的公共提交前导（唯一漏斗）：占 gate + 填 pending + 交给 controller。
+ * @brief wr/rd/tr/fl 的公共提交前导（唯一漏斗）：占 host mutex + 填 pending + 交给 controller。
  *
  * dispatcher 的 CLI_FLAG_BUSY 预检只负责早拒；真正的跨前端占用由
- * ssd_host_queue_gate_acquire / cli_pending_release 配对完成。
- * 参数已由各命令校验；失败时归还 entry + gate 并打印统一错误。
+ * ssd_host_io_begin / cli_pending_release 配对完成。
+ * 参数已由各命令校验；失败时由 host_io_end 归还 entry + mutex。
  *
  * @param op 请求类型
  * @param lba 起始 LBA
@@ -441,26 +443,20 @@ static BOOL cli_parse_dword(const char *text, DWORD *out)
  */
 static BOOL cli_host_submit(ssd_req_opcode_e op, QWORD lba, DWORD count, void *buffer, size_t buffer_size, BYTE compare)
 {
-    if (ssd_host_queue_gate_acquire(&g_ctrl.host_queue, SSD_HOST_OWNER_CLI) == false)
+    if (ssd_host_io_begin(&g_cli_pending.io, &g_ctrl, SSD_HOST_OWNER_CLI) != SSD_STATUS_OK)
     {
-        CLI_WRITE("error: busy (USB host request in flight)\r\n");
+        ssd_host_io_end(&g_cli_pending.io);
+        CLI_WRITE("error: busy (host request in flight / table full)\r\n");
         return false;
     }
 
-    g_cli_pending.busy  = 1U;
-    g_cli_pending.entry = ssd_host_queue_alloc(&g_ctrl.host_queue, SSD_HOST_OWNER_CLI);
-    if (g_cli_pending.entry == NULL)
-    {
-        cli_pending_release();
-        CLI_WRITE("error: host queue full\r\n");
-        return false;
-    }
+    g_cli_pending.busy = 1U;
 
     g_cli_pending.compare = compare;
     g_cli_pending.lba     = lba;
     g_cli_pending.nblocks = count;
 
-    ssd_req_s *request = &g_cli_pending.entry->request;
+    ssd_req_s *request = ssd_host_io_request(&g_cli_pending.io);
 
     memset(request, 0, sizeof(*request));
     request->opcode      = op;
@@ -469,7 +465,7 @@ static BOOL cli_host_submit(ssd_req_opcode_e op, QWORD lba, DWORD count, void *b
     request->buffer      = buffer;
     request->buffer_size = buffer_size;
 
-    if (ssd_controller_submit(&g_ctrl, request) != SSD_STATUS_OK)
+    if (ssd_host_io_submit(&g_cli_pending.io) != SSD_STATUS_OK)
     {
         cli_pending_release();
         CLI_WRITE("error: submit failed\r\n");
@@ -613,7 +609,7 @@ static void cli_tr(int argc, char *argv[])
  * @brief wp <lba> <n> <k> — 页打包写缓冲合并诊断
  *
  * 一次提交 k 个「同一 pair 窗口内、各 n 个连续 LBA」的小写，**直接调 ftl_submit_write
- * 绕过 g_cli_pending.busy 闸门**——该闸门让连续 `wr` 串行，而串行下 idle flush 立即触发，
+ * 绕过 g_cli_pending.busy 互斥锁**——该互斥锁让连续 `wr` 串行，而串行下 idle flush 立即触发，
  * 两个连续 wr 永不合并。k 个组同时在飞 ⇒ 窗口填满时由写缓冲合并成 **1 次编程**。
  *
  * 约束：lba 必须 8 对齐（= 窗口基址）；n ≥ 1；k ≥ 2；k*n ≤ FTL_LBA_PER_PAIR（= 8）。
@@ -640,10 +636,10 @@ static void cli_wp(int argc, char *argv[])
 
     SSD_DISCARD(argc);
 
-    /* wp 要绕过的只是「单条 pending entry」（要在飞多组），跨前端 host gate 仍
+    /* wp 要绕过的只是「单条 pending entry」（要在飞多组），跨前端 host mutex 仍
      * 独占：USB 或其他 CLI 请求在飞、或上一批 wp 未走完（g_wp_buf 仍被未下发的
-     * run 持有）时整批拒绝。 */
-    if (ssd_host_queue_gate_busy(&g_ctrl.host_queue) != false)
+     * 写段持有）时整批拒绝。 */
+    if (ssd_host_mutex_is_held(&g_ctrl.host_req_table) != false)
     {
         CLI_WRITE("error: busy (USB host request / previous wp in flight)\r\n");
         return;
@@ -674,7 +670,7 @@ static void cli_wp(int argc, char *argv[])
         return;
     }
 
-    /* 按窗口基址路由到所属实例（与 controller/FTL 的分片规则一致）。 */
+    /* 按窗口基址选出所属实例（分片 / 归属；与 controller/FTL 的分片规则一致）。 */
     ftl = cli_ftl_for_lba(lba);
     if (ftl == NULL)
     {
@@ -682,9 +678,9 @@ static void cli_wp(int argc, char *argv[])
         return;
     }
 
-    /* wp 直接向 FTL 提交、不经 controller，但仍占用 host gate 直到全部组完成，
+    /* wp 直接向 FTL 提交、不经 controller，但仍占用 host mutex 直到全部组完成，
      * 防止 USB 前端在 wp 组持有 g_wp_buf 时插队。 */
-    if (ssd_host_queue_gate_acquire(&g_ctrl.host_queue, SSD_HOST_OWNER_CLI) == false)
+    if (ssd_host_mutex_try_acquire(&g_ctrl.host_req_table, SSD_HOST_OWNER_CLI) == false)
     {
         CLI_WRITE("error: busy — host request in flight\r\n");
         return;
@@ -703,7 +699,7 @@ static void cli_wp(int argc, char *argv[])
         g_wp_status[i] = SSD_STATUS_OK;
     }
 
-    /* 逐组提交（不查 pending gate）：k 个组同时在飞 ⇒ 窗口填满时合并成 1 次编程。
+    /* 逐组提交（不查 pending busy 标志）：k 个组同时在飞 ⇒ 窗口填满时合并成 1 次编程。
      * 各组 complete_flag/status_out 指向静态数组，完成前始终有效；on_complete
      * 只递减在飞计数，保护 g_wp_buf。 */
     for (i = 0U; i < k; i++)
@@ -731,7 +727,7 @@ static void cli_wp(int argc, char *argv[])
 
     /* 失败也要等已提交的组走完：它们仍持有 g_wp_buf 的切片。 */
     cli_wait_wp();
-    ssd_host_queue_gate_release(&g_ctrl.host_queue, SSD_HOST_OWNER_CLI);
+    ssd_host_mutex_release(&g_ctrl.host_req_table, SSD_HOST_OWNER_CLI);
 
     if (failed)
     {
@@ -837,7 +833,7 @@ static void cli_info(int argc, char *argv[])
  *   `state` 用于一次归因：BAD=坏块本不可读 / FREE=会被复用**丢数据** /
  *   LOG=判据过宽 / NONE=从未认领。
  *
- * 按 LBA 路由到所属实例（与 rd/wr 经 controller 路由到的实例一致）。
+ * 按 LBA 选出所属实例（分片 / 归属；与 rd/wr 经 controller 选出的实例一致）。
  *
  * @param argc 参数个数（含命令名）
  * @param argv 参数向量
@@ -1373,7 +1369,7 @@ static void cli_bbt(int argc, char *argv[])
      * 正在擦/重写的介质上。 */
     if (do_erase == true)
     {
-        if (ssd_host_queue_gate_busy(&g_ctrl.host_queue) != false)
+        if (ssd_host_mutex_is_held(&g_ctrl.host_req_table) != false)
         {
             CLI_WRITE("error: busy — wait for the host request to finish\r\n");
             return;
@@ -1639,7 +1635,7 @@ static void cli_cp(int argc, char *argv[])
  * @brief jrn — Journal 环形 / WAL / 水位（只读）。
  *
  * 三行：写游标与水位；job 状态与环状态；坏块策略与持久性失败观测。
- * `persisted` 是 WAL 闸门用的已落盘上界，`wpseq/wentry` 是
+ * `persisted` 是 WAL 互斥锁用的已落盘上界，`wpseq/wentry` 是
  * 页缓冲里尚未落盘的一页。
  *
  * @param argc 参数个数（含命令名）
@@ -2252,20 +2248,14 @@ static void cli_rd_report(ssd_status_e status)
 }
 
 /**
- * @brief 归还 CLI 的 pending entry 与 host gate（唯一释放点，与 acquire 配对）
+ * @brief 归还 CLI 的 pending entry 与 host mutex（唯一释放点，与 acquire 配对）
  */
 static void cli_pending_release(void)
 {
-    if (g_cli_pending.entry != NULL)
-    {
-        ssd_host_queue_free(&g_ctrl.host_queue, g_cli_pending.entry);
-        g_cli_pending.entry = NULL;
-    }
-
     if (g_cli_pending.busy != 0U)
     {
         g_cli_pending.busy = 0U;
-        ssd_host_queue_gate_release(&g_ctrl.host_queue, SSD_HOST_OWNER_CLI);
+        ssd_host_io_end(&g_cli_pending.io);
     }
 }
 
@@ -2274,12 +2264,12 @@ static void cli_pending_release(void)
  */
 static void cli_pending_poll(void)
 {
-    if ((g_cli_pending.busy == 0U) || (g_cli_pending.entry == NULL))
+    if ((g_cli_pending.busy == 0U) || (ssd_host_io_active(&g_cli_pending.io) == false))
     {
         return;
     }
 
-    ssd_req_s *request  = &g_cli_pending.entry->request;
+    ssd_req_s *request  = ssd_host_io_request(&g_cli_pending.io);
     const BOOL complete = ssd_controller_is_complete(request);
 
     /* 请求级 deadline：只对未完成、未超时的请求判超时。 */
@@ -2302,7 +2292,7 @@ static void cli_pending_poll(void)
     if (request->timed_out != false)
     {
         /* host 回执已给（超时）；FTL / controller 仍引用 request 时不能释放 entry。 */
-        if (ssd_controller_request_reclaimable(&g_ctrl, request) == false)
+        if (ssd_controller_request_can_release(&g_ctrl, request) == false)
         {
             return;
         }
@@ -2351,8 +2341,8 @@ static void cli_wait_host(void)
         cli_pending_poll();
 
         /* 超时后不再同步等待 FTL 排空：host 侧已经拿到错误；entry 由后台
-         * poll 在 reclaimable 后释放，期间 host gate 仍由本请求占用。 */
-        if ((g_cli_pending.entry != NULL) && (g_cli_pending.entry->request.timed_out != false))
+         * poll 在 can_release 后释放，期间 host mutex 仍由本请求占用。 */
+        if ((ssd_host_io_active(&g_cli_pending.io) != false) && (ssd_host_io_request(&g_cli_pending.io)->timed_out != false))
         {
             break;
         }
@@ -2584,7 +2574,7 @@ static void cli_test(int argc, char *argv[])
     // UT 假定宿主与后台都静止：host 在飞请求会插进 FC 队列，pure teardown 的
     // `ftl_op_req_count()==0` 断言必红（现场 sq_head_op=0x31 是 host 的 cache 读）。
     // 运行前要求操作者拔 USB；这里至少拦住「请求正在飞」这一种。
-    if (ssd_host_queue_gate_busy(&g_ctrl.host_queue) != false)
+    if (ssd_host_mutex_is_held(&g_ctrl.host_req_table) != false)
     {
         CLI_WRITE("error: host I/O in flight — unplug USB / stop host access before 'test'\r\n");
         return;
@@ -2696,8 +2686,8 @@ static void cli_execute_command(char *line)
     }
 
     /* 命令级 host 冲突的早拒点（wr/rd/tr/fl/rdpaa/format）；权威占用在
-     * cli_host_submit / cli_wp 里 acquire host gate。 */
-    if (CLI_CMD_HAS_FLAG(command, CLI_FLAG_BUSY) && (ssd_host_queue_gate_busy(&g_ctrl.host_queue) != false))
+     * cli_host_submit / cli_wp 里 acquire host mutex。 */
+    if (CLI_CMD_HAS_FLAG(command, CLI_FLAG_BUSY) && (ssd_host_mutex_is_held(&g_ctrl.host_req_table) != false))
     {
         CLI_WRITE("error: busy, pending request\r\n");
         return;

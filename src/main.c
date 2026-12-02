@@ -24,6 +24,7 @@
  * ====================================================================== */
 
 #include "board_config.h"
+#include "boot_mbr.h"
 #include "cli.h"
 #include "controller.h"
 #include "delay.h"
@@ -93,14 +94,14 @@ static const storage_wdg_cfg_s g_storage_wdg_config = {
  *
  * workspace 所有权在 FTL 模块内部：每块由拥有它的模块定义并选定内存域
  * （allocator→SRAM12、checkpoint→SRAM3、metadata→SRAM4、journal/wbuf→DTCM、
- * migrate/rr/L2P cache→AXI）。本文件只持有 controller 路由表，通过
+ * migrate/rr/L2P cache→AXI）。本文件只持有 controller 归属表，通过
  * ftl_instance_get() 取不透明句柄，不引用任何 FTL 内部类型。
  *
  * 各域容量由 linker ASSERT 兜底（.dtcm_data / .sram12_data / .sram3_data /
  * .sram4_data 与 AXI_RAM 区域溢出均为链接错误）。
  * ══════════════════════════════════════════════════════════════════ */
 
-ssd_ctl_s g_ctrl; /* controller 路由表（按 compact die 号收 FTL 实例指针）；非 static：
+ssd_ctl_s g_ctrl; /* controller 实例归属表（按 compact die 号收 FTL 实例指针）；非 static：
 
                    * UART CLI（cli.c）经 extern 引用，见 controller/cli.h */
 
@@ -374,8 +375,8 @@ static void ssd_ftl_boot_all(void)
 
     ftl_global_init();
 
-    /* ①.5 设备级一次初始化（全局完成表 + 实例路由 + 每 (ch,ce) 共享 L2P cache）。
-     * 必须早于逐实例 boot：恢复期的 full metadata rebuild 会抽完成表，路由为 NULL
+    /* ①.5 设备级一次初始化（全局完成表 + 实例归属 + 每 (ch,ce) 共享 L2P cache）。
+     * 必须早于逐实例 boot：恢复期的 full metadata rebuild 会抽完成表，归属为 NULL
      * 时完成无法派发，job 永久卡死。 */
     for (BYTE die = 0U; die < DIE_MAX; die++)
     {
@@ -401,7 +402,7 @@ static void ssd_ftl_boot_all(void)
 
     if (!boot_ok)
     {
-        /* 实例未必 init 完成 ⇒ 撤销路由，恢复「路由未设」语义（此时主循环退回
+        /* 实例未必 init 完成 ⇒ 撤销归属，恢复「归属未设」语义（此时主循环退回
          * fc_service，无人 drain 完成表，派发不会发生）。 */
         ftl_route_clear();
         LOGE("[FTL ] boot failed, fallback to fc_service\r\n");
@@ -411,10 +412,10 @@ static void ssd_ftl_boot_all(void)
     /* 全部实例的 lifetime 块已加载 ⇒ 统一计一次 boot / PFR，启动上电计时。 */
     lifetime_boot(s_boot_pfr_any);
 
-    /* ②.5 路由 ↔ die 的往返自检（owner 解析的根基）：
+    /* ②.5 归属 ↔ die 的往返自检（owner 解析的根基）：
      * topo_2_die(route(die)) 必须等于 die；公式漂移会让每次 cache 操作找不到 owner。
      * 必须在逐实例 ftl_instance_init 之后做（topo 那时才有值），且 release 也拒绝启动
-     * （H14 判据 9 的同类：静默错路由比停机更贵）。 */
+     * （H14 判据 9 的同类：静默错归属比停机更贵）。 */
     if (ftl_route_verify() == false)
     {
         ftl_route_clear();
@@ -438,7 +439,7 @@ static void ssd_ftl_boot_all(void)
     /* ③.6 空白介质补默认 MBR：boot auto-format 与 CLI format 都走这里。
      * 必须在 recover 回填 free/op/spare 池、host_lba_max 定稿之后；
      * LBA0 已有 55AA 时保持用户分区不动。 */
-    if (ssd_controller_ensure_default_mbr(&g_ctrl) != SSD_STATUS_OK)
+    if (ssd_boot_mbr_ensure(&g_ctrl) != SSD_STATUS_OK)
     {
         LOGE("[HIL ] default MBR ensure failed — host may see partitionless media\r\n");
     }

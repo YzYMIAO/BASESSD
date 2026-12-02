@@ -7,7 +7,7 @@
  *
  * ⚠ 运行前拔掉 USB。本套件**不 format**：写读/flush/trim 固定用容量尾部的一个
  *   8-LBA 窗口（不碰文件系统常用区）；重复运行只是覆盖同一窗口。
- * ⚠ 单 die 无法构造多 run 拆分 / 跨实例部分失败；USB 槽状态机
+ * ⚠ 单 die 无法构造多个子请求拆分 / 跨实例部分失败；USB 槽状态机
  *   （flush 槽 / read BUSY / 0x91 / 相同写匹配）由 PC 主机侧矩阵覆盖，
  *   见 docs/design/known_open_items.md ..13。
  * ⚠ 本套件不注入、不 mock：所有路径走生产 FTL/NAND；只复用主 boot 建好的实例。
@@ -21,6 +21,7 @@
 #include "fc_interface.h" /* fc_resource_stats_get（teardown 排空判据） */
 #include "ftl.h"
 #include "ftl_op.h" /* ftl_op_req_count */
+#include "host_io.h"
 #include "metadata_job.h"
 #include "munit.h"
 #include "platform.h"
@@ -307,7 +308,7 @@ static MunitResult test_hil_state_machine(const MunitParameter params[], void *d
 /* init_ready — 正常 init 的 READY 与容量基线。
  *
  * 覆盖：合法 FTL 槽表 → READY；host_lba_max 初值 = 编译期 FTL_LBA_MAX。
- * 判据：init 必须绑定全部 present die 并给出 host 可见上限；否则 submit 路由/容量口径错。 */
+ * 判据：init 必须绑定全部 present die 并给出 host 可见上限；否则 submit 归属/容量口径错。 */
 
 static MunitResult test_hil_init_ready(const MunitParameter params[], void *data)
 {
@@ -330,7 +331,7 @@ static MunitResult test_hil_init_ready(const MunitParameter params[], void *data
 /* init_missing_slot — 缺失 FTL 槽必须失败。
  *
  * 覆盖：route[0]=NULL → INVALID_ARGUMENT 且 state=FAILED。
- * 判据：把缺失 die 当可用会路由到 NULL 实例（UAF/崩溃）。 */
+ * 判据：把缺失 die 当可用会归属到 NULL 实例（UAF/崩溃）。 */
 
 static MunitResult test_hil_init_missing_slot(const MunitParameter params[], void *data)
 {
@@ -357,7 +358,7 @@ static MunitResult test_hil_init_missing_slot(const MunitParameter params[], voi
 /* init_topo_mismatch — 槽位拓扑与 die 分解不符必须失败。
  *
  * 覆盖：slot.topo.ch=0xFF → INVALID_ARGUMENT 且 state=FAILED。
- * 判据：拓扑不符会让 LBA 路由到错误 chip；必须拒绝而非继续 READY。 */
+ * 判据：拓扑不符会让 LBA 归属到错误 chip；必须拒绝而非继续 READY。 */
 
 static MunitResult test_hil_init_topo_mismatch(const MunitParameter params[], void *data)
 {
@@ -385,52 +386,128 @@ static MunitResult test_hil_init_topo_mismatch(const MunitParameter params[], vo
     return MUNIT_OK;
 }
 
-/* host_queue — host tag 表分配/释放/owner。
+/* host_req_table — host tag 表分配/释放/owner。
  *
- * 覆盖：填满 8 entry（tag=下标）→ alloc 返回 NULL；释放 tag0 → CLI 可再分配。
+ * 覆盖：填满 SSD_HOST_ENTRY_NUM 个 entry（tag=下标）→ alloc 返回 NULL；
+ *       释放 tag0 → CLI 可再分配。
  * 判据：tag 必须唯一且 free 后 entry 归零；否则 USB/CLI 会复用旧请求。 */
 
-static MunitResult test_hil_host_queue(const MunitParameter params[], void *data)
+static MunitResult test_hil_host_req_table(const MunitParameter params[], void *data)
 {
     SSD_DISCARD(params);
     SSD_DISCARD(data);
 
-    ssd_host_queue_s  q;
-    ssd_host_entry_s *entries[SSD_HOST_QUEUE_DEPTH];
+    ssd_host_req_table_s table;
+    ssd_host_entry_s    *entries[SSD_HOST_ENTRY_NUM];
 
-    ssd_host_queue_init(&q);
+    ssd_host_req_table_init(&table);
 
-    for (BYTE i = 0U; i < SSD_HOST_QUEUE_DEPTH; i++)
+    for (BYTE i = 0U; i < SSD_HOST_ENTRY_NUM; i++)
     {
-        entries[i] = ssd_host_queue_alloc(&q, SSD_HOST_OWNER_USB);
+        entries[i] = ssd_host_req_table_alloc(&table, SSD_HOST_OWNER_USB);
         munit_assert_not_null(entries[i]);
         munit_assert_uint8(entries[i]->tag, ==, i);
         munit_assert_uint8(entries[i]->owner, ==, SSD_HOST_OWNER_USB);
     }
-    munit_assert_uint32(q.used, ==, SSD_HOST_QUEUE_DEPTH);
-    munit_assert_ptr_null(ssd_host_queue_alloc(&q, SSD_HOST_OWNER_CLI));
+    munit_assert_uint32(table.used, ==, SSD_HOST_ENTRY_NUM);
+    munit_assert_ptr_null(ssd_host_req_table_alloc(&table, SSD_HOST_OWNER_CLI));
 
-    ssd_host_queue_free(&q, entries[0]);
-    ssd_host_entry_s *reused = ssd_host_queue_alloc(&q, SSD_HOST_OWNER_CLI);
+    ssd_host_req_table_free(&table, entries[0]);
+    ssd_host_entry_s *reused = ssd_host_req_table_alloc(&table, SSD_HOST_OWNER_CLI);
 
     munit_assert_not_null(reused);
     munit_assert_uint8(reused->tag, ==, 0U);
     munit_assert_uint8(reused->owner, ==, SSD_HOST_OWNER_CLI);
-    munit_assert_uint32(q.used, ==, SSD_HOST_QUEUE_DEPTH);
+    munit_assert_uint32(table.used, ==, SSD_HOST_ENTRY_NUM);
 
     /* free 会 memset entry；owner/tag 必须在 free 前取快照。 */
     const BYTE reused_tag   = reused->tag;
     const BYTE reused_owner = reused->owner;
 
-    for (BYTE i = 0U; i < SSD_HOST_QUEUE_DEPTH; i++)
+    for (BYTE i = 0U; i < SSD_HOST_ENTRY_NUM; i++)
     {
-        ssd_host_queue_free(&q, entries[i]);
+        ssd_host_req_table_free(&table, entries[i]);
     }
-    munit_assert_uint32(q.used, ==, 0U);
+    munit_assert_uint32(table.used, ==, 0U);
     munit_assert_uint8(entries[1]->in_use, ==, 0U);
 
-    hil_trace_detail("host queue: depth=%u full; tag0 freed -> CLI alloc tag=%hhu owner=%hhu; free all -> used=%hhu", SSD_HOST_QUEUE_DEPTH, reused_tag, reused_owner, q.used);
-    hil_trace_summary("hil host queue: 8 tags, full reject, free/realloc/free-all ok");
+    hil_trace_detail("host req table: depth=%u full; tag0 freed -> CLI alloc tag=%hhu owner=%hhu; free all -> used=%hhu", SSD_HOST_ENTRY_NUM, reused_tag, reused_owner, table.used);
+    hil_trace_summary("hil host req table: full reject, free/realloc/free-all ok");
+
+    return MUNIT_OK;
+}
+
+/* host_io — entry + mutex 唯一所有者。
+ *
+ * 覆盖：begin 分配 entry/mutex；另一前端 begin → BUSY 但 entry 已占；
+ *       end 归还并幂等；表满 begin → BUSY 且无 entry。
+ * 判据：entry / mutex 不得泄漏，也不得重复归还；否则全系统永久 busy。 */
+
+static MunitResult test_hil_host_io(const MunitParameter params[], void *data)
+{
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
+
+    ssd_ctl_s c;
+    memset(&c, 0, sizeof(c));
+    ssd_host_req_table_init(&c.host_req_table);
+
+    ssd_host_io_s usb_io;
+    ssd_host_io_s cli_io;
+    memset(&usb_io, 0, sizeof(usb_io));
+    memset(&cli_io, 0, sizeof(cli_io));
+
+    munit_assert_int(ssd_host_io_begin(&cli_io, &c, SSD_HOST_OWNER_CLI), ==, SSD_STATUS_OK);
+    munit_assert_true(ssd_host_io_active(&cli_io));
+    munit_assert_not_null(ssd_host_io_request(&cli_io));
+    munit_assert_true(ssd_host_mutex_is_held(&c.host_req_table));
+    munit_assert_uint32(c.host_req_table.used, ==, 1U);
+
+    /* 另一前端：entry 已分配，但 mutex 被 CLI 持有 ⇒ BUSY。 */
+    munit_assert_int(ssd_host_io_begin(&usb_io, &c, SSD_HOST_OWNER_USB), ==, SSD_STATUS_BUSY);
+    munit_assert_true(ssd_host_io_active(&usb_io));
+    munit_assert_uint32(c.host_req_table.used, ==, 2U);
+
+    ssd_host_io_end(&usb_io);
+    munit_assert_false(ssd_host_io_active(&usb_io));
+    munit_assert_uint32(c.host_req_table.used, ==, 1U);
+
+    ssd_host_io_end(&cli_io);
+    ssd_host_io_end(&cli_io); /* 幂等 */
+    munit_assert_false(ssd_host_mutex_is_held(&c.host_req_table));
+    munit_assert_uint32(c.host_req_table.used, ==, 0U);
+
+    /* 表满：begin 返回 BUSY 且不持有 entry。 */
+    ssd_host_io_s ios[SSD_HOST_ENTRY_NUM];
+    memset(ios, 0, sizeof(ios));
+
+    for (BYTE i = 0U; i < SSD_HOST_ENTRY_NUM; i++)
+    {
+        munit_assert_int(ssd_host_io_begin(&ios[i], &c, SSD_HOST_OWNER_CLI), ==, SSD_STATUS_OK);
+    }
+
+    ssd_host_io_s extra;
+    memset(&extra, 0, sizeof(extra));
+    munit_assert_int(ssd_host_io_begin(&extra, &c, SSD_HOST_OWNER_CLI), ==, SSD_STATUS_BUSY);
+    munit_assert_false(ssd_host_io_active(&extra));
+    munit_assert_uint32(c.host_req_table.used, ==, SSD_HOST_ENTRY_NUM);
+
+    for (BYTE i = 0U; i < SSD_HOST_ENTRY_NUM; i++)
+    {
+        ssd_host_io_end(&ios[i]);
+    }
+    ssd_host_io_end(&extra);
+
+    munit_assert_uint32(c.host_req_table.used, ==, 0U);
+    munit_assert_false(ssd_host_mutex_is_held(&c.host_req_table));
+
+    /* 未 begin 就 submit 必须拒绝，不能裸调 controller。 */
+    ssd_host_io_s idle;
+    memset(&idle, 0, sizeof(idle));
+    munit_assert_int(ssd_host_io_submit(&idle), ==, SSD_STATUS_BUSY);
+
+    hil_trace_detail("host io: mutex conflict -> entry kept + BUSY; end idempotent; table full -> no entry");
+    hil_trace_summary("hil host io: entry/mutex lifecycle held");
 
     return MUNIT_OK;
 }
@@ -498,8 +575,8 @@ static MunitResult test_hil_submit_not_ready(const MunitParameter params[], void
 
 /* submit_edges — HIL 入口非法参数分类。
  *
- * 覆盖：buffer=NULL、buffer 不足、count=0、越界 LBA → INVALID_ARGUMENT；
- * 未知 opcode → NOT_SUPPORTED。
+ * 覆盖：buffer=NULL、buffer 不足、count=0 → INVALID_ARGUMENT；
+ *       越界 LBA → OUT_OF_RANGE；未知 opcode → NOT_SUPPORTED。
  * 判据：必须在分配/拆分前拒绝并置 complete_flag，避免调用者无限等待。 */
 
 static MunitResult test_hil_submit_edges(const MunitParameter params[], void *data)
@@ -527,10 +604,11 @@ static MunitResult test_hil_submit_edges(const MunitParameter params[], void *da
     munit_assert_int(ssd_controller_submit(&g_ctrl, &req), ==, SSD_STATUS_INVALID_ARGUMENT);
     munit_assert_uint8(req.complete_flag, ==, 1U);
 
-    /* 越界 LBA：HIL 入口统一拒绝（不再依赖前端） */
+    /* 越界 LBA：HIL 入口统一拒绝（不再依赖前端），与参数非法分开编码 */
     hil_req_init(&req, SSD_REQUEST_READ, ssd_controller_host_lba_max(&g_ctrl), 1U, buf, sizeof(s_hil_edge_buf));
-    munit_assert_int(ssd_controller_submit(&g_ctrl, &req), ==, SSD_STATUS_INVALID_ARGUMENT);
+    munit_assert_int(ssd_controller_submit(&g_ctrl, &req), ==, SSD_STATUS_OUT_OF_RANGE);
     munit_assert_uint8(req.complete_flag, ==, 1U);
+    munit_assert_int(req.completion_status, ==, SSD_STATUS_OUT_OF_RANGE);
 
     /* 未知 opcode */
     hil_req_init(&req, (ssd_req_opcode_e)0x7FU, 0U, 1U, buf, sizeof(s_hil_edge_buf));
@@ -546,7 +624,7 @@ static MunitResult test_hil_submit_edges(const MunitParameter params[], void *da
 
 /* is_complete — 完成轮询的 NULL 与 flag 语义。
  *
- * 覆盖：request=NULL → 1（视为已完成）；complete_flag=0 → 0；置 1 → 1。
+ * 覆盖：complete_flag=0 → 0；置 1 → 1；NULL 为契约错误（ASSERT），不测。
  * 判据：NULL 若返回 0，调用者会永久等待一个不存在的请求；flag 必须直读。 */
 
 static MunitResult test_hil_is_complete(const MunitParameter params[], void *data)
@@ -557,7 +635,7 @@ static MunitResult test_hil_is_complete(const MunitParameter params[], void *dat
     ssd_req_s req;
 
     memset(&req, 0, sizeof(req));
-    munit_assert_uint8(ssd_controller_is_complete(NULL), ==, 1U);
+    /* NULL 是调用者契约错误（H55/H58：NULL 不承载状态），由 ASSERT 守；这里只测非空请求。 */
     munit_assert_uint8(ssd_controller_is_complete(&req), ==, 0U);
 
     req.complete_flag = 1U;
@@ -576,7 +654,7 @@ static MunitResult test_hil_is_complete(const MunitParameter params[], void *dat
 /* write_read_roundtrip — 经 controller 的真实写读闭环。
  *
  * 覆盖：尾窗 4 LBA 写 → 不 flush 立即读回逐字节一致。
- * 判据：早回执/读覆盖路径必须返回新数据；sub_remaining 归零证明组完成一次。 */
+ * 判据：早回执/读覆盖路径必须返回新数据；sub_requests_remaining 归零证明组完成一次。 */
 
 static MunitResult test_hil_write_read_roundtrip(const MunitParameter params[], void *data)
 {
@@ -595,7 +673,7 @@ static MunitResult test_hil_write_read_roundtrip(const MunitParameter params[], 
     munit_assert_int(ssd_controller_submit(&g_ctrl, &req), ==, SSD_STATUS_OK);
     munit_assert_true(hil_wait(&req, HIL_IO_TIMEOUT_MS));
     munit_assert_int(req.completion_status, ==, SSD_STATUS_OK);
-    munit_assert_uint32(req.sub_remaining, ==, 0U);
+    munit_assert_uint32(req.sub_requests_remaining, ==, 0U);
 
     memset(s_hil_rd, 0, sizeof(s_hil_rd));
     hil_req_init(&req, SSD_REQUEST_READ, lba, HIL_IO_LBAS, s_hil_rd, sizeof(s_hil_rd));
@@ -604,7 +682,7 @@ static MunitResult test_hil_write_read_roundtrip(const MunitParameter params[], 
     munit_assert_int(req.completion_status, ==, SSD_STATUS_OK);
     munit_assert_memory_equal(sizeof(s_hil_wr), s_hil_wr, s_hil_rd);
 
-    hil_trace_detail("write/read: lba=%lu count=%u bytes=%u sub_remaining=%lu status=%d; memory equal", lba, HIL_IO_LBAS, sizeof(s_hil_wr), req.sub_remaining, req.completion_status);
+    hil_trace_detail("write/read: lba=%lu count=%u bytes=%u sub_requests_remaining=%lu status=%d; memory equal", lba, HIL_IO_LBAS, sizeof(s_hil_wr), req.sub_requests_remaining, req.completion_status);
     hil_trace_summary("hil io: write->read byte-equal lba=%lu count=%u", lba, HIL_IO_LBAS);
 
     return MUNIT_OK;
@@ -709,7 +787,8 @@ static MunitResult test_hil_flush_busy(const MunitParameter params[], void *data
 
 /* trim_edges — TRIM 入口非法范围必须拒绝，且不得登记异步请求。
  *
- * 覆盖：OOB LBA / count=0 → INVALID_ARGUMENT、complete_flag=1、`trim_req` 保持 NULL。
+ * 覆盖：OOB LBA → OUT_OF_RANGE；count=0 → INVALID_ARGUMENT；
+ *       complete_flag=1、`trim_req` 保持 NULL。
  * 判据：非法范围若被登记，`ssd_controller_service` 会拿越界 LBA 推进或永远收不了尾。 */
 
 static MunitResult test_hil_trim_edges(const MunitParameter params[], void *data)
@@ -720,9 +799,9 @@ static MunitResult test_hil_trim_edges(const MunitParameter params[], void *data
     ssd_req_s req;
 
     hil_req_init(&req, SSD_REQUEST_TRIM, ssd_controller_host_lba_max(&g_ctrl), 1U, NULL, 0U);
-    munit_assert_int(ssd_controller_submit(&g_ctrl, &req), ==, SSD_STATUS_INVALID_ARGUMENT);
+    munit_assert_int(ssd_controller_submit(&g_ctrl, &req), ==, SSD_STATUS_OUT_OF_RANGE);
     munit_assert_uint8(req.complete_flag, ==, 1U);
-    munit_assert_int(req.completion_status, ==, SSD_STATUS_INVALID_ARGUMENT);
+    munit_assert_int(req.completion_status, ==, SSD_STATUS_OUT_OF_RANGE);
     munit_assert_ptr_null(g_ctrl.trim_req);
 
     hil_req_init(&req, SSD_REQUEST_TRIM, hil_lba_base(), 0U, NULL, 0U);
@@ -731,7 +810,7 @@ static MunitResult test_hil_trim_edges(const MunitParameter params[], void *data
     munit_assert_int(req.completion_status, ==, SSD_STATUS_INVALID_ARGUMENT);
     munit_assert_ptr_null(g_ctrl.trim_req);
 
-    hil_trace_detail("trim edges: OOB / count=0 -> INVALID_ARGUMENT, complete_flag=1, trim_req not registered");
+    hil_trace_detail("trim edges: OOB -> OUT_OF_RANGE; count=0 -> INVALID_ARGUMENT; complete_flag=1, trim_req not registered");
     hil_trace_summary("hil trim: invalid range rejected at entry");
 
     return MUNIT_OK;
@@ -822,12 +901,12 @@ static void hil_age_request(ssd_req_s *req)
     }
 }
 
-/* request_timeout_tombstone — 超时后迟到完成不得覆盖 TIMEOUT。
+/* request_timeout_latched — 超时后迟到完成不得覆盖 TIMEOUT。
  *
  * READ/WRITE 的到期检测在前端（usb_msc / cli），HIL 直接调 mark_timeout
- * 构造「已回执但 FTL 仍在飞」的状态；泵完后迟到完成只能递减 sub_remaining。
+ * 构造「已回执但 FTL 仍在飞」的状态；泵完后迟到完成只能递减 sub_requests_remaining。
  * 判据：completion_status 保持 TIMEOUT、complete_flag 保持 1、最终可 reclaim。 */
-static MunitResult test_hil_request_timeout_tombstone(const MunitParameter params[], void *data)
+static MunitResult test_hil_request_timeout_latched(const MunitParameter params[], void *data)
 {
     ssd_req_s  *req = &s_hil_timeout_req;
     const DWORD lba = hil_lba_base();
@@ -850,15 +929,15 @@ static MunitResult test_hil_request_timeout_tombstone(const MunitParameter param
     munit_assert_int(req->completion_status, ==, SSD_STATUS_TIMEOUT);
     munit_assert_uint8(req->complete_flag, ==, 1U);
 
-    hil_quiesce(); /* 泵完在飞写；迟到完成走 on_sub_complete 的 timed_out 分支 */
+    hil_quiesce(); /* 泵完在飞写；迟到完成走 on_sub_request_complete 的 timed_out 分支 */
 
-    munit_assert_uint32(req->sub_remaining, ==, 0U);
+    munit_assert_uint32(req->sub_requests_remaining, ==, 0U);
     munit_assert_int(req->completion_status, ==, SSD_STATUS_TIMEOUT);
     munit_assert_uint8(req->complete_flag, ==, 1U);
-    munit_assert_true(ssd_controller_request_reclaimable(&g_ctrl, req));
+    munit_assert_true(ssd_controller_request_can_release(&g_ctrl, req));
 
-    hil_trace_detail("timeout tombstone: late completion decremented sub_remaining, status stayed TIMEOUT, reclaimable");
-    hil_trace_summary("hil timeout: tombstone not overwritten by late completion");
+    hil_trace_detail("timeout latch: late completion decremented sub_requests_remaining, status stayed TIMEOUT, can_release");
+    hil_trace_summary("hil timeout: latched TIMEOUT not overwritten by late completion");
 
     return MUNIT_OK;
 }
@@ -889,9 +968,9 @@ static MunitResult test_hil_request_timeout_flush(const MunitParameter params[],
 
     hil_quiesce();
     munit_assert_ptr_null(g_ctrl.flush_req);
-    munit_assert_true(ssd_controller_request_reclaimable(&g_ctrl, req));
+    munit_assert_true(ssd_controller_request_can_release(&g_ctrl, req));
 
-    hil_trace_detail("timeout flush: start_ms aged -> TIMEOUT, flush_req cleared, reclaimable");
+    hil_trace_detail("timeout flush: start_ms aged -> TIMEOUT, flush_req cleared, can_release");
     hil_trace_summary("hil timeout: FLUSH deadline detected and cancelled");
 
     return MUNIT_OK;
@@ -924,9 +1003,9 @@ static MunitResult test_hil_request_timeout_trim(const MunitParameter params[], 
 
     hil_quiesce();
     munit_assert_ptr_null(g_ctrl.trim_req);
-    munit_assert_true(ssd_controller_request_reclaimable(&g_ctrl, req));
+    munit_assert_true(ssd_controller_request_can_release(&g_ctrl, req));
 
-    hil_trace_detail("timeout trim: start_ms aged -> TIMEOUT, trim_req cleared, reclaimable");
+    hil_trace_detail("timeout trim: start_ms aged -> TIMEOUT, trim_req cleared, can_release");
     hil_trace_summary("hil timeout: TRIM deadline detected and cleared");
 
     return MUNIT_OK;
@@ -1038,7 +1117,8 @@ MunitTest g_hil_contract_tests[] = {
     {              "init_ready",               test_hil_init_ready, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
     {       "init_missing_slot",        test_hil_init_missing_slot, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
     {      "init_topo_mismatch",       test_hil_init_topo_mismatch, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {              "host_queue",               test_hil_host_queue, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {          "host_req_table",           test_hil_host_req_table, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {                 "host_io",                  test_hil_host_io, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
     {            "lba_range_ok",             test_hil_lba_range_ok, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
     {        "submit_not_ready",         test_hil_submit_not_ready, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
     {            "submit_edges",             test_hil_submit_edges, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
@@ -1049,15 +1129,15 @@ MunitTest g_hil_contract_tests[] = {
 };
 
 MunitTest g_hil_io_tests[] = {
-    {     "write_read_roundtrip",      test_hil_write_read_roundtrip, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {     "write_flush_readback",      test_hil_write_flush_readback, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {                "flush_job",                 test_hil_flush_job, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {               "flush_busy",                test_hil_flush_busy, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {                 "trim_job",                  test_hil_trim_job, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {               "trim_edges",                test_hil_trim_edges, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {                "trim_busy",                 test_hil_trim_busy, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {"request_timeout_tombstone", test_hil_request_timeout_tombstone, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {    "request_timeout_flush",     test_hil_request_timeout_flush, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {     "request_timeout_trim",      test_hil_request_timeout_trim, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {                       NULL,                               NULL,      NULL,         NULL,             MUNIT_TEST_OPTION_NONE, NULL},
+    {   "write_read_roundtrip",    test_hil_write_read_roundtrip, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {   "write_flush_readback",    test_hil_write_flush_readback, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {              "flush_job",               test_hil_flush_job, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {             "flush_busy",              test_hil_flush_busy, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {               "trim_job",                test_hil_trim_job, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {             "trim_edges",              test_hil_trim_edges, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {              "trim_busy",               test_hil_trim_busy, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {"request_timeout_latched", test_hil_request_timeout_latched, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {  "request_timeout_flush",   test_hil_request_timeout_flush, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {   "request_timeout_trim",    test_hil_request_timeout_trim, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {                     NULL,                             NULL,      NULL,         NULL,             MUNIT_TEST_OPTION_NONE, NULL},
 };
