@@ -374,7 +374,7 @@ Host 请求
   → 完成回收/telemetry
 ```
 
-- HIL：命令解析、run 拆分、队列/完成管理；
+- HIL：命令解析、子请求拆分、队列/完成管理；
 - FTL：L2P 映射、cache、GC/WL、BBT；
 - 元数据：Journal / Checkpoint / PFR（Power-Fail Recovery，掉电恢复）；
 - 后台：GC、WL、read scrub、telemetry；
@@ -3694,9 +3694,9 @@ Checkpoint + Journal replay / PFR
 | 项 | 内容 |
 |---|---|
 | 背景 | cache read / cache program 的 45h…47h / 49h…48h 必须在器件 cache 管线上连续执行；任一条被其他命令插入就会破坏序列 |
-| 选项 | 依赖“全 FTL 命令走 SQ 且连续入队”的全局假设 / FTL 逐条提交并 defer 插入者 / **整条 run 标成 FC chain，控制器锁 LUN** |
-| 选择 | **FTL 决策并构链**：L2P 前向扫描决定 run 边界，按位置选 45h/46h/47h（写 49h/44h/48h），末条 `FC_CHAIN_END`、其余 `FC_CHAIN_MORE`，批量提交原子连续入队；**FC 执行**：`fc_poll_chain_length` 每趟最多取 `FC_SCHEDULER_CHAIN_MAX`（= per-LUN FIFO 深度 4，**填充窗口**），批尾 MORE 时 `chain_owner` 跨轮次保留、另一队列回推，END 才解锁 |
-| 理由 | 链总长 = run 页数，不受 FIFO 深度限制；跨轮次的 owner 状态解决“HSQ 插入劈开序列”；FC 侧复用既有 chain 机制，**无新增功能代码** |
+| 选项 | 依赖“全 FTL 命令走 SQ 且连续入队”的全局假设 / FTL 逐条提交并 defer 插入者 / **整条序列标成 FC chain，控制器锁 LUN** |
+| 选择 | **FTL 决策并构链**：L2P 前向扫描决定序列边界，按位置选 45h/46h/47h（写 49h/44h/48h），末条 `FC_CHAIN_END`、其余 `FC_CHAIN_MORE`，批量提交原子连续入队；**FC 执行**：`fc_poll_chain_length` 每趟最多取 `FC_SCHEDULER_CHAIN_MAX`（= per-LUN FIFO 深度 4，**填充窗口**），批尾 MORE 时 `chain_owner` 跨轮次保留、另一队列回推，END 才解锁 |
+| 理由 | 链总长 = 序列页数，不受 FIFO 深度限制；跨轮次的 owner 状态解决“HSQ 插入劈开序列”；FC 侧复用既有 chain 机制，**无新增功能代码** |
 | 主流 | 分层上 FTL 决定读写连续性与映射，控制器执行 NAND 序列；公开项目（Cosmos+ / Jasmine / SimpleSSD）未给出 cache read/program 的源码级序列实现，**具体 chain 机制是本仓自拟**（`fc_nand_dispatch.c`），不是行业标准形态 |
 | 代价 | 链跨轮次会推迟同 LUN 另一队列的命令到链结束；每 4 条填充窗口之间 FIFO 排空，窗口边界暴露一次 tR（当前 USB FS 下可忽略） |
 | 重估触发 | USB HS / DMA 使 host 传输 > 16 KiB；RR 改走 HSQ；或需要“失败即停”（当前 D7 = 失败页报错、其余成员继续执行） |
@@ -3824,7 +3824,7 @@ NVMe/主控数据面的基本模型是「提交队列 + 完成队列 + 命令 ID
 
 - `command_id` 对应 NVMe 的 CID，用来连接 FC 完成项与 FTL request 表；
 - `request.op` 是本仓的“服务函数选择器”，不是 NVMe 的命令类型字段；
-- 实例路由按命令自身的 `(ch,ce,lun)` 解析，对应主控按 target/queue 归属完成；
+- 实例归属按命令自身的 `(ch,ce,lun)` 解析，对应主控按 target/queue 归属完成；
 - **本仓自定**：按 command_id 直接索引的 request 表、单一全局 CQ、`先摘表项再回调` 的防重入顺序，
  以及派发深度对嵌套完成泵的拦截。
 

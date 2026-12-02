@@ -1765,7 +1765,7 @@ static BOOL l2p_load_begin(l2p_cache_s *cache, l2p_cache_line_s *line, DWORD reg
     BOOL  corrupt = false;
 
     // Directory 是介质读回（H29）：非 INVALID 也必须过 pba_is_valid 才能进 FC
-    // （PBA 字段越界 ⇒ pba_to_ch/ce/lun 造出越界路由字段 ⇒ FC 的 suspended[][]
+    // （PBA 字段越界 ⇒ pba_to_ch/ce/lun 造出越界归属字段 ⇒ FC 的 suspended[][]
     // 越界）。损坏的副本按缺失处理，并记住「曾损坏」以区分合法未映射。
     if ((primary != NAND_PBA_INVALID) && (pba_is_valid(primary) == false))
     {
@@ -3044,7 +3044,7 @@ ftl_status_e l2p_read(l2p_cache_s *cache, DWORD lba, DWORD *out)
         return FTL_ERROR;
     }
 
-    // LBA→(ch,ce) 路由由 ftl_contract_verify 在 boot 期对全部 region 起点证明；
+    // LBA→(ch,ce) 归属由 ftl_contract_verify 在 boot 期对全部 region 起点证明；
     // 此处不再逐次复检（跨通道/跨 CE 误用是编程错误，boot 审计已覆盖）。
 
     DWORD cmt_pba;
@@ -3481,13 +3481,13 @@ void ftl_l2p_op_callback(ftl_ctx_s *ftl, const fc_cmd_status_s *completion, void
 
     fc_cmd_s *cmd = fc_command_lookup(completion->cmd_id);
 
-    // ftl 恒非空（路由表早于逐实例 boot 设好，见 ftl_op.h）；NULL = 编程错误 ⇒
+    // ftl 恒非空（归属表早于逐实例 boot 设好，见 ftl_op.h）；NULL = 编程错误 ⇒
     // ASSERT 而非 if-guard：release 下解引用留现场，比静默吞完成可定位。
 
     ASSERT(&ftl->cache->lines[0] <= line);
     ASSERT(line < &ftl->cache->lines[L2P_CACHE_SIZE]);
 
-    // 命令按 PBA 的 ch/ce/lun 路由回 owner；line 的全局 region 必须属于同一个 owner。
+    // 命令按 PBA 的 ch/ce/lun 归属回 owner；line 的全局 region 必须属于同一个 owner。
     ASSERT(topo_2_die(ftl->topo) == (L2P_TAG(cache, line)->region_id % DIE_MAX));
     ASSERT(l2p_owner_get(ftl->cache, L2P_TAG(cache, line)->region_id)->die == topo_2_die(ftl->topo));
 

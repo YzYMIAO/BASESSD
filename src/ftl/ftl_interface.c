@@ -2,7 +2,7 @@
  * ftl_interface.c — FTL 公共 API（include/ftl/ftl_interface.h）的实现层
  *
  * 职责：
- *   · 对外薄转发 / 类型适配 / 跨实例编排（boot 三件套、路由、请求中止、admission）；
+ *   · 对外薄转发 / 类型适配 / 跨实例编排（boot 三件套、归属、请求中止、admission）；
  *   · 介质布局版本计算（拓扑指纹）。
  *
  * 关键机制：
@@ -11,8 +11,8 @@
  *   · 薄转发只做参数 / 类型适配，不复制模块内策略。
  *
  * 与其他模块：
- *   · 上游：main.c（boot）、HIL controller（路由 / abort / admission）；
- *   · 下游：ftl_op（路由）、pfr（boot）、pending（组中止）、ftl_sched（admission）。
+ *   · 上游：main.c（boot）、HIL controller（归属 / abort / admission）；
+ *   · 下游：ftl_op（归属）、pfr（boot）、pending（组中止）、ftl_sched（admission）。
  */
 
 #include "ftl_interface.h"
@@ -81,9 +81,9 @@ DWORD ftl_media_layout_version(void)
 /* ── route ── */
 
 /**
- * @brief 校验实例路由与紧凑 die 表的往返一致性
+ * @brief 校验实例归属与紧凑 die 表的往返一致性
  *
- * @return true = 一致；false = 路由/拓扑公式漂移
+ * @return true = 一致；false = 归属/拓扑公式漂移
  */
 BOOL ftl_route_verify(void)
 {
@@ -91,7 +91,7 @@ BOOL ftl_route_verify(void)
 }
 
 /**
- * @brief 撤销实例路由（boot 失败回退 fc_service 时用）
+ * @brief 撤销实例归属（boot 失败回退 fc_service 时用）
  */
 void ftl_route_clear(void)
 {

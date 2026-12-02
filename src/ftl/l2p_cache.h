@@ -249,7 +249,7 @@ typedef struct FC_COMMAND_S fc_cmd_s;
 
 typedef struct L2P_OWNER_S
 {
-    BYTE            die; /* 本 owner 的实例编号（global 路由键） */
+    BYTE            die; /* 本 owner 的实例编号（global 分片键） */
     md_dir_cache_s *metadata_dir;
     alc_s          *alloc;
     ftl_topo_s      topo;
@@ -410,12 +410,12 @@ _Static_assert(L2P_CMT_SIZE == 4096U, "CMT 共 4096 项（1024 set × 4 way，64
 _Static_assert(sizeof(l2p_cmt_entry_s) == 16U, "l2p_cmt_entry_s 必须保持 16 B");
 
 /**
- * @brief 全局 LBA 是否路由到指定实例（META/journal 边界校验用；release 也生效）。
+ * @brief 全局 LBA 是否属于指定实例（分片 / 归属；META/journal 边界校验用；release 也生效）。
  *
  * @param glba 全局 LBA
  * @param topo 目标实例的通道/片选/LUN 坐标
- * @return true = 路由到该实例
- *         false = 路由到其他实例
+ * @return true = 属于该实例
+ *         false = 属于其他实例
  */
 static inline BOOL lba_routes_to(DWORD glba, ftl_topo_s topo)
 {

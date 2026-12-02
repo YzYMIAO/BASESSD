@@ -561,7 +561,7 @@ void pend_group_maybe_finish(pend_ctx_s *table, WORD gi)
 
     if (g->completion.status_out != NULL)
     {
-        *g->completion.status_out = g->agg_status;
+        *g->completion.status_out = g->aggregate_status;
     }
     if (g->completion.complete_flag != NULL)
     {
@@ -580,7 +580,7 @@ void pend_group_maybe_finish(pend_ctx_s *table, WORD gi)
  * @brief 中止属于同一 ctx 的所有组（best-effort）
  *
  * 置 `next = total` 停止下发剩余子操作；`outstanding == 0` 的组立即完成并通知
- * ctx，其余等在飞子操作完成后自然完成。`agg_status` 置 `SSD_STATUS_TIMEOUT`；
+ * ctx，其余等在飞子操作完成后自然完成。`aggregate_status` 置 `SSD_STATUS_TIMEOUT`；
  * 不会强制丢弃仍在 FC/NAND 里的命令。
  *
  * @param table pending 表
@@ -601,8 +601,8 @@ void pend_group_abort_ctx(pend_ctx_s *table, void *ctx)
         }
 
         /* 停止下发剩余子操作；在飞子操作完成后自然触发完成通知。 */
-        g->next       = g->total;
-        g->agg_status = SSD_STATUS_TIMEOUT;
+        g->next             = g->total;
+        g->aggregate_status = SSD_STATUS_TIMEOUT;
         pend_group_maybe_finish(table, gi);
     }
 }
@@ -610,13 +610,13 @@ void pend_group_abort_ctx(pend_ctx_s *table, void *ctx)
 /**
  * @brief 一条命令完成多个组的子操作
  *
- * agg_status 粘性；outstanding-- 后交 maybe_finish。
+ * aggregate_status 粘性；outstanding-- 后交 maybe_finish。
  *
  * @param table      pending 表
  * @param owners     组位图
- * @param sub_status 本子操作状态
+ * @param sub_op_status 本子操作状态
  */
-void pend_group_subop_finish_multi(pend_ctx_s *table, DWORD owners, ssd_status_e sub_status)
+void pend_group_subop_finish_multi(pend_ctx_s *table, DWORD owners, ssd_status_e sub_op_status)
 {
     for (WORD gi = 0U; gi < FTL_GROUP_MAX; gi++)
     {
@@ -629,9 +629,9 @@ void pend_group_subop_finish_multi(pend_ctx_s *table, DWORD owners, ssd_status_e
 
         ASSERT(g->used == true); /* 组已释放 = 重复完成/簿记错误 */
 
-        if (sub_status != SSD_STATUS_OK)
+        if (sub_op_status != SSD_STATUS_OK)
         {
-            g->agg_status = sub_status; /* 粘性：一旦失败即保留 */
+            g->aggregate_status = sub_op_status; /* 粘性：一旦失败即保留 */
         }
 
         // 与 drop_subop 同口径：debug 断言；release 不下溢（WORD 回绕 ⇒ 组永不完成）。

@@ -2,7 +2,8 @@
  * ftl.c — FTL 组合根（初始化装配 / 服务主循环 / 序列守卫 / 对外门面）
  *
  * 职责：
- *   · 启动装配：全局 once 复位 → 设备级完成表/路由/L2P cache → 逐实例 workspace 绑定与模块 init；
+ *   · 启动装配：全局 once 复位 → 设备级完成表/实例归属/L2P cache → 逐实例
+ *     workspace 绑定与模块 init；
  *   · 服务主循环：ftl_service_pump（全局 NAND 泵 + 完成泵）与 ftl_service（逐实例写确认 /
  *     host 补发 / 序列守卫 / wbuf 空闲 flush / 后台调度）；
  *   · cache 序列生命周期守卫（排空 / 空闲超时 / 让出 / 关闭）与紧凑 die 表。
@@ -17,7 +18,7 @@
  * 与其他模块：
  *   · 上游：main.c 调 global_init / topology_build / device_init / instance_init /
  *     timer_tasks_start / service_pump / service；
- *   · 下游：pending、ftl_op（完成泵/路由）、wbuf、cache_batch、journal、checkpoint、
+ *   · 下游：pending、ftl_op（完成泵/归属）、wbuf、cache_batch、journal、checkpoint、
  *     metadata、allocator、BBT、migrate、read_recovery、scheduler。
  */
 
@@ -321,7 +322,7 @@ SSD_CODE_FAST BOOL ftl_topology_build(const nand_target_info_s targets[CH_NUM][C
  * 本函数只对绑定到的表显式 memset。
  *
  * @param ftl     实例
- * @param topo    本实例路由
+ * @param topo    本实例归属
  * @param cache   共享 L2P cache
  * @param storage storage 数组/挂载块
  * @return FTL_OK；FTL_ERROR 元数据候选池构建失败
@@ -369,9 +370,9 @@ SSD_CODE_FAST ftl_status_e ftl_init(ftl_ctx_s *ftl, ftl_topo_s topo, l2p_cache_s
     ftl->wbuf            = storage->wbuf;
     ftl->rr_page_scratch = storage->rr_page_scratch;
 
-    // ⚠ 这里**不**调 ftl_op_init()：request 表与实例路由表都是**全局**资源
+    // ⚠ 这里**不**调 ftl_op_init()：request 表与实例归属表都是**全局**资源
     // （ftl_op.c 的 file-static），而本函数是**逐实例**调用的 ——
-    // 在此清表会抹掉其它实例在飞的 ctx 登记，也会抹掉已设好的路由表。
+    // 在此清表会抹掉其它实例在飞的 ctx 登记，也会抹掉已设好的归属表。
     // 该函数由 ftl_device_init 在**所有实例 boot 之前**调用一次。
     // （完成派发不需要在此注册 handler：request 表里带 op，g_op_callbacks[] 是
     // 编译期常量数组，见 ftl_op.c；request 表只回答"这条命令的私有状态在哪"。）
@@ -585,11 +586,11 @@ SSD_CODE_FAST void ftl_global_init(void)
 /* ── device ── */
 
 /**
- * @brief 设备级一次初始化：全局完成表 + 实例路由 + 每 (ch,ce) 共享 L2P cache
+ * @brief 设备级一次初始化：全局完成表 + 实例归属+ 每 (ch,ce) 共享 L2P cache
  *
  * 调用顺序：ftl_topology_build → ftl_global_init → 本函数 → 逐实例 init。
  * 重复调用会被拒绝（debug ASSERT；release 记日志后返回，不重复清 cache）。
- * 路由必须早于实例 boot：恢复期的 full metadata rebuild 会抽完成表，路由为 NULL
+ * 归属必须早于实例 boot：恢复期的 full metadata rebuild 会抽完成表，归属为 NULL
  * 时完成无法派发，job 永久卡死。
  */
 SSD_CODE_FAST void ftl_device_init(void)

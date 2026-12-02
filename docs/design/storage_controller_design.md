@@ -774,6 +774,10 @@ NAND die（写入时可能再叠 on-die ECC）
 | **BBT** | Bad Block Table |
 | **DFTL** | Demand-based FTL（页级表按需分页） |
 | **HMB** | Host Memory Buffer |
+| **分片 / sharding** | 把逻辑地址空间按固定粒度（本仓 = 1 region = 512 LBA）切给多个存储实例 |
+| **归属 / ownership** | 给定 LBA/region 或物理坐标，选出所属实例；本仓代码的 `route` 即此义 |
+| **地址交织 / interleaving** | 地址轮流分散到多个 die/channel 以获得并行；本仓 `region % DIE_MAX` 即 region 级交织 |
+| **地址翻译 / address translation** | LBA → PBA 的映射（L2P）；与“选哪个实例”是两件事 |
 
 ---
 

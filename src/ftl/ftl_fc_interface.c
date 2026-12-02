@@ -914,7 +914,7 @@ static ftl_status_e ftl_cmd_pair_write_prepare(fc_cmd_s *cmd, const DWORD pba[PL
         {
             const BOOL same_die = (pba_to_ch(pba[p]) == pba_to_ch(first_pba)) && (pba_to_ce(pba[p]) == pba_to_ce(first_pba)) && (pba_to_lun(pba[p]) == pba_to_lun(first_pba));
 
-            // 一条命令只能落在一个 die；跨实例 PBA 会被路由到其中一个 die，另一个
+            // 一条命令只能落在一个 die；跨实例 PBA 会被归属到其中一个 die，另一个
             // plane 的地址属于别的实例 ⇒ release 下也拒绝。
             ASSERT(same_die);
             if (same_die == false)
@@ -1226,7 +1226,7 @@ ftl_status_e ftl_async_read_page_leased(fc_cmd_s **out_cmd, ftl_cmd_lease_s *lea
 /**
  * @brief 异步 SET FEATURES
  *
- * 不绑 PBA（特性寄存器是 die 级）；ch/ce/lun 必须填，ftl_op_drain 靠它路由。
+ * 不绑 PBA（特性寄存器是 die 级）；ch/ce/lun 必须填，ftl_op_drain 靠它归属。
  *
  * @param out_cmd      输出：建好的命令
  * @param ch           目标 ch
@@ -1465,7 +1465,7 @@ ftl_status_e ftl_sync_read_page_status(DWORD pba, void *buffer, DWORD length, co
     //   buffer 停在 "ECC 半修正 + 未解扰" 态（步骤 2/3/4 全跳过），拷出来的是加扰垃圾；
     // · META_ERROR：页内 META 与预期不符 = **读到了别的页**（或页已擦除）。
     // 后果实例：L2P region 页读回垃圾 → l2p_cache_find_or_load 标 CLEAN → 垃圾 PBA
-    // 被 flush 写回介质**永久化**，读路径再拿它当 ch/ce/lun 路由字段用。
+    // 被 flush 写回介质**永久化**，读路径再拿它当 ch/ce/lun 归属字段用。
     // 空页也会命中 META_ERROR ⇒ 返回 FTL_ERROR ⇒ 调用者保持 entries
     // 全 NAND_PBA_INVALID，与"未映射"语义一致（这正是各调用点的既有兜底分支）。
     // ⚠ 未映射的 L2P region 不在此列：Directory 条目就是 INVALID，加载路径根本不发读。

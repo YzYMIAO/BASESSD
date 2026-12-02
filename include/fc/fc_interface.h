@@ -103,7 +103,7 @@ _Static_assert(CW_TOTAL_MAX < 32U, "flat CW bitmap must fit a DWORD shift");
  *   PAA  芯片内地址    [CW][PAGE][PLANE][BLOCK][LUN]（BA6/PA 规则）FC → NAND 传它
  *
  * 分界：**FTL 交 LBA + PAA（PBA 在 FTL 侧 `pba_to_paa()` 一次转出），
- * FC 层只认 PAA 喂 NAND**。PBA 不跨进 FC——它带 ch/ce，而 FC 的路由本就独立走
+ * FC 层只认 PAA 喂 NAND**。PBA 不跨进 FC——它带 ch/ce，而 FC 的寻址本就独立走
  * `cmd->ch/ce/lun`（见 fc_dispatch_request_build），两套编码并存只会制造静默算错地址的机会。
  * ⚠ 代价：PBA 与 LBA 同构时「`desc->paa` 与 `desc->meta` 用同一个 plane_cw 公式」的便利消失——
  * PAA 的 plane 与 cw **不相邻**（`[cw][page][plane][block]`），建链改用
@@ -182,7 +182,7 @@ typedef enum FC_BUFFER_OWN_E
 #define FC_BUF_OWN_ALLOC_BY_UPPER (0x2U) /* bit1：1 = 上层申请（上层自行 fc_buffer_alloc 并传入） */
 #define FC_BUF_OWN_FREE_BY_FC     (0x1U) /* bit0：1 = FC 在完成时归还 */
 
-/* ⚠ 本头文件**不声明**“完成路由归属模块”枚举，命令对象也不携带 FTL 的完成
+/* ⚠ 本头文件**不声明**“完成派发的归属模块”枚举，命令对象也不携带 FTL 的完成
  * 服务函数选择器。它是 FTL 的概念（哪个功能拥有这条命令），由 FTL 的 request
  * 表按 cmd_id 保存（见 include/ftl/ftl_op.h）。
  * CQE（`fc_cmd_status_s`）只带 cmd_id / status；FTL 完成派发时用
@@ -394,7 +394,7 @@ typedef enum FC_CMD_COPY_STATE_E
     FC_CMD_COPY_ERROR   = 3,
 } fc_cmd_copy_state_e;
 
-/* 命令上下文。身份/路由在前，配置/地址/参数在后。 */
+/* 命令上下文。身份/派发在前，配置/地址/参数在后。 */
 typedef struct FC_COMMAND_S
 {
     /* identity */

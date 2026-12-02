@@ -6,7 +6,7 @@
  *
  * 本头只放**跨层可见的几何量与拓扑入口**：
  *   - 映射空间：FTL_IU_BYTES / L2P region 分解 / 每实例 CW 总数；
- *   - 地址拓扑：紧凑 die 表、die↔(ch,ce,lun)、LBA→die 路由；
+ *   - 地址拓扑：紧凑 die 表、die↔(ch,ce,lun)、LBA→die 归属；
  *   - 编译期几何自检。
  *
  * 它刻意不 include fc_interface.h：HIL 经 ftl_interface.h 看到本头时，不会
@@ -48,7 +48,7 @@ extern BYTE g_die_count;
 #define L2P_REGION_SIZE (L2P_ENTRIES_PER_REGION * sizeof(DWORD))
 
 /* 设备维度总数在运行时由扫描决定（DIE_MAX = g_die_count）；
- * 每个实际存在的 die 是一个独立 FTL 实例（分片模型，见 l2p_cache.h 路由）。 */
+ * 每个实际存在的 die 是一个独立 FTL 实例（分片模型，见 l2p_cache.h 归属）。 */
 
 /* 每 (ch,ce,lun) 实例的 CW 总数 = 块数 × 每块页数 × 每页 CW 数 */
 #define FTL_CW_TOTAL (FTL_BLOCK_TOTAL * PAGES_PER_BLOCK * CW_NUM)
@@ -164,7 +164,7 @@ static inline BYTE die_2_lun(BYTE die)
     return g_die_table[die].lun;
 }
 
-/* ── 全局 LBA / 拓扑路由 helper（HIL 与 FTL 共用）── */
+/* ── 全局 LBA / 拓扑归属 helper（分片；HIL 与 FTL 共用）── */
 /**
  * @brief (ch,ce,lun) → 紧凑 die 号（查扫描表的唯一漏斗）。
  *
@@ -203,9 +203,9 @@ static inline DWORD lba_to_global_region(DWORD glba)
 }
 
 /**
- * @brief 全局 LBA → 实例编号（die）路由。
+ * @brief 全局 LBA → 所属分片实例编号（die）。
  *
- * 路由键 = **region 序号**（lba >> L2P_REGION_SHIFT），不是页号也不是条目号：
+ * 分片键 = **region 序号**（lba >> L2P_REGION_SHIFT），不是页号也不是条目号：
  * 一个 region（512 个 CW）整体落在同一个 die 上，region 的 flush 只碰一个实例。
  * 再把 region 序号按设备维度**分解**：
  * die = region % DIE_MAX

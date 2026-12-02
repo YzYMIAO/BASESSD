@@ -534,7 +534,7 @@ static md_compact_step_e md_compact_read(md_dir_cache_s *dir)
         DWORD      backup  = md_backup_find(dir, rid);
 
         // Directory 是介质读回（H29）：非 INVALID 的 PBA 必须过 pba_is_valid 才能
-        // 进 FC（越界路由字段会让 FC 的 suspended[][] 越界）。损坏副本按缺失处理，
+        // 进 FC（越界归属字段会让 FC 的 suspended[][] 越界）。损坏副本按缺失处理，
         // 交给前台加载路径去降级。
         if ((primary != NAND_PBA_INVALID) && (pba_is_valid(primary) == false))
         {
@@ -1408,7 +1408,7 @@ void ftl_metadata_op_callback(ftl_ctx_s *ftl, const fc_cmd_status_s *completion,
     fc_cmd_s *cmd = fc_command_lookup(completion->cmd_id);
 
     // 实例由 ctx 反推；ftl 形参是 dispatch 解析出的归属实例，二者必须一致
-    // ——不一致说明派发路由错了。
+    // ——不一致说明派发归属错了。
     ASSERT(ftl->metadata_dir == dir);
 
     md_handle_s *j = &dir->handle;

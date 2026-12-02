@@ -636,7 +636,7 @@ typedef struct MD_DIRECTORY_CACHE_S
     md_handle_s handle; /* 后台整理 job（回收 + 压缩） */
 
     md_pools_s   pools; /* 固定元数据分区的候选块池 */
-    ftl_topo_s   topo;  /* 元数据所在芯片路由 */
+    ftl_topo_s   topo;  /* 元数据所在芯片 */
     alc_s       *alloc;
     const DWORD *total_writes;
 } md_dir_cache_s;

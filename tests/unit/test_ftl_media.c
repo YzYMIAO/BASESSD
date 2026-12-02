@@ -462,7 +462,7 @@ static MunitResult test_trim_no_resurrection(const MunitParameter params[], void
 /* preload_region_zero_and_high — 低/高 region 的预载互不别名。
  *
  * 覆盖：重启后分别访问 LBA 0 与 LBA 96（高位 region），两处都读回各自数据。
- * 判据：region 0 常被当作哨兵/预载目标，若与高位 region 共用行或路由，会读到对方数据。
+ * 判据：region 0 常被当作哨兵/预载目标，若与高位 region 共用行或归属，会读到对方数据。
  * 备注：真 NAND。 */
 
 static MunitResult test_preload_region_zero_and_high(const MunitParameter params[], void *data)

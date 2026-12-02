@@ -293,7 +293,7 @@ static fc_status_e fc_stripe_submit(fc_ctl_s *controller, fc_cmd_id_t data_cmd_i
     parity_cmd->meta             = data_cmd->meta;
 
     // 调整 PAA：same page/block/lun/cw，plane = PLANE_NUM-1。
-    // ch/ce 不在 PAA 里——parity 命令的路由取自它自己的 config（上面已从 data_cmd 复制）。
+    // ch/ce 不在 PAA 里——parity 命令的寻址取自它自己的 config（上面已从 data_cmd 复制）。
     parity_cmd->paa = paa_with_plane(data_cmd->paa, PLANE_NUM - 1U);
 
     // ③ 分配 parity desc + buffer
@@ -348,7 +348,7 @@ static fc_status_e fc_stripe_submit(fc_ctl_s *controller, fc_cmd_id_t data_cmd_i
 
     // ⑤ 构建 Multi-Plane dispatch request
     memset(&mp_req, 0, sizeof(mp_req));
-    mp_req.cmd_id      = data_cmd_id; /* 完成路由回数据命令 */
+    mp_req.cmd_id      = data_cmd_id; /* 完成派发回数据命令 */
     mp_req.operation   = OP_PROGRAM_PAGE_MULTI_PLANE;
     mp_req.ch          = data_cmd->ch;
     mp_req.ce          = data_cmd->ce;
@@ -1301,7 +1301,7 @@ static fc_status_e fc_poll_fill_queue(fc_ctl_s *controller, fc_sub_queue_s *queu
         ch  = cmd->ch;
         ce  = cmd->ce;
         lun = cmd->lun;
-        // 路由字段越界是编程错误：值由 FTL 从 PBA 经 pba_to_ch/ce/lun 灌入，
+        // 寻址字段越界是编程错误：值由 FTL 从 PBA 经 pba_to_ch/ce/lun 灌入，
         // PBA 已过 pba_is_valid() 校验。此处必须断言而非防御——suspended[] 按
         // [ch][ce][lun] 直接索引，放行即栈越界写；且越界命令会因
         // fc_nand_dispatch_lun_free()==0 被永久回推（静默活锁），比当场停机更难定位。
@@ -1820,7 +1820,7 @@ fc_status_e fc_submit_batch(const fc_cmd_id_t cmd_ids[], DWORD n)
                       cmd_id);
 
         // 一条链只能落在一个 target：链成员跨 ch/ce/lun 会被 dispatcher 按链头
-        // 路由，其余成员静默打到别的实例。release 也必须拒绝（H14）。
+        // 坐标处理，其余成员静默打到别的实例。release 也必须拒绝（H14）。
         if (i == 0U)
         {
             first_ch       = (BYTE)cmd->ch;

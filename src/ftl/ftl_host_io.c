@@ -367,7 +367,7 @@ static ftl_status_e host_group_subop_issue(ftl_ctx_s *ftl, WORD gi, DWORD intern
             // 边界不变量（fc.c 的 fc_poll_fill_queue 靠它）：**进 FC 的 PBA 必须合法**。
             // L2P 条目既不是 NAND_PBA_INVALID 又不是合法 PBA ⇒ 映射表已损坏（介质 bit rot、
             // 半编程页被 ECC「纠」过、跨介质格式复用旧页）。**必须在此拦下**：
-            // pba_to_ch/ce/lun 会把越界位当路由字段，放行即让 FC 按它直接索引
+            // pba_to_ch/ce/lun 会把越界位当归属字段，放行即让 FC 按它直接索引
             // suspended[][][]（栈越界写）；且坏 PBA 还会经 pba_to_paa 掩位后建出一条
             // 读**别的物理页**的 desc 链——静默读到错误数据。
             // 这是**数据**损坏而非编程错误 ⇒ 报错返回（不 ASSERT），由 drain 把本组标
@@ -700,8 +700,8 @@ void ftl_host_group_drain(ftl_ctx_s *ftl, WORD gi)
                         LOGE(LOG_TAG_FTL "drain stalled gi=%hhu next=%lu/%lu suppressed=%lu\r\n", gi, g->next, g->total, suppressed);
                         host_group_stall_dump(ftl, gi);
                     }
-                    g->agg_status = SSD_STATUS_IO_ERROR;
-                    g->next       = g->total;
+                    g->aggregate_status = SSD_STATUS_IO_ERROR;
+                    g->next             = g->total;
                     ftl_cache_seq_close(ftl, gi);
                 }
             }
@@ -711,8 +711,8 @@ void ftl_host_group_drain(ftl_ctx_s *ftl, WORD gi)
         // FTL_ERROR：永久失败 → 弃未下发者，组最终报错（已下发的照常完成）。
         // host 会重试 ⇒ 限流打印（保留首个失败位置与抑制计数）。
         LOGE_RL(&s_subop_fail_log, LOG_TAG_FTL "subop failed gi=%hhu next=%lu/%lu", gi, g->next, g->total);
-        g->agg_status = SSD_STATUS_IO_ERROR;
-        g->next       = g->total;
+        g->aggregate_status = SSD_STATUS_IO_ERROR;
+        g->next             = g->total;
         ftl_cache_seq_close(ftl, gi);
         break;
     }
@@ -782,7 +782,7 @@ static ftl_status_e host_submit_common(ftl_ctx_s *ftl, const ftl_io_req_s *req, 
     }
 
     // host 写 admission：CMT dirty / free 水位高时不启动新写。USB 前端已在
-    // WAIT_GATE 侧暂缓；这里覆盖 CLI / 其他直接走 FTL 的 host 写入口。
+    // WAIT_MUTEX 侧暂缓；这里覆盖 CLI / 其他直接走 FTL 的 host 写入口。
     if ((op == PENDING_OP_WRITE) && (ftl_sched_host_write_is_admitted(ftl) == false))
     {
         return FTL_AGAIN;
@@ -843,7 +843,7 @@ static ftl_status_e host_submit_common(ftl_ctx_s *ftl, const ftl_io_req_s *req, 
     g->stalls            = 0U;
     g->lba               = req->lba;
     g->completion.buffer = req->buffer;
-    g->agg_status        = SSD_STATUS_OK;
+    g->aggregate_status  = SSD_STATUS_OK;
     g->cmd_remaining     = req->cmd_remaining;
 
     if (ftl_sched_host_begin(&ftl->sched, gi, (op == PENDING_OP_READ)) == false)
@@ -958,7 +958,7 @@ void ftl_host_io_op_callback(ftl_ctx_s *ftl, const fc_cmd_status_s *completion, 
     WORD      cmd_id = completion->cmd_id;
     fc_cmd_s *cmd    = fc_command_lookup(cmd_id);
 
-    // ftl 恒非空（路由表早于逐实例 boot 设好，见 ftl_op.h）；NULL = 编程错误 ⇒
+    // ftl 恒非空（归属表早于逐实例 boot 设好，见 ftl_op.h）；NULL = 编程错误 ⇒
     // ASSERT 而非 if-guard：release 下解引用留现场，比静默吞完成可定位。
     ASSERT(ftl != NULL);
 
@@ -966,7 +966,7 @@ void ftl_host_io_op_callback(ftl_ctx_s *ftl, const fc_cmd_status_s *completion, 
 
     if (pending != NULL)
     {
-        ssd_status_e sub_status = SSD_STATUS_OK;
+        ssd_status_e sub_op_status = SSD_STATUS_OK;
 
         // 成败判据 = **全部**错误位（UNC / CRC / META_ERROR / NAND_FAIL / TIMEOUT / RAID），
         // 不是单看 NAND_FAIL：ECC 不可纠只置 UNC（fc_data_path.c 的 ECC 分支），
@@ -1014,9 +1014,9 @@ void ftl_host_io_op_callback(ftl_ctx_s *ftl, const fc_cmd_status_s *completion, 
 
             if (is_read)
             {
-                sub_status = ftl_host_io_read_ok(ftl, cmd, pending, cmd_id);
+                sub_op_status = ftl_host_io_read_ok(ftl, cmd, pending, cmd_id);
 #if SSD_STATS_PERSIST_ENABLE
-                if (sub_status == SSD_STATUS_OK)
+                if (sub_op_status == SSD_STATUS_OK)
                 {
                     ftl_op_lifetime_note_host_io(ftl, pending, false);
                 }
@@ -1044,7 +1044,7 @@ void ftl_host_io_op_callback(ftl_ctx_s *ftl, const fc_cmd_status_s *completion, 
                 // 失败原因（NAND_FAIL/UNC/CRC/META/EMPTY…）只在这条 completion 上有，
                 // 限流打出来：定位「缓存读指到了什么页」不靠猜。
                 LOGE_RL(&s_cache_rd_err_log, LOG_TAG_FTL "cache read cmd failed lba=%lu cmd=%hu st=0x%02lX pba=%08lX", pending->lba, cmd_id, (DWORD)completion->status, ftl_cmd_pba(cmd));
-                sub_status = SSD_STATUS_IO_ERROR;
+                sub_op_status = SSD_STATUS_IO_ERROR;
             }
             else
             {
@@ -1065,7 +1065,7 @@ void ftl_host_io_op_callback(ftl_ctx_s *ftl, const fc_cmd_status_s *completion, 
                 return;
             }
 
-            sub_status = SSD_STATUS_IO_ERROR;
+            sub_op_status = SSD_STATUS_IO_ERROR;
         }
 
         // 子操作完成 → 组聚合：通知字段（complete_flag/status_out/
@@ -1077,7 +1077,7 @@ void ftl_host_io_op_callback(ftl_ctx_s *ftl, const fc_cmd_status_s *completion, 
         DWORD owners = pending->owners;
 
         pend_remove(&ftl->pending, cmd_id);
-        pend_group_subop_finish_multi(&ftl->pending, owners, sub_status);
+        pend_group_subop_finish_multi(&ftl->pending, owners, sub_op_status);
     }
     fc_command_release(cmd->cmd_id);
 }

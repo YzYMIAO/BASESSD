@@ -943,7 +943,7 @@ static MunitResult test_l2p_cmt_dirty_double_release(const MunitParameter params
 #endif
 }
 
-/* l2p_invalid_dir_pba — Directory 的坏 PBA 必须拒绝，不进入 FC 路由（L2P-21）。 */
+/* l2p_invalid_dir_pba — Directory 的坏 PBA 必须拒绝，不进入 FC 归属（L2P-21）。 */
 static MunitResult test_l2p_invalid_dir_pba(const MunitParameter params[], void *data)
 {
     SSD_DISCARD(params);

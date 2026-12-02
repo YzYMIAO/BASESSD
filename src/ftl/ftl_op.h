@@ -4,7 +4,7 @@
 /* multi-impl: dispatch-table（g_op_callbacks 各槽的完成服务函数权威声明） */
 
 /*
- * ftl_op.h — 完成派发面：request 表 + 实例路由 + op/服务函数 + CQ 排空
+ * ftl_op.h — 完成派发面：request 表 + 实例归属+ op/服务函数 + CQ 排空
  *
  * 提交与完成解耦：
  *   提交侧  ftl_op_submit(cmd, op, ctx)：登记 request（op + ctx）、提交，不等待。
@@ -13,12 +13,12 @@
  *
  * 本模块是固件唯一的完成派发面：
  *   - request 表    cmd_id → {ctx, op}（按命令池槽位直接索引）；
- *   - 实例路由表    (ch,ce,lun) → die → ftl_ctx_s（全局 CQ 到 per-instance 的桥）；
+ *   - 实例归属表    (ch,ce,lun) → die → ftl_ctx_s（全局 CQ 到 per-instance 的桥）；
  *   - op 回调表     request.op → 完成服务函数；
  *   - CQ 排空       ftl_op_drain（ftl_service_pump 的完成泵步）。
  *
  * 约束：这些表都是全局单例（非 per-instance）。cmd_id 由 FC 全局池分配，
- * CQ 是全局的，所以完成必须先路由再派发。ftl_op_init / ftl_op_route_set 必须在
+ * CQ 是全局的，所以完成必须先按坐标归属到实例再派发。ftl_op_init / ftl_op_route_set 必须在
  * 所有实例 boot 之前调用（见 main.c 的启动顺序）。
  *
  * request.op 的语义是“完成服务函数选择器”，不是“这是哪个功能”：
@@ -43,7 +43,7 @@
 
 #include "fc_interface.h" /* fc_cmd_s / fc_cmd_status_s / FC_COMMAND_POOL_DEPTH */
 #include "ftl_type.h"     /* DWORD / ftl_status_e */
-#include "nand_config.h"  /* CH_NUM / CE_NUM / LUN_NUM（路由表维度） */
+#include "nand_config.h"  /* CH_NUM / CE_NUM / LUN_NUM（归属表维度） */
 #include "pending.h"      /* pend_req_s（终身计数接线） */
 #include "stats.h"        /* SSD_STATS_ENABLE（统计专用声明按档裁剪） */
 
@@ -168,7 +168,7 @@ ftl_status_e ftl_op_req_add(WORD cmd_id, ftl_op_id_e op, void *ctx);
 void ftl_op_req_remove(WORD cmd_id);
 
 /**
- * @brief 设置实例路由表。
+ * @brief 设置实例归属表。
  *
  * @note 本函数在 main.c 填完 g_ftl_ptrs 后调用一次，必须早于逐实例 boot：
  *       boot 期的 full metadata rebuild 就会经 l2p_read_sync 抽完成表。
@@ -228,7 +228,7 @@ void ftl_metadata_op_callback(ftl_ctx_s *ftl, const fc_cmd_status_s *completion,
 
 /* ── 入口 ── */
 
-/** @brief 清空 request 表 + 实例路由表（开机一次）。 */
+/** @brief 清空 request 表 + 实例归属表（开机一次）。 */
 void ftl_op_init(void);
 
 /**

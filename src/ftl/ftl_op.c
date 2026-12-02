@@ -1,13 +1,13 @@
 /*
- * ftl_op.c — 完成派发面：request 表 + 实例路由 + op 回调 + CQ 排空
+ * ftl_op.c — 完成派发面：request 表 + 实例归属+ op 回调 + CQ 排空
  *
  * 职责：
- *   · request 表：cmd_id → {ctx, op}；实例路由：(ch,ce,lun) → ftl_ctx_s；
+ *   · request 表：cmd_id → {ctx, op}；实例归属：(ch,ce,lun) → ftl_ctx_s；
  *   · 提交：ftl_op_submit / ftl_op_submit_batch（含 cache 序列门控）；
  *   · 派发 / 排空：ftl_op_drain（按 request.op 调服务函数）。
  *
  * 关键机制：
- *   · cmd_id / CQ 是全局单例；完成先按命令自身坐标路由到实例，再按 op 派发；
+ *   · cmd_id / CQ 是全局单例；完成先按命令自身坐标分片到实例，再按 op 派发；
  *   · 服务函数数组是编译期 const 表，未列出槽恒 NULL（孤儿完成只 release + LOGE）；
  *   · 提交门控：序列 active/draining 只放行 owner；前台 / 同步 / L2P 被挡时请求段边界收尾。
  *
@@ -73,7 +73,7 @@ FTL_OP_STATS_LIST(FTL_OP_STATS_CHECK)
 // request 表按 FC cmd_id 直接索引；容量 = 命令池深度，没有“表满”路径。
 static ftl_op_req_s g_op_req[FTL_OP_REQ_TABLE_SIZE];
 
-// 实例路由表：按紧凑 die 号 → FTL 实例。命令完成仍带 (ch,ce,lun)，
+// 实例归属表：按紧凑 die 号 → FTL 实例。命令完成仍带 (ch,ce,lun)，
 // 由 chcelun_2_die() 唯一漏斗转换后查表。
 static ftl_ctx_s *g_op_route[FTL_DIE_MAX];
 
@@ -86,7 +86,7 @@ static ftl_op_callback_fn_t const g_op_callbacks[FTL_OP_COUNT];
 /* ── route ── */
 
 /**
- * @brief 绑定 die 路由表
+ * @brief 绑定 die 归属表
  *
  * 绑定后 g_op_route 成为唯一持有者，避免悬垂。
  *
@@ -142,9 +142,9 @@ ftl_ctx_s *ftl_op_route_get_region(DWORD global_region)
 }
 
 /**
- * @brief 路由表自检（boot 用）
+ * @brief 归属表自检（boot 用）
  *
- * 路由表由本模块私有持有；不对外暴露 die 访问器。
+ * 归属表由本模块私有持有；不对外暴露 die 访问器。
  *
  * @return true 一致；false 不一致
  */
@@ -496,7 +496,7 @@ BOOL ftl_op_bg_submit_is_deferred(void)
  * 供 L2P 加载失败归因使用（gate vs 队列满/额度满）。只读，不改门控状态。
  * 日志与统计共用本判据，避免「日志说 submit_backpressure、计数说 gate」的口径分叉。
  *
- * @param cmd 命令（用其 ch/ce/lun 路由到实例）
+ * @param cmd 命令（用其 ch/ce/lun 归属到实例）
  * @return true 门控会拒绝该命令；false 不会被门控拒绝
  */
 BOOL ftl_op_gate_is_blocking(const fc_cmd_s *cmd)
@@ -662,7 +662,7 @@ void ftl_op_lifetime_note_completion(const ftl_ctx_s *ftl, const fc_cmd_s *cmd, 
 /* ── init ── */
 
 /**
- * @brief 初始化 op 分发表、路由表与 request 索引
+ * @brief 初始化 op 分发表、归属表与 request 索引
  *
  * 设备级只调一次；放进逐实例 ftl_init 会抹掉其它实例在飞的登记。
  */
@@ -866,7 +866,7 @@ void ftl_op_drain(void)
 
         // 实例归属按命令自身的 ch/ce/lun 解析（不是"谁在 drain"）：单线程顺序主循环下
         // "实例 A 的 drain 遇到实例 B 的 completion"是必然事件。
-        // 路由表由 main.c 在逐实例 boot 之前设好（见 ssd_ftl_boot_all ①：先
+        // 归属表由 main.c 在逐实例 boot 之前设好（见 ssd_ftl_boot_all ①：先
         // ftl_op_init 清一次、再 route_set），boot 期 full metadata rebuild 会经
         // l2p_read_sync 抽完成表；故此处解析出 NULL 只可能是编程错误。
         ftl_ctx_s *ftl = ftl_op_route_get(cmd->ch, cmd->ce, cmd->lun);

@@ -1826,7 +1826,7 @@ static MunitResult test_block_read_meta(const MunitParameter params[], void *dat
  *
  *  验证点：
  *    ① 擦除页、列 2048 ⇒ 4 字节全 FF（只证明擦除页可读；任意擦除位置都是 FF，
- *       不能据此判列路由）
+ *       不能据此判列归属）
  *    ② 编程后，列 16 ⇒ CW0 的 USER[8]、列 2048 ⇒ CW3 的 USER[456]；
  *       同时读相邻的列 20 / 2052（USER[12] / USER[460]）作负例
  *    每个 4 字节槽填 `0xA5C00000 | (cw << 16) | USER偏移` 的唯一字 ⇒ 期望值能区分

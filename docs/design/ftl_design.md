@@ -219,7 +219,7 @@ FTL 不直接碰 NAND，一律经 FC 接口下发命令，由 FC 保证 CRC + EC
 ```mermaid
 flowchart TB
  subgraph "主机与请求"
-  H1["Host USB MSC / UART CLI"] --> H2["ssd_controller_submit 按实例边界切 run"]
+  H1["Host USB MSC / UART CLI"] --> H2["ssd_controller_submit 按实例边界切子请求"]
   H2 --> H3["host 读 / 写入口 S3-9"]
   H3 --> H4["完成组 group next outstanding"]
   H4 --> H5["host_group_subop_issue S3-9"]
@@ -358,7 +358,7 @@ flowchart TB
 
 **实例模型**：每个实际存在的 die 是一个完整独立的 FTL 实例，各有 L2P 表、元数据分区与块池。主机 LBA 空间按 region 切分到各实例；静态数组维度用 `FTL_DIE_MAX`，运行时实际 die 数用 `DIE_MAX`（扫描结果）。
 
-**运行时拓扑**：主控不假设矩形满配。上电扫描 `(ch,ce)` target，读取 ID/ONFI 参数页并逐 LUN 探测；FTL 给实际存在的 LUN 分配**紧凑 die 号**，维护 `(ch,ce,lun) ↔ die` 双向映射。实例、路由、容量与介质布局版本都按运行时 die 数索引；数组按静态上限分配。die 号用 BYTE，`0xFF` 为无效哨兵；单 die 时与旧布局逐位一致，多 die 时介质版本编入 die 数与拓扑哈希，拓扑变化 ⇒ 版本不符 ⇒ 首启格式化一次。
+**运行时拓扑**：主控不假设矩形满配。上电扫描 `(ch,ce)` target，读取 ID/ONFI 参数页并逐 LUN 探测；FTL 给实际存在的 LUN 分配**紧凑 die 号**，维护 `(ch,ce,lun) ↔ die` 双向映射。实例、归属、容量与介质布局版本都按运行时 die 数索引；数组按静态上限分配。die 号用 BYTE，`0xFF` 为无效哨兵；单 die 时与旧布局逐位一致，多 die 时介质版本编入 die 数与拓扑哈希，拓扑变化 ⇒ 版本不符 ⇒ 首启格式化一次。
 
 **容量口径表（每实例 vs 全局；混了就会算错）**
 
@@ -1211,7 +1211,7 @@ plane 配对由 FTL 内部决定，不暴露 `pages`。
 | `cmd_remaining` | 同一 host 命令在本请求之后还剩的 LBA 数（0 = 命令末尾；只用于 END 落点） |
 | `outstanding` | 已下发、未完成的子操作数 |
 | `stalls` | 连续无进展 drain 轮数（上限 8） |
-| `agg_status` | 粘性错误：任一子操作失败即非 OK |
+| `aggregate_status` | 粘性错误：任一子操作失败即非 OK |
 | `complete_flag` / `status_out` / `on_complete` / `on_complete_ctx` | 完成通知 |
 
 **`pend_req_s`**（32 项）：
@@ -1256,7 +1256,7 @@ host 读入口/write
   ├─ 成功：pending 槽登记 → 提交命令 → outstanding++
   ├─ FTL_AGAIN：保留 next，本轮结束、下轮重试
   └─ 连续 8 轮无进展（stalls 达 FTL_DRAIN_STALL_MAX）：弃未下发子操作、组报 IO_ERROR
- ④ 命令完成 → pend_group_complete_subop_multi：outstanding--、粘 agg_status
+ ④ 命令完成 → pend_group_complete_subop_multi：outstanding--、粘 aggregate_status
  ⑤ next == total && outstanding == 0 → 通知一次
   （写 status_out、置 complete_flag、调 on_complete，最后才释放组）
 ```
@@ -1348,7 +1348,7 @@ page>0」的提交点屏障；成功结算时记 `page0_programmed`（§3.16.5�
 
 ```text
 pend_group_complete_subop_multi(owners, status)
- ├─ 每个贡献组：agg_status 粘错误；outstanding--
+ ├─ 每个贡献组：aggregate_status 粘错误；outstanding--
  └─ 每组：used && next==total && outstanding==0
   ⇒ 写 status_out、置 complete_flag、调 on_complete
   ⇒ 最后才 used=0（回调可能重入 submit 再申请组）
@@ -1403,7 +1403,7 @@ Journal 换块擦除待做（`need_erase`，此时 `phase` 仍是 IDLE）/ Journ
 **不是** NVMe barrier——返回时不保证已产生新的 Checkpoint；掉电后仍靠“上一个 CP + Journal
 回放”恢复。USB 侧 FLUSH 走异步 job（不在 SCSI 回调里自旋），并有 1 s 墙钟上限做
 best-effort 完成，避免主机永远等不到 CSW。TRIM 也改为异步 job
-（`ftl_trim_begin/step`）：Controller 每轮按 run 推进，L2P region 未就绪或 Journal
+（`ftl_trim_begin/step`）：Controller 每轮按子请求推进，L2P region 未就绪或 Journal
 容量不足时返 `FTL_AGAIN`，由下一轮 service 继续。
 
 #### 3.1.11 设计取舍
@@ -1434,12 +1434,12 @@ FTL 的命令是异步的：提交命令返回后，命令在 FC/NAND 里执行�
 |---|---|---|
 | 私有状态 | 完成表 | `command_id` |
 | 服务函数 | 完成回调表 | `request.op` |
-| 归属实例 | 实例路由表 | compact die |
+| 归属实例 | 实例归属表 | compact die |
 
 **关键事实：`completion` 里没有 ch/ce/lun，也不携带 op；派发用到
 `command_id / status`（另有 `desc_id / param` 供数据路径与诊断）。** 实例坐标在
 `fc_cmd_s::config` 里；完成服务函数选择器（op）和私有 ctx 在 FTL request 表里。
-完成派发用 `command_id` 取回命令与 request，再按 `cmd->config.{ch,ce,lun}` 路由、
+完成派发用 `command_id` 取回命令与 request，再按 `cmd->config.{ch,ce,lun}` 归属、
 按 `request.op` 选服务函数。
 命令在完成回调返回前一直有效（由 release 归属保证）。
 
@@ -1454,7 +1454,7 @@ flowchart LR
   LOOKUP["按 ID 取命令"]
   CTX["request 表: command_id → {ctx, op}"]
   CB["完成回调表: request.op → fn"]
-  ROUTE["chcelun_2_die → 实例路由表[die] → ftl"]
+  ROUTE["chcelun_2_die → 实例归属表[die] → ftl"]
   FN["fn(ftl, completion, ctx)"]
  end
 
@@ -1468,11 +1468,11 @@ flowchart LR
  ROUTE --> FN
 ```
 
-**读图要点**：三张表分工：完成表/实例路由/op 回调；cmd_id 直接索引；op 选择服务函数。
+**读图要点**：三张表分工：完成表/实例归属/op 回调；cmd_id 直接索引；op 选择服务函数。
 
 #### 3.2.2 职责与边界
 
-**做**：完成表登记/回收、实例路由、op 完成服务函数分派、同步等待唤醒、派发深度守卫。
+**做**：完成表登记/回收、实例归属、op 完成服务函数分派、同步等待唤醒、派发深度守卫。
 **不做**：不建 FC 命令链（§3.15）、不决定 L2P 映射（§3.5）、不执行各 job 的状态机。
 **上游**：FC 完成队列；**下游**：各模块的完成服务函数（host IO / Journal / L2P / CP / Metadata / BBT / Migrate / RR）。
 
@@ -1481,14 +1481,14 @@ flowchart LR
 | 结构 | 内容 | 生命周期 / 初始化 |
 |---|---|---|
 | `完成表[FC_COMMAND_POOL_DEPTH]` | `command_id → {ctx, op}`，按命令池槽位直接索引；`ctx` 可为 NULL | 完成表初始化清空；每条在飞命令登记，完成时 take 清项 |
-| `实例路由表[FTL_DIE_MAX]` | compact die → `ftl_ctx_s *` | `main.c` 在**逐实例 boot 之前** `ftl_op_route_set`；`NULL` = 未设置 / 稀疏空洞 |
+| `实例归属表[FTL_DIE_MAX]` | compact die → `ftl_ctx_s *` | `main.c` 在**逐实例 boot 之前** `ftl_op_route_set`；`NULL` = 未设置 / 稀疏空洞 |
 | 完成回调表（容量 `FTL_OP_COUNT`） | `request.op → 完成服务函数` | C99 designated initializer；每个非 `FTL_OP_NONE` 槽都必须有实现 |
 
-路由访问器：
+归属访问器：
 
-- 实例路由：完成派发用，按命令自身的物理坐标查；
-- 路由自检：boot 自检，校验实例路由表与拓扑表的 die 往返一致；
-- 全局 region 路由：全局 region → owner 实例。
+- 实例归属：完成派发用，按命令自身的物理坐标查；
+- 归属自检：boot 自检，校验实例归属表与拓扑表的 die 往返一致；
+- 全局 region 归属：全局 region → owner 实例。
 
 `ftl_sync_waiter_s` 是 `FTL_OP_SYNC_WAIT` 的 ctx，由同步原语放在**自己栈上**：
 
@@ -1507,7 +1507,7 @@ typedef struct
  后立即清项再回调；服务函数可以在自己的回调里重新登记/释放表项，不会踩到本项。
 2. **一个 command_id 一条表项。** `command_id` 是 request 表下标 ⇒ 天然唯一；
  登记 request 命中已有 pending 项时覆盖并 `LOGW`（旧项只可能来自未观测完成）。
-3. **按命令自身的 `cmd->config.{ch,ce,lun}` 路由**，不是按“谁在 drain”。
+3. **按命令自身的 `cmd->config.{ch,ce,lun}` 归属**，不是按“谁在 drain”。
  单线程顺序主循环下，实例 A 的 drain 遇到实例 B 的完成是正常事件。
 4. **`request.op` 是服务函数选择器，不是“命令类型”。** 同步命令带 `FTL_OP_SYNC_WAIT`；
  只有改成异步 job 的功能站点才使用自己的功能 op ID。
@@ -1591,7 +1591,7 @@ sequenceDiagram
     participant Q as FC CQ
     participant D as ftl_op_drain
     participant R as 完成表 / request
-    participant S as 实例路由 / 服务函数
+    participant S as 实例归属 / 服务函数
     loop 每条 CQ 完成
         Q->>D: completion
         D->>R: 按 command_id 取命令与表项
@@ -1602,14 +1602,14 @@ sequenceDiagram
             alt op 无回调
                 D->>D: release + LOGE（orphan op）
             else 有回调
-                D->>S: 按 cmd->config.ch/ce/lun 路由
+                D->>S: 按 cmd->config.ch/ce/lun 归属
                 D->>S: fn(ftl, completion, ctx)
             end
         end
     end
 ```
 
-**读图要点**：先摘表项再回调；按命令自身坐标路由；服务函数不自旋。
+**读图要点**：先摘表项再回调；按命令自身坐标归属；服务函数不自旋。
 
 关键点：
 
@@ -1619,9 +1619,9 @@ sequenceDiagram
  `pending == false` = 迟到/孤儿完成（超时已摘项），只 release 命令。
 3. **ctx 语义**：每条在飞命令都有 request（host IO 的 ctx 为 NULL）；要求 ctx 的 op
  在登记 request 登记时由 ASSERT 拒绝 NULL，因此 drain 不做“缺 ctx”分支。
-4. **路由**：实例路由。
- 内部经 `chcelun_2_die` 查 `实例路由表[die]`；稀疏拓扑的空洞返回 NULL。
- 路由表由 `main.c` 在逐实例 boot 之前设好；NULL 属编程错误，具体后果由服务函数决定
+4. **归属**：实例归属。
+ 内部经 `chcelun_2_die` 查 `实例归属表[die]`；稀疏拓扑的空洞返回 NULL。
+ 归属表由 `main.c` 在逐实例 boot 之前设好；NULL 属编程错误，具体后果由服务函数决定
  （部分服务函数与实例无关，只用 ctx）。
 5. **深度计数**：`派发深度++` 包住服务函数（含其内部嵌套派发），
  `ftl_op_is_in_dispatch` 供同步等待器拒绝嵌套泵。深度不会溢出——每层都要消费一条命令。
@@ -1668,7 +1668,7 @@ sequenceDiagram
 |---|---|---|---|
 | request 表项缺失（迟到/孤儿） | `req->pending == false` | `LOGE` + 丢弃，不回调 | drain |
 | op 非法 / `完成回调表[op] == NULL` | `fn == NULL` | `LOGE` + 丢弃 | drain |
-| 路由表项为 NULL | 实例路由返回 NULL | 编程错误；回调按自身约定处理（实例无关回调只用 ctx） | 对应服务函数（与正常完成相同） |
+| 归属表项为 NULL | 实例归属返回 NULL | 编程错误；回调按自身约定处理（实例无关回调只用 ctx） | 对应服务函数（与正常完成相同） |
 | 序列门控拒绝 | 序列门控 | `FTL_AGAIN`，未提交 | 调用者 |
 | request 登记失败（cmd_id 越界） | 登记 request | `FTL_ERROR`，未提交；op/ctx 配对违反是编程错误，debug 由 ASSERT 停机 | 调用者 |
 | FC SQ 满 / 提交失败 | 提交到 FC / `fc_submit_batch` | 回滚 request；`QUEUE_FULL` → `FTL_AGAIN` | 调用者 |
@@ -1682,7 +1682,7 @@ sequenceDiagram
 | `FTL_OP_REQ_TABLE_SIZE` | `FC_COMMAND_POOL_DEPTH` | command_id 是命令池槽位号，直接索引；容量 = 池深，没有“表满” |
 | `ftl_op_req_s` | 8 B | `4 B ctx + 1 B op + 1 B pending + 2 B 对齐`（`-fshort-enums`） |
 | `FTL_OP_COUNT` | 枚举值 | `完成回调表[]` 下标；无 7 位字段限制 |
-| 实例路由表容量 | `FTL_DIE_MAX` | die 号统一 `BYTE`，`FTL_DIE_MAX` 静态断言 ≤ 255 |
+| 实例归属表容量 | `FTL_DIE_MAX` | die 号统一 `BYTE`，`FTL_DIE_MAX` 静态断言 ≤ 255 |
 | 同步自旋预算 | `L2P_SYNC_GUARD_MAX` / 各 job 的 `submit_deadline` | 超过即返回 `FTL_AGAIN` / 中止 job |
 
 #### 3.2.9 设计取舍
@@ -2101,7 +2101,7 @@ flowchart TB
  （起点先跑后台策略步：选档 + token bucket + 提交 must-run/预算 job；随后按
  host 残留 → 后台 job 表序 → L2P flush 执行）。后台 job 使用预留 item，不再每轮分配/释放。
 2. **host 写准入**：`ftl_sched_host_write_is_admitted` 在 CMT dirty ≥ 75% 或 free <
- `FREE_POOL_EMERGENCY` 时拒绝新 host 写；HIL 用 `USB_MSC_SLOT_WAIT_GATE` 暂缓并下轮重试，读不经过
+ `FREE_POOL_EMERGENCY` 时拒绝新 host 写；HIL 用 `USB_MSC_SLOT_WAIT_MUTEX` 暂缓并下轮重试，读不经过
  该判据。host item 上限 32，其中读组保留 4 个槽（写最多 28）。
 3. **L2P load**：demand 与预取分别 8 / 2 个 credit；预取不占 demand 保底。flush 触发的
  “CMT 合并加载”（line 不在、CMT 脏）也走同一 demand 登记与 credit，不允许绕开。
@@ -2504,7 +2504,7 @@ L2P 表按 region 分片，每个 region 是一页（2 KiB）。如果所有 reg
 | `handle` | ~2.2 KiB | 回收/压缩 handle（含 `cp_buf[2048]`） |
 | `ckpt.write_idx` | 2 B | 目录检查点池写点槽位 |
 | `ckpt.cursor_valid` | 1 B | 目录检查点游标是否已定位 |
-| `topo` | 3 B | 元数据所在芯片路由 |
+| `topo` | 3 B | 元数据所在芯片 |
 | `alloc` / `total_writes` | 2 指针 | allocator + total_writes 窄指针（init 绑定；无端口结构体） |
 
 **`md_handle_s` 关键字段**
@@ -2938,7 +2938,7 @@ Journal 追加是小的、顺序的；region 写回可以攒批、后台做。
 
 | 对象 | 字段 | 含义 |
 |---|---|---|
-| `l2p_jrn_s` | `topo` | 目标芯片路由 |
+| `l2p_jrn_s` | `topo` | 目标芯片 |
 | | `alloc` | 坏块查询/标坏走坏块查询 / 标坏（无端口结构体） |
 | | `handle` | `jrn_handle_s`（本模块全部执行状态，见下） |
 | `jrn_handle_s` | `phase` / `need_erase` / `target_*` / `from_*` / `waddr` | 异步刷页 job（IDLE/WRITE/ERASE） |
@@ -4240,7 +4240,7 @@ FTL 只应该表达“读写哪一页/哪些 CW、数据在哪”。FC 层负责
 
 - **做**：CW 子集的描述符链构造、数据拷贝、PBA→PAA 转换、同步/异步页原语、
  同步等待器。
-- **不做**：不实现 NAND 引擎/时序；不决定 FTL 的映射与空间管理；不拥有完成路由
+- **不做**：不实现 NAND 引擎/时序；不决定 FTL 的映射与空间管理；不拥有完成派发
  （§3.2）。
 - **调用者**：FTL 所有需要碰 NAND 的模块（L2P、Journal、CP、Metadata、GC/WL、RR、BBT、PFR）。
 
@@ -4481,7 +4481,7 @@ flowchart TD
  末窗口 lookahead 只查 8 条 LBA 驻留
 ④ 收集：两 plane 同页，且下一对是**同 block 的 page+1** 或**两 plane 都跨到 block+1
  的 page 0**；每窗口上限 FTL_CACHE_READ_MAX_PAIRS
-⑤ 末 pair lookahead：下一 pair 仍在**本实例的键空间**（路由/范围）、region 驻留且物理
+⑤ 末 pair lookahead：下一 pair 仍在**本实例的键空间**（归属/范围）、region 驻留且物理
  连续（同 ④ 的两种形态）⇒ 本窗口 MORE，否则 LAST。**命令边界不在这里**
 ⑥ 建链：START(45) / SEQ(46) / LAST(47)，整批批量提交
 ⑦ 收尾：end_seq（物理断点 / D4 / 命令尾不足一对 / **单段上限 128 pair**）⇒
@@ -5331,7 +5331,7 @@ classDiagram
 | journal 持久性状态 | journal 模块 | 追加/查询 |
 | metadata directory | metadata 模块 | 目录查询/整理状态 |
 | pending / groups | pending 模块 | 组/子操作查询 |
-| 完成派发面 | completion 模块 | 提交/排空/路由查询 |
+| 完成派发面 | completion 模块 | 提交/排空/归属查询 |
 | 各 job FSM | 各模块 | 查询接口 |
 | 调度定时器 | 各模块 | 内部时基 + 查询 |
 | 观测计数 | 各模块 | 查询/日志 |
@@ -5417,7 +5417,7 @@ classDiagram
 | 全局 LBA | 数据通路唯一坐标 |
 | 全局 region | cache 行键、脏位图键 |
 | 局部 region | 映射页在 owner die 的落盘位置 |
-| owner | 路由到实例 |
+| owner | 归属到实例 |
 | 实例 | 独立 L2P / 池 / Journal / CP / MD |
 | 共享 cache | 同 target 下所有 LUN 共用 |
 
@@ -5763,7 +5763,7 @@ classDiagram
 | `ftl_storage_s` | 装配引用 | table_refs* / metadata_dir* / journal* / cp_handle* / migrate* / wbuf* / rr_page_scratch* |
 | `ftl_io_req_s` | 对外请求 | lba / buffer / count / cmd_remaining / 完成通知 |
 | `pend_req_s`（40 B） | pending | owners / op / n_cw / cw_bitmap / lba / new_pba / new_pba1 / cache_gen |
-| `pend_group_s`（48 B） | pending | next / total / outstanding / agg_status |
+| `pend_group_s`（48 B） | pending | next / total / outstanding / aggregate_status |
 | `l2p_cache_s` / `l2p_cache_line_s` / `l2p_owner_s` | L2P cache | 行状态 / entries / clock / 脏位图；owner 回调 {die, metadata_dir, alloc, topo} |
 | `l2p_jrn_s` / `jrn_handle_s` | journal | 页缓冲 / 游标 / sequence / merge_floor / pre_erased_block / 失败观测 / alloc 引用 |
 | `cp_header_s` / `cp_handle_s` | checkpoint | Header / 块元数据快照 / 磨损快照 / phase / 快照位图 / cp_state / `cp_state.last_cp_ms` |
@@ -5800,6 +5800,8 @@ classDiagram
 | **PAA** | NAND 命令层物理地址（芯片内）；**位序与 PBA 不同**，只在 FTL↔FC 边界转换 |
 | **L2P** | LBA → PBA 映射表；全表 4 MiB，存 NAND，SRAM 只缓存少量 region |
 | **region** | L2P 分片：1 页 = 512 条 entry；`region_id = LBA / 512` |
+| **分片 / sharding** | 每个 `(ch,ce,lun)` 一个独立 FTL 实例；主机 LBA 空间按 region 分片到实例 |
+| **归属 / ownership** | 给定 LBA/region 或 `(ch,ce,lun)`，选出所属 FTL 实例 |
 | **IU** | 映射单元；本项目 IU = 1 CW（512 B） |
 | **PBA / PAA / META** | PBA = FTL 地址；PAA = 芯片地址；META = 页内每 CW 头 4 B 记录的本 CW 扇区 LBA |
 
@@ -5846,7 +5848,7 @@ classDiagram
 | **后台策略步** | `ftl_sched` 内的 token bucket 调度：must-run 集 + 预算任务（选档 + 提交） |
 | **must-run** | 每轮无条件执行、不占配额的正确性关键任务 |
 | **op tag** | 完成服务函数选择器；`完成回调表[]` 的下标 |
-| **completion table** | 完成路由表：`command_id → ctx` + `(ch,ce,lun) → 实例` |
+| **completion table** | 完成派发表：`command_id → ctx` + `(ch,ce,lun) → 实例` |
 | **pending / group** | 子操作追踪表 / 一条 host 请求的完成组 |
 | **owners** | 一个 pending 子操作由哪些组贡献的位掩码 |
 | **FTL_AGAIN** | 瞬态资源不足（池空 / 背压 / region 加载中），调用者稍后重试 |

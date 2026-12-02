@@ -49,9 +49,9 @@ typedef struct FTL_BOOT_REPORT_S
 ftl_ctx_s *ftl_instance_get(BYTE die);
 
 /**
- * @brief 校验实例路由与紧凑 die 表的往返一致性
+ * @brief 校验实例归属与紧凑 die 表的往返一致性
  *
- * @return true = 一致；false = 路由/拓扑公式漂移
+ * @return true = 一致；false = 归属/拓扑公式漂移
  */
 BOOL ftl_route_verify(void);
 
@@ -168,9 +168,9 @@ void ftl_boot_print_bad_areas(const ftl_ctx_s *ftl);
 /* ── 控制 / 中止 ── */
 
 /**
- * @brief 撤销实例路由（boot 失败回退 fc_service 时用）
+ * @brief 撤销实例归属（boot 失败回退 fc_service 时用）
  *
- * @note 清空 op 路由表后，ftl_op_route_get 返回 NULL；ftl_instance_get 不依赖该表。
+ * @note 清空 op 归属表后，ftl_op_route_get 返回 NULL；ftl_instance_get 不依赖该表。
  */
 void ftl_route_clear(void);
 
@@ -245,7 +245,7 @@ void ftl_timer_tasks_start(void);
 void ftl_global_init(void);
 
 /**
- * @brief 设备级一次初始化：全局完成表 + 实例路由 + 每 (ch,ce) 共享 L2P cache
+ * @brief 设备级一次初始化：全局完成表 + 实例归属 + 每 (ch,ce) 共享 L2P cache
  *
  * 调用顺序：ftl_topology_build → ftl_global_init → 本函数 → 逐实例 init。
  * 重复调用会被拒绝（debug ASSERT；release 记日志后返回，不重复清 cache）。

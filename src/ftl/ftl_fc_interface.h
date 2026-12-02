@@ -38,7 +38,7 @@
  *      fc_command_release。
  *      写/擦与 ⑧ 共用同一套 prepare 模板；**读**的数据留在 desc 链上（非 prepare 拷贝）
  *      ⇒ 目标缓冲须活到完成、ftl_cmd_read_data 须早于 release；SET_FEATURES 无 PBA
- *      ⇒ ch/ce/lun 只能显式给（完成派发的实例路由键）。
+ *      ⇒ ch/ce/lun 只能显式给（完成派发的实例归属键）。
  *
  * 【命令身份】
  *   ⑨ ftl_cmd_id() — 命令指针 → FC 命令池 ID（读命令对象的 cmd_id，见 fc_interface.h）。
@@ -529,7 +529,7 @@ ftl_status_e ftl_async_read_page_leased(fc_cmd_s **out_cmd, ftl_cmd_lease_s *lea
  * @brief SET_FEATURES（异步）：无地址、无数据链。
  *
  * @note 本仓 Read Recovery **不使用**该入口：0x89 在本器件是保留地址、SLC 也无 retry 表。
- * @note 本命令不绑 PBA（`cmd->paa` 恒 0）；ch/ce/lun 是**完成派发的实例路由键**，
+ * @note 本命令不绑 PBA（`cmd->paa` 恒 0）；ch/ce/lun 是**完成派发的实例归属键**，
  *       必须显式传——留 0 在多实例下会把完成派给实例 [0][0][0]。
  */
 ftl_status_e ftl_async_set_features(fc_cmd_s **out_cmd, BYTE ch, BYTE ce, BYTE lun, BYTE feature_addr, BYTE mode);

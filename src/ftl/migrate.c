@@ -28,7 +28,7 @@
 #include "bst.h"              /* ftl_block_state / ftl_gblock */
 #include "delay.h"            /* delay_time_now_us（job 延迟直方图） */
 #include "fc_interface.h"     /* fc_command_release / fc_command_lookup */
-#include "ftl.h"              /* ftl_ctx_s（仅完成服务的路由断言） */
+#include "ftl.h"              /* ftl_ctx_s（仅完成服务的归属断言） */
 #include "ftl_fc_interface.h" /* ftl_async_read_page / ftl_async_write_page_cw / ftl_async_erase_block */
 #include "ftl_op.h"           /* ftl_op_submit / FTL_OP_GC / FTL_OP_WL */
 #include "ftl_type.h"         /* BG_LEVEL_* */
@@ -345,10 +345,10 @@ static const char *mig_kind_name(mig_kind_e kind)
  * @brief 本 CW 的 META LBA 是否属于本实例且可查 L2P。
  * META 来自介质（H29）：未写过 / 越界 / 不属于本实例的条目一律跳过。
  *
- * @param m   job（取 topo 做实例路由判断）。
+ * @param m   job（取 topo 做实例归属判断）。
  * @param lba META 中解析出的扇区 LBA。
  *
- * @return true  —— 非 FTL_LBA_INVALID、在 L2P 全局范围内且路由到本实例；
+ * @return true  —— 非 FTL_LBA_INVALID、在 L2P 全局范围内且归属到本实例；
  *         false —— 不可用于查 L2P。
  */
 static BOOL mig_lba_is_usable(const mig_handle_s *m, DWORD lba)
@@ -2987,7 +2987,7 @@ void ftl_migrate_op_callback(ftl_ctx_s *ftl, const fc_cmd_status_s *completion, 
     }
 
     // 实例由 ctx 反推（job 就长在实例里）；ftl 形参是 dispatch 解析出来的归属实例，
-    // 二者必须一致——不一致说明派发路由错了。
+    // 二者必须一致——不一致说明派发归属错了。
     ASSERT(ftl->mig_handle == m);
 
     // 孤儿 / 重复完成：job 已收尾或当前没有在飞命令 ⇒ 只释放命令，不改状态。

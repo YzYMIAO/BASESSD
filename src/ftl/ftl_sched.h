@@ -184,7 +184,7 @@ BOOL ftl_sched_l2p_flush_is_pending(const ftl_sched_s *sched);
  * @brief host 写启动许可（读路径不调用）。
  *
  * @note CMT dirty 或 free 水位过高时返回 false，host 写应保持未提交（HIL 的
- *       WAIT_GATE），让 scheduler/GC/metadata 先推进。
+ *       WAIT_MUTEX），让 scheduler/GC/metadata 先推进。
  */
 BOOL ftl_sched_host_write_is_admitted(const ftl_ctx_s *ftl);
 

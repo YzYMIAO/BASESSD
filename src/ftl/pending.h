@@ -154,7 +154,7 @@ typedef struct PENDING_COMPLETION_S
 {
     void                  *buffer;          /* host 基缓冲 */
     volatile BYTE         *complete_flag;   /* 全部子操作完成后置 1 */
-    volatile ssd_status_e *status_out;      /* 全部子操作完成后写入 agg_status */
+    volatile ssd_status_e *status_out;      /* 全部子操作完成后写入 aggregate_status */
     pending_cb_fn_t        on_complete;     /* 全部子操作完成后调用一次 */
     void                  *on_complete_ctx; /* 回调上下文 */
     /* 读页就绪（可选）：读 subop 数据已拷进 buffer 后逐页回调（HIL 流式读用）。 */
@@ -171,11 +171,11 @@ typedef struct PENDING_GROUP_S
     DWORD next;          /* 已下发到的 LBA 偏移 */
     DWORD cmd_remaining; /* 同一 host 命令在本请求之后还剩的 LBA 数 */
 
-    WORD         outstanding; /* 已下发、未完成的子操作数 */
-    BYTE         stalls;      /* 连续无进展 drain 轮数 */
-    BOOL         used;        /* 槽位占用 */
-    pend_op_e    op;          /* PENDING_OP_READ / PENDING_OP_WRITE */
-    ssd_status_e agg_status;  /* 粘性错误 */
+    WORD         outstanding;      /* 已下发、未完成的子操作数 */
+    BYTE         stalls;           /* 连续无进展 drain 轮数 */
+    BOOL         used;             /* 槽位占用 */
+    pend_op_e    op;               /* PENDING_OP_READ / PENDING_OP_WRITE */
+    ssd_status_e aggregate_status; /* 粘性错误 */
 } pend_group_s;
 
 /*
@@ -449,7 +449,7 @@ BOOL pend_group_is_busy(const pend_ctx_s *table, WORD gi);
  * @brief 中止属于同一 ctx 的所有组（best-effort）。
  *
  * @note 置 `next = total` 停止下发；`outstanding == 0` 的组立即完成并通知 ctx，
- *       `agg_status` 置 `SSD_STATUS_TIMEOUT`；不强制丢弃仍在 FC/NAND 里的命令。
+ *       `aggregate_status` 置 `SSD_STATUS_TIMEOUT`；不强制丢弃仍在 FC/NAND 里的命令。
  */
 void pend_group_abort_ctx(pend_ctx_s *table, void *ctx);
 
@@ -463,7 +463,7 @@ void pend_group_drop_subop(pend_ctx_s *table, WORD gi);
  *       （每个组对该窗口至多贡献一次 append ⇒ 递增/递减数恒等）。读路径传单组
  *       位图（1 << gi），走同一条逐组路径。
  */
-void pend_group_subop_finish_multi(pend_ctx_s *table, DWORD owners, ssd_status_e sub_status);
+void pend_group_subop_finish_multi(pend_ctx_s *table, DWORD owners, ssd_status_e sub_op_status);
 
 /**
  * @brief 若组已全部下发且全部完成则发通知并释放槽。

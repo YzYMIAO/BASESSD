@@ -322,7 +322,7 @@ entry_count`，只比页首会 off-by-one）、`jrn_resume_cross_block_erase_fai
 
 - 槽按 `command_id` 查找 / 移除；满返回 NULL，移除后可再分配。
 - 组槽满返回 0，已有组字段不被覆盖；两个子操作 outstanding 2→0 只回调一次并释放槽。
-- 子操作 IO_ERROR 后 `agg_status` 粘滞，后续 OK 不清错。
+- 子操作 IO_ERROR 后 `aggregate_status` 粘滞，后续 OK 不清错。
 - 待入账判别只看 `WRITE_CONFIRM`；普通 used 写槽为 false。超时 `settle` 释放槽并按
   IO_ERROR 结算一次。
 
@@ -332,7 +332,7 @@ entry_count`，只比页首会 off-by-one）、`jrn_resume_cross_block_erase_fai
 | 槽分配 | 满返回 NULL；按 `command_id` 查找 / 移除；移除后可再分配 | `pend_slots` | — |
 | 组槽满 | 返回 0；已有组字段不被覆盖 | `pend_group_exhaustion` | — |
 | 组完成一次 | outstanding 2→0，只回调一次并释放组槽 | `pend_group_complete_once` | — |
-| 错误聚合 | IO_ERROR 后 `agg_status` 粘滞 | `pend_group_failure_aggregation` | — |
+| 错误聚合 | IO_ERROR 后 `aggregate_status` 粘滞 | `pend_group_failure_aggregation` | — |
 | 确认停车超时 | `pend_confirm_is_expired` 到点；`settle` 释放并按 IO_ERROR 结算一次 | `pend_confirm_park_timeout` | 现场根因需板端日志 |
 | 停车判别 | 只看 `WRITE_CONFIRM`；普通 used 写槽 false | `pend_confirm_is_parked` | — |
 | 入口参数 | count=0 / buffer=NULL / LBA 越界 / ftl=NULL 在分配池资源前拒绝 | `host_submit_invalid_args` | — |
@@ -371,19 +371,19 @@ entry_count`，只比页首会 off-by-one）、`jrn_resume_cross_block_erase_fai
 
 - 密度参数只到 8 CW；更大窗口没有生产配置。
 
-### 2.9 `ftl_op` — 请求表、路由、ctx
+### 2.9 `ftl_op` — 请求表、归属、ctx
 
 **设计要点**
 
 - request 表 add / remove 计数必须守恒；旁表容量有限，同 `cmd_id` 覆盖不追加。
-- `(ch, ce, lun)` 与 region 路由必须取回同一实例；用例结束恢复原表。
+- `(ch, ce, lun)` 与 region 归属必须取回同一实例；用例结束恢复原表。
 - route 是跨模块惰性绑定，不是第二套坐标；地址转换只在单一漏斗发生。
 
 | 设计点 | 判据 | 代表用例 | 缺口 |
 |---|---|---|---|
 | request 表 | add / remove 计数守恒 | `op_ctx` | — |
 | 旁表容量 | 容量边界；同 `cmd_id` 覆盖不追加 | `op_ctx_capacity` | — |
-| route | `(ch,ce,lun)` 与 region 路由取回同一实例；结束恢复 | `op_route` | 多 die 组合未覆盖 |
+| route | `(ch,ce,lun)` 与 region 归属取回同一实例；结束恢复 | `op_route` | 多 die 组合未覆盖 |
 | 入口参数 | 非法 host 输入在分配池资源前拒绝 | `host_submit_invalid_args` | — |
 
 **负例 / 守卫**
@@ -394,7 +394,7 @@ entry_count`，只比页首会 off-by-one）、`jrn_resume_cross_block_erase_fai
 
 **缺口**
 
-- 跨 die 路由组合受单 target 板限制（`RISK-CR-02`）。
+- 跨 die 归属组合受单 target 板限制（`RISK-CR-02`）。
 
 ### 2.10 `ftl_sched` — 请求调度与后台触发
 
@@ -579,7 +579,7 @@ media：`alloc_fail_bounded`、`gc_read_fail_bounded`、`gc_write_fail_bounded`�
 
 **缺口**
 
-- USB / HIL 槽状态机、多 run 拆分不在 FTL UT（`ISS-HIL-01` / `ISS-HIL-03`）。
+- USB / HIL 槽状态机、多个子请求拆分不在 FTL UT（`ISS-HIL-01` / `ISS-HIL-03`）。
 - 跨 LUN 生命周期未实现。
 
 ### 2.16 `power_failure_recovery` — 启动恢复与对账
@@ -799,7 +799,7 @@ allocator 用例显式断言（`alloc_free_pool_invariants` 等），**尚未**�
   随机用例可在窗口内重叠（media 用例共享同一介质，不保证全局互不重叠）。
   `preload_region_zero_and_high` 显式写 LBA 0 以测 region 0 预载，不在此窗口内。
 - 运行前必须拔掉 USB 并确认没有 host 在飞请求。⚠ `test` 命令**不**替用例检查
-  host gate 状态，由操作者保证；写/读期间的 host 请求会
+  host mutex 状态，由操作者保证；写/读期间的 host 请求会
   与 UT 抢同一个 FTL/FC 实例。
 - 不恢复 host 数据；结束后打印提示。
 
@@ -810,7 +810,7 @@ allocator 用例显式断言（`alloc_free_pool_invariants` 等），**尚未**�
 1. `ftl_ut_quiesce()`：泵到 FC 池、CQ、`ftl_op_req_count()` 全 0（否则旧 CP 的迟到完成
    撞 `checkpoint.c` 的 `h->waiting != 0`）；
 2. `fc_init()` 后必须 `fc_nand_engine_set_armed(1U)`（`fc_init` 会清派发放行闩锁）；
-3. `ftl_op_init()` + 恢复实例路由表（`ftl_op_route_set`）；
+3. `ftl_op_init()` + 恢复实例归属表（`ftl_op_route_set`）；
 4. 先保存 cache/metadata/journal/CP/migrate/wbuf/rr/table_refs 句柄（`ftl_init` 会
    memset 整个上下文），重建 `ftl_storage_s`，再 `ftl_init` + `l2p_init`；
 5. `pfr_boot_recovery(ftl, &result)`。
@@ -959,7 +959,7 @@ build/test-results/<YYYYMMDD-HHMMSS>_<build>_<target>/
   但不能替代 debug 档的断言覆盖——release 下 `ASSERT` 被裁空，行为差异须按 H14
   另补运行期拒绝。
 - 跨 LUN 条带 / GC / WL（未实现）。
-- HIL/USB 槽状态机、多 run 拆分 / 跨实例部分失败：见 `docs/design/known_open_items.md`
+- HIL/USB 槽状态机、多个子请求拆分 / 跨实例部分失败：见 `docs/design/known_open_items.md`
   ISS-HIL-01 / ISS-HIL-03。
 
 > 每条风险「能不能构造负例、为什么暂时不可构造（K）」的逐条理由见 §7.2 台账；

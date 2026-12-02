@@ -212,7 +212,7 @@ void rr_record_block_ecc(alc_s *alloc, WORD gblock, BYTE ecc_bits)
  */
 
 /**
- * @brief 提交一条页读（READ_RECOVERY 路由）；数据在完成时由 rr_read_handle_callback 拷进
+ * @brief 提交一条页读（READ_RECOVERY 归属）；数据在完成时由 rr_read_handle_callback 拷进
  *        rr->page_scratch——**读**不像写那样在 prepare 阶段搬数据
  *        （见 ftl_async_read_page 的注释）。
  *
@@ -857,7 +857,7 @@ void ftl_read_recovery_op_callback(ftl_ctx_s *ftl, const fc_cmd_status_s *comple
     WORD      cmd_id = completion->cmd_id;
     fc_cmd_s *cmd    = fc_command_lookup(cmd_id);
 
-    // ftl 恒非空（路由表早于逐实例 boot 设好，见 ftl_op.h）；NULL = 编程错误 ⇒
+    // ftl 恒非空（归属表早于逐实例 boot 设好，见 ftl_op.h）；NULL = 编程错误 ⇒
     // ASSERT 而非 if-guard：release 下解引用留现场，比静默吞完成可定位。
 
     rr_handle_s *rr = (rr_handle_s *)ctx;

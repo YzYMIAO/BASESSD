@@ -950,7 +950,7 @@ static void spd_ftl_dump(const ftl_ctx_s *ftl, const char *why)
                              g->total,
                              g->outstanding,
                              g->stalls,
-                             g->agg_status);
+                             g->aggregate_status);
     }
 }
 

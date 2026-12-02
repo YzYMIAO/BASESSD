@@ -1220,7 +1220,7 @@ void ftl_checkpoint_op_callback(ftl_ctx_s *ftl, const fc_cmd_status_s *completio
     fc_cmd_s    *cmd = fc_command_lookup(completion->cmd_id);
 
     // 实例由 ctx 反推；ftl 形参是 dispatch 解析出的归属实例，
-    // 二者必须一致——不一致说明派发路由错了。
+    // 二者必须一致——不一致说明派发归属错了。
     ASSERT(ftl->cp_handle == h);
 
     // 没有在飞命令却收到完成 ⇒ 重复/迟到完成。按当前 phase 再走一遍会误推进

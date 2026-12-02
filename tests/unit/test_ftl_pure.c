@@ -1812,10 +1812,10 @@ static MunitResult test_op_ctx_capacity(const MunitParameter params[], void *dat
     return MUNIT_OK;
 }
 
-/* op_route — 完成路由表的 set/get。
+/* op_route — 完成派发表的 set/get。
  *
- * 覆盖：(ch,ce,lun) 路由与 region 路由都取回同一实例；测试结束恢复原表。
- * 判据：路由错一条，完成会派发到错误实例（L2P/journal 记账串实例）。
+ * 覆盖：(ch,ce,lun) 归属与 region 归属都取回同一实例；测试结束恢复原表。
+ * 判据：归属错一条，完成会派发到错误实例（L2P/journal 记账串实例）。
  * 备注：恢复原表是必须的——completion 表是全局的。纯 RAM。 */
 
 static MunitResult test_op_route(const MunitParameter params[], void *data)
@@ -1961,7 +1961,7 @@ static MunitResult test_wbuf_density(const MunitParameter params[], void *data)
 
 /* pend_group_failure_aggregation — 组内子操作失败的状态聚合。
  *
- * 覆盖：第一个子操作 IO_ERROR 后 agg_status 立即粘滞；第二个子操作 OK 不能清零；
+ * 覆盖：第一个子操作 IO_ERROR 后 aggregate_status 立即粘滞；第二个子操作 OK 不能清零；
  *       组只完成一次，status_out/complete_flag 反映失败。
  * 判据：把部分失败报成成功会让 host 认为写入已持久化。纯 RAM。 */
 
@@ -1996,7 +1996,7 @@ static MunitResult test_group_failure_aggregation(const MunitParameter params[],
 
     /* 第一个子操作失败：聚合状态立即粘滞，但组尚未完成。 */
     pend_group_subop_finish_multi(&table, ftl_group_bit(gi), SSD_STATUS_IO_ERROR);
-    munit_assert_int(g->agg_status, ==, SSD_STATUS_IO_ERROR);
+    munit_assert_int(g->aggregate_status, ==, SSD_STATUS_IO_ERROR);
     munit_assert_uint32(s_group_done, ==, 0U);
 
     /* 第二个成功也不能把错误清掉；组只完成一次。 */
@@ -2006,7 +2006,7 @@ static MunitResult test_group_failure_aggregation(const MunitParameter params[],
     munit_assert_int(status, ==, SSD_STATUS_IO_ERROR);
     munit_assert_uint16(pend_group_count(&table), ==, 0U);
 
-    ftl_ut_trace_detail("group failure: sub1=IO_ERROR -> agg=%d; sub2=OK -> agg=%d; done=%lu flag=%hu status=%d groups=%hu", SSD_STATUS_IO_ERROR, g->agg_status, s_group_done, flag, status, pend_group_count(&table));
+    ftl_ut_trace_detail("group failure: sub1=IO_ERROR -> agg=%d; sub2=OK -> agg=%d; done=%lu flag=%hu status=%d groups=%hu", SSD_STATUS_IO_ERROR, g->aggregate_status, s_group_done, flag, status, pend_group_count(&table));
     ftl_ut_trace_summary("group: IO_ERROR sticky across OK subop; done once, status=IO_ERROR");
 
     return MUNIT_OK;
@@ -2269,7 +2269,7 @@ static MunitResult test_wbuf_drop_reset_owners(const MunitParameter params[], vo
  *
  * 覆盖：只覆盖 plane1 的位图（pba[0] 故意不初始化）建链后，命令 ch/ce/lun/paa
  *       必须来自 pba[1]；两 plane 位图时来自 pba[0]。
- * 判据：基址取 pba[0] / 0 会把命令路由到错误 die、row（wbuf flush 表现为
+ * 判据：基址取 pba[0] / 0 会把命令归属到错误 die、row（wbuf flush 表现为
  *       host 写 io_error）；buffer 全部随命令归还，账目回基线。纯 RAM，不提交。 */
 
 static MunitResult test_wbuf_flush_binds_base(const MunitParameter params[], void *data)

@@ -66,7 +66,7 @@ typedef struct FTL_STATISTICS_S
 
 typedef struct FTL_CONTEXT_S
 {
-    ftl_topo_s   topo;    /* 本 FTL 绑定的 NAND 芯片路由 */
+    ftl_topo_s   topo;    /* 本 FTL 绑定的 NAND 芯片 */
     l2p_cache_s *cache;   /* 共享：按 (ch,ce) 由 l2p_cache_workspace_get() 取 */
     pend_ctx_s   pending; /* pending / group 两张表 */
     wb_handle_s *wbuf;    /* 页打包写缓冲（装配挂载） */

@@ -195,7 +195,7 @@ typedef struct JOURNAL_HANDLE_S
 
 typedef struct L2P_JOURNAL_S
 {
-    ftl_topo_s topo; /* 目标 NAND 芯片路由 */
+    ftl_topo_s topo; /* 目标 NAND 芯片 */
 
     /* 坏块查询/标坏只走 allocator 的 owner API（持续擦除失败 → 标坏）。
      * journal 不直接读写 allocator 的 BST/BBT 内部字段。 */

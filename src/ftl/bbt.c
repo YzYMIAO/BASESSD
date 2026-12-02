@@ -60,7 +60,7 @@
 
 #define BBT_MAP_LINE_MAX (PLANE_NUM * (BBT_MAP_GROUP_W + 3U) + 1U)
 
-// 探针/定位/写点共用的池 + 路由。
+// 探针/定位/写点共用的池 + 归属。
 typedef struct BBT_PROBE_CONTEXT_S
 {
     ftl_topo_s topo;
@@ -130,7 +130,7 @@ ftl_status_e bbt_spare_refill(alc_s *alloc, BYTE plane)
  * full 与廉价探针等价（record 只有一页）。镜像池：任一 plane 的副本
  * header 有效且 sequence 非 0 即命中。
  *
- * @param ctx          探针上下文（`bbt_probe_ctx_s *`：池 + 路由）
+ * @param ctx          探针上下文（`bbt_probe_ctx_s *`：池 + 归属）
  * @param record_idx   池内槽下标
  * @param full         是否完整探测（本 record 只有一页，忽略）
  * @param out_sequence 输出：命中 record 的 sequence
@@ -606,10 +606,10 @@ static BOOL bbt_ring_block_mark_bad(alc_s *alloc)
 /* ── ctx ── */
 
 /**
- * @brief 装配本实例的池 + 路由（探针/定位/写点都要这一对，四处共用）
+ * @brief 装配本实例的池 + 归属（探针/定位/写点都要这一对，四处共用）
  *
- * @param alloc Allocator 上下文（取实例路由与候选池）
- * @param ctx   输出：池轮转描述 + 拓扑路由
+ * @param alloc Allocator 上下文（取实例归属与候选池）
+ * @param ctx   输出：池轮转描述 + 拓扑归属
  */
 static void bbt_ctx_init(const alc_s *alloc, bbt_probe_ctx_s *ctx)
 {
@@ -626,7 +626,7 @@ static void bbt_ctx_init(const alc_s *alloc, bbt_probe_ctx_s *ctx)
  *
  * @return FTL_OK    已提交（waiting = 1）；
  *         FTL_AGAIN 瞬态背压（池空；waiting 保持 0）；
- *         FTL_ERROR 建链 / 路由永久失败（waiting 保持 0；由 bbt_write_kick 标坏并重建）。
+ *         FTL_ERROR 建链 / 归属永久失败（waiting 保持 0；由 bbt_write_kick 标坏并重建）。
  *
  * @note record 内容在**提交时**从 BST 重建（不是起步时快照）——换块擦的等待
  * 期间新标坏的块会被一并记进本条 record，是严格的信息超集。
@@ -677,7 +677,7 @@ static ftl_status_e bbt_write_submit(alc_s *alloc)
     if (submit_st != FTL_OK)
     {
         fc_command_release(cmd->cmd_id);
-        return submit_st; /* FTL_AGAIN 背压 / FTL_ERROR 路由 / 编程错误 */
+        return submit_st; /* FTL_AGAIN 背压 / FTL_ERROR 归属 / 编程错误 */
     }
 
     alloc->bbt.handle.phase   = BBT_JOB_WRITE;
@@ -690,7 +690,7 @@ static ftl_status_e bbt_write_submit(alc_s *alloc)
  *
  * FTL_AGAIN（命令 / desc / buffer / SQ 池空）⇒ 停在 BBT_JOB_WRITE / waiting=0，
  * 下轮 bbt_handle 重试（write_idx 未动，同一槽重写）。
- * FTL_ERROR（建链 / 路由永久失败）⇒ 标坏当前 ring 块并回 IDLE：dirty 保留，
+ * FTL_ERROR（建链 / 归属永久失败）⇒ 标坏当前 ring 块并回 IDLE：dirty 保留，
  * 下一轮 md_pool_service 重建候选池后在新块重写（与擦完成失败路径同口径）。
  *
  * @param alloc 分配器
@@ -915,7 +915,7 @@ ftl_status_e bbt_format_erase(alc_s *alloc)
  *
  * 池内轮转扫描；命中后恢复本实例的 sequence 与写游标。找不到时保持 0/无效。
  *
- * @param alloc    Allocator 上下文（池路由与游标写回）
+ * @param alloc    Allocator 上下文（池归属与游标写回）
  * @param bad_map  输出：bitmap
  * @param sequence 输出：最新 sequence
  * @return FTL_OK；FTL_ERROR 无有效 BBT

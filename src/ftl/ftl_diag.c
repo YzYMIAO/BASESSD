@@ -206,7 +206,7 @@ static SSD_CODE_FAST void contract_check_handles(const ftl_ctx_s *ftl)
 }
 
 /**
- * @brief 校验 topology 副本与实例路由一致（各模块 init 时都拷了一份）。
+ * @brief 校验 topology 副本与实例归属一致（各模块 init 时都拷了一份）。
  *
  * @param ftl 已初始化的实例（只读）
  */
@@ -219,7 +219,7 @@ static SSD_CODE_FAST void contract_check_topology(const ftl_ctx_s *ftl)
 
     ASSERT((ftl->alloc.ch == topo->ch) && (ftl->alloc.ce == topo->ce) && (ftl->alloc.lun == topo->lun) && (ftl->cache->ch == topo->ch) && (ftl->cache->ce == topo->ce));
 
-    // 各模块在 init 时拷贝 topology；副本必须与实例路由一致。
+    // 各模块在 init 时拷贝 topology；副本必须与实例归属一致。
     ASSERT((ftl->metadata_dir->topo.ch == topo->ch) && (ftl->metadata_dir->topo.ce == topo->ce) && (ftl->metadata_dir->topo.lun == topo->lun) && (ftl->journal->topo.ch == topo->ch) && (ftl->journal->topo.ce == topo->ce) && (ftl->journal->topo.lun == topo->lun));
 
     ASSERT((ftl->cp_handle->topo.ch == topo->ch) && (ftl->cp_handle->topo.ce == topo->ce) && (ftl->cp_handle->topo.lun == topo->lun) && (ftl->mig_handle->topo.ch == topo->ch) && (ftl->mig_handle->topo.ce == topo->ce) && (ftl->mig_handle->topo.lun == topo->lun) && (ftl->read_recovery_handle.topo.ch == topo->ch) && (ftl->read_recovery_handle.topo.ce == topo->ce) && (ftl->read_recovery_handle.topo.lun == topo->lun));
@@ -446,7 +446,7 @@ BOOL ftl_debug_dump(const char *module)
                      g->total,
                      g->outstanding,
                      g->stalls,
-                     g->agg_status);
+                     g->aggregate_status);
             }
         }
         if (flt.all || flt.seq)

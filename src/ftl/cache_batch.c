@@ -431,7 +431,7 @@ static DWORD cache_read_collect(const cache_read_req_s *req, DWORD pba[FTL_CACHE
         }
         else if (lba_routes_to(next_base, req->ftl->topo) == false)
         {
-            *run_ended = true; /* 下一段路由到别的实例：本序列到此为止 */
+            *run_ended = true; /* 下一段归属到别的实例：本序列到此为止 */
         }
         else if (cache_read_pair_is_resident(req->ftl, next_base) == false)
         {

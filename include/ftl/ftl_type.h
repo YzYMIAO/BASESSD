@@ -71,10 +71,10 @@ typedef enum BG_LEVEL_E
 /*
  * ftl_topo_s — FTL 拓扑描述
  *
- * 描述本 FTL 实例管理的芯片路由。
+ * 描述本 FTL 实例绑定的 NAND 目标坐标。
  *   ch/ce/lun — 本 FTL 绑定的 NAND 芯片。
  *               元数据（Journal/BBT/Checkpoint/目录检查点）存放在此芯片。
- *               用户数据由 allocator 基于此拓扑做负载均衡路由。
+ *               用户数据由 allocator 基于此拓扑做负载均衡分布。
  *
  * ftl_init 内部初始化，不暴露给 controller 层。
  * 各子模块在初始化时接收一份副本。
