@@ -134,6 +134,42 @@ BOOL wl_ec_spread_get(const alc_s *alloc, DWORD total_writes, DWORD *out_max_fre
     return true;
 }
 
+/* ── global die selection ── */
+
+BYTE wl_pick_die_global(DWORD total_writes)
+{
+    BYTE  best        = FTL_DIE_INVALID;
+    DWORD best_spread = 0U;
+
+    for (BYTE die = 0U; die < DIE_MAX; die++)
+    {
+        const alc_s *alloc = alc_workspace_get(die);
+
+        if (wl_trigger_is_due(alloc, total_writes) == false)
+        {
+            continue;
+        }
+
+        DWORD max_free = 0U;
+        DWORD min_used = 0U;
+
+        if (wl_ec_spread_get(alloc, total_writes, &max_free, &min_used) == false)
+        {
+            continue;
+        }
+
+        const DWORD spread = (max_free > min_used) ? (max_free - min_used) : 0U;
+
+        if (spread > best_spread)
+        {
+            best_spread = spread;
+            best        = die;
+        }
+    }
+
+    return best;
+}
+
 /* ── trigger ── */
 
 // 判据唯一：与 wl_ec_spread_get 同一漏斗。搬移不改变擦除计数，差值不足必须

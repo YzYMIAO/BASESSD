@@ -104,7 +104,7 @@ void ftl_ut_result(const char *format, ...)
 
 ftl_ctx_s *ftl_ut_live(void)
 {
-    ftl_ctx_s *ftl = g_ctrl.ftl[0];
+    ftl_ctx_s *ftl = ftl_ctx_get(0);
 
     munit_assert_not_null(ftl);
     return ftl;
@@ -123,6 +123,65 @@ void ftl_ut_topology_init(void)
     munit_assert_true(ftl_topology_build(g_nand_targets));
     munit_assert_uint32(DIE_MAX, >, 0U);
     s_topology_ready = 1;
+}
+
+void ftl_ut_pump(void)
+{
+    /* 与生产主循环 ssd_runtime_pump 同序：timer 节拍 → 全局 NAND/完成泵 →
+     * 逐 LUN 后端 service → 全局派发。
+     * ⚠ 全局派发模式（开机 ftl_timer_tasks_start 置位）下 ftl_service 内部不再调
+     * ftl_sched_dispatch；少最后一步时 sched bg / CP 设备步 / 设备级 L2P flush item
+     * 都不会推进，flush 只能超时、CP 停在 CP_FLUSH_REGIONS。 */
+    timer_scheduler_poll();
+    ftl_service_pump();
+
+    for (BYTE die = 0U; die < DIE_MAX; die++)
+    {
+        ftl_service(ftl_ctx_get(die));
+    }
+
+    ftl_service_dispatch_all();
+}
+
+BOOL ftl_ut_settle_io(DWORD timeout_ms)
+{
+    ftl_ctx_s  *ftl = ftl_ut_live();
+    const DWORD t0  = platform_now_ms();
+
+    for (;;)
+    {
+        ftl_ut_pump();
+
+        /* “flush 之后”的真实判据：host FLUSH 是 best-effort，可能带着未落盘的
+         * CMT / 待入账写确认返回；需要确定性状态的用例必须等到这些计数归零。 */
+        const BOOL settled = (ftl->cache->stats.cmt_dirty == 0U) && (l2p_flush_owner_idle(ftl->cache, ftl->die) != false) && (pend_find_op(ftl->dev->pending, PENDING_OP_WRITE_CONFIRM, NULL) == false) && (ftl->dev->cache_stream.seq.write.count == 0U) && (ftl->dev->cache_stream.seq.write_inflight == 0U) && (wb_is_idle(ftl->wbuf) != false) && (jrn_is_idle(ftl->journal) != false) && (ftl->cache->inflight.load == 0U) && (ftl->cache->inflight.flush == 0U);
+
+        if (settled != false)
+        {
+            return true;
+        }
+        if ((platform_now_ms() - t0) > timeout_ms)
+        {
+            return false;
+        }
+    }
+}
+
+BOOL ftl_ut_wait_mig_idle(DWORD timeout_ms)
+{
+    ftl_ctx_s  *ftl = ftl_ut_live();
+    const DWORD t0  = platform_now_ms();
+
+    while (mig_is_busy(ftl->mig_handle) != false)
+    {
+        ftl_ut_pump();
+
+        if ((platform_now_ms() - t0) > timeout_ms)
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 /* ══════════════════════════════════════════════════════════════════════
@@ -273,7 +332,7 @@ void ftl_ut_quiesce(ftl_ctx_s *ftl)
     const DWORD t0           = platform_now_ms();
     DWORD       flush_starts = 0U;
 
-    ftl->flags.bg_suspend = 1U;
+    ftl->dev->flags.bg_suspend = 1U;
 
     for (;;)
     {
@@ -300,13 +359,13 @@ void ftl_ut_quiesce(ftl_ctx_s *ftl)
         // bg_suspend 只阻止**新**后台任务；本轮的 dispatch 要执行已登记的 flush item
         // （CP 现在只登记 item，不再直接 kick）。dispatch 同时会跑后台策略；临时把
         // credit 清零，保证 quiesce 期间不提交预算任务（must-run 在静止态是幂等空操作）。
-        const DWORD credits_saved = ftl->sched.bg.credits;
+        const DWORD credits_saved = ftl->sched->bg.credits;
 
-        ftl->sched.bg.credits = 0U;
-        ftl->flags.bg_suspend = 0U;
+        ftl->sched->bg.credits     = 0U;
+        ftl->dev->flags.bg_suspend = 0U;
         ftl_sched_dispatch(ftl);
-        ftl->flags.bg_suspend = 1U;
-        ftl->sched.bg.credits = credits_saved;
+        ftl->dev->flags.bg_suspend = 1U;
+        ftl->sched->bg.credits     = credits_saved;
 
         ftl_service_pump();
 
@@ -339,8 +398,8 @@ void ftl_ut_quiesce(ftl_ctx_s *ftl)
         memset(&rs, 0, sizeof(rs));
         fc_resource_stats_get(&rs);
 
-        const BOOL jobs_idle = (ftl->cp_handle->active == 0) && (ftl->mig_handle->job.active == 0) && md_handle_is_idle(ftl->metadata_dir) && jrn_is_idle(ftl->journal) && wb_is_idle(ftl->wbuf) && (ftl->cache_stream.seq.write.count == 0U) && (ftl->cache_stream.seq.write_inflight == 0U) && (ftl->cache->inflight.load == 0U) && (ftl->cache->inflight.flush == 0U) && (ftl->cache->stats.cmt_dirty == 0U) && (ftl->flush.active == false) && (ftl->sched.items != NULL) &&
-                               (ftl->sched.host_items == 0U) && (ftl->sched.flush_items == 0U) && (ftl->sched.prefetch_items == 0U) && (ftl->sched.credit[FTL_WORK_CLASS_L2P_LOAD] == 0U) && (ftl->sched.credit[FTL_WORK_CLASS_L2P_FLUSH] == 0U);
+        const BOOL jobs_idle = (ftl->cp_handle->active == 0) && (ftl->mig_handle->job.active == 0) && md_handle_is_idle(ftl->metadata_dir) && jrn_is_idle(ftl->journal) && wb_is_idle(ftl->wbuf) && (ftl->dev->cache_stream.seq.write.count == 0U) && (ftl->dev->cache_stream.seq.write_inflight == 0U) && (ftl->cache->inflight.load == 0U) && (ftl->cache->inflight.flush == 0U) && (ftl->cache->stats.cmt_dirty == 0U) && (ftl->flush.active == false) && (ftl->sched->items != NULL) &&
+                               (ftl->sched->host_items == 0U) && (ftl->sched->flush_items == 0U) && (ftl->sched->prefetch_items == 0U) && (ftl->sched->credit[FTL_WORK_CLASS_L2P_LOAD] == 0U) && (ftl->sched->credit[FTL_WORK_CLASS_L2P_FLUSH] == 0U);
 
         if ((rs.sq_used == 0U) && (rs.hsq_used == 0U) && (rs.cq_used == 0U) && (rs.command_used == 0U) && (rs.descriptor_used == 0U) && (rs.buffer_used == 0U) && (ftl_op_req_count() == 0U) && jobs_idle)
         {
@@ -384,12 +443,26 @@ ftl_status_e ftl_ut_try_reboot_from_media(pfr_boot_result_s *out)
 
     ftl_ut_quiesce(ftl);
 
+    /* 模拟 POR：设备级瞬态状态随断电清零。生产启动由 ftl_global_init 整体 memset
+     * g_ftl_dev；本函数只重跑逐 LUN 后端的 ftl_init（不清设备级字段）。漏掉这一步，
+     * quiesce / format 留下的 bg_suspend=1 会跨「重启」存活，媒体套件就在后台永久
+     * 挂起的状态下跑：首次 L2P 写回拿不到 metadata 槽（日志区要先由 metadata job
+     * 擦出空闲块），flush 只能超时，CP 也随之停在 CP_FLUSH_REGIONS。
+     * cp_barrier / epoch 字段不清：barrier 跨复位单调是 epoch 设计的前提，共识值由
+     * boot 从介质重算。 */
+    memset(&ftl->dev->flags, 0, sizeof(ftl->dev->flags));
+    memset(&ftl->dev->cache_stream, 0, sizeof(ftl->dev->cache_stream));
+    ftl->dev->cache_stream.read.last_end  = FTL_LBA_INVALID;
+    ftl->dev->cache_stream.write.last_end = FTL_LBA_INVALID;
+    ftl->dev->l2p_flush_due               = 0U;
+
     ftl_ut_trace_detail("reboot: quiesced (req=%hu cp_waiting=%d cp_phase=%d)", ftl_op_req_count(), ftl->cp_handle->waiting, ftl->cp_handle->phase);
 
     /* 模拟 POR：FC 池/CQ 与派发旁表都回到开机状态，杜绝旧命令的迟到完成。 */
     fc_init();
     fc_nand_engine_set_armed(1U); /* fc_init 会复位置位；与 FC UT 的 test_setup 同做法 */
     ftl_op_init();
+    pend_init(&g_ftl_pending);
 
     static struct FTL_CONTEXT_S *s_route[FTL_DIE_MAX];
 
@@ -398,6 +471,7 @@ ftl_status_e ftl_ut_try_reboot_from_media(pfr_boot_result_s *out)
     ftl_op_route_set(s_route);
 
     const ftl_topo_s       topo  = ftl->topo;
+    const BYTE             die   = ftl->die;
     l2p_cache_s           *cache = ftl->cache;
     const ftl_table_refs_s refs  = ftl->table_refs;
     md_dir_cache_s        *md    = ftl->metadata_dir;
@@ -421,7 +495,7 @@ ftl_status_e ftl_ut_try_reboot_from_media(pfr_boot_result_s *out)
     st.wbuf            = wb;
     st.rr_page_scratch = rr;
 
-    munit_assert_int(ftl_init(ftl, topo, cache, &st), ==, FTL_OK);
+    munit_assert_int(ftl_init(ftl, die, topo, cache, &st), ==, FTL_OK);
     l2p_init(cache, topo.ch, topo.ce, owner_fn, owner_ctx);
 
     ftl_ut_trace_detail("reboot: ftl_init ok (cp_waiting=%d cp_phase=%d)", ftl->cp_handle->waiting, ftl->cp_handle->phase);
@@ -472,28 +546,23 @@ void ftl_ut_media_format(void)
     memset(&status, 0, sizeof(status));
     trigger.kind = WBUF_TRIGGER_RESET;
 
-    ftl->flags.bg_suspend = 1U;
+    ftl->dev->flags.bg_suspend = 1U;
     SSD_DISCARD(wb_handle(ftl->wbuf, &trigger, &status));
 
     munit_assert_int(pfr_media_format(ftl, 0), ==, FTL_OK);
 
     ftl_ut_reboot_from_media();
 
-    ftl_ut_trace_summary("media: formatted, free=%hu op=%hu", ftl->alloc.free_count, ftl->alloc.op_count[0]);
+    ftl_ut_trace_summary("media: formatted, free=%hu op=%hu", ftl->alloc->free_count, ftl->alloc->op_count[0]);
 }
 
 static BOOL ftl_ut_io_wait(DWORD timeout_ms)
 {
-    ftl_ctx_s  *ftl = ftl_ut_live();
-    const DWORD t0  = platform_now_ms();
+    const DWORD t0 = platform_now_ms();
 
     while (s_io_done == 0U)
     {
-        /* 与生产主循环一致：timer 表补 sched bg credit，CP/Journal/L2P 后台
-         * 任务才能推进。漏掉它时长时间的写序列会因 credit 耗尽而停摆。 */
-        timer_scheduler_poll();
-        ftl_service_pump();
-        ftl_service(ftl);
+        ftl_ut_pump();
 
         if ((platform_now_ms() - t0) > timeout_ms)
         {
@@ -517,19 +586,18 @@ static void ftl_ut_trace_io_fail(const char *op, DWORD lba, DWORD count, int sub
                         waited,
                         s_io_done,
                         s_io_status,
-                        f->flags.deferred_error,
-                        f->alloc.free_count,
+                        f->dev->flags.deferred_error,
+                        f->alloc->free_count,
                         jrn_sequence_get(f->journal),
                         jrn_persisted_seq(f->journal),
-                        f->cache_stream.seq.write.count,
-                        f->cache_stream.seq.write_inflight,
+                        f->dev->cache_stream.seq.write.count,
+                        f->dev->cache_stream.seq.write_inflight,
                         f->cache->inflight.flush,
                         f->cache->inflight.load);
 }
 
 BOOL ftl_ut_host_write(DWORD lba, DWORD count, const void *buffer)
 {
-    ftl_ctx_s   *ftl = ftl_ut_live();
     ftl_io_req_s req;
 
     memset(&req, 0, sizeof(req));
@@ -542,7 +610,7 @@ BOOL ftl_ut_host_write(DWORD lba, DWORD count, const void *buffer)
     req.complete_flag = &s_io_done;
     req.status_out    = &s_io_status;
 
-    const ftl_status_e submit = ftl_submit_write(ftl, &req);
+    const ftl_status_e submit = ftl_submit_write(&req);
 
     if (submit != FTL_OK)
     {
@@ -561,7 +629,6 @@ BOOL ftl_ut_host_write(DWORD lba, DWORD count, const void *buffer)
 
 BOOL ftl_ut_host_read(DWORD lba, DWORD count, void *buffer)
 {
-    ftl_ctx_s   *ftl = ftl_ut_live();
     ftl_io_req_s req;
 
     memset(&req, 0, sizeof(req));
@@ -574,7 +641,7 @@ BOOL ftl_ut_host_read(DWORD lba, DWORD count, void *buffer)
     req.complete_flag = &s_io_done;
     req.status_out    = &s_io_status;
 
-    const ftl_status_e submit = ftl_submit_read(ftl, &req);
+    const ftl_status_e submit = ftl_submit_read(&req);
 
     if (submit != FTL_OK)
     {
@@ -600,14 +667,21 @@ BOOL ftl_ut_flush(void)
 
     while (!ftl_flush_step(ftl))
     {
-        timer_scheduler_poll();
-        ftl_service_pump();
-        ftl_service(ftl);
+        ftl_ut_pump();
 
         if ((platform_now_ms() - t0) > FTL_UT_IO_TIMEOUT_MS)
         {
             return 0;
         }
+    }
+
+    /* host FLUSH 是 best-effort：journal 写失败或无进展超时时，step 仍返回 true，
+     * 但映射可能还没写回（条目已在 Journal，掉电可回放）。这里只把现场打出来；
+     * 需要「映射已落盘」的用例必须自己等 cmt_dirty == 0 或强制一次 CP，不能只看
+     * 本函数的返回值。 */
+    if (l2p_flush_owner_idle(ftl->cache, ftl->die) == false)
+    {
+        ftl_ut_trace_detail("flush: best-effort complete, owner still dirty (cmt=%lu inflight=%hhu load=%hhu)", ftl->cache->stats.cmt_dirty, ftl->cache->inflight.flush, ftl->cache->inflight.load);
     }
     return 1;
 }
@@ -635,9 +709,7 @@ BOOL ftl_ut_trim(DWORD lba, DWORD count)
             return 0;
         }
 
-        timer_scheduler_poll();
-        ftl_service_pump();
-        ftl_service(ftl);
+        ftl_ut_pump();
 
         if ((platform_now_ms() - t0) > FTL_UT_IO_TIMEOUT_MS)
         {
@@ -684,13 +756,13 @@ void *ftl_ut_pure_setup(const MunitParameter params[], void *data)
 
     ftl_ctx_s *ftl = ftl_ut_live();
 
-    s_pure_bg_saved = ftl->flags.bg_suspend;
+    s_pure_bg_saved = ftl->dev->flags.bg_suspend;
 
     /* 与 negative/pure 同口径：先排空在飞 job 并落定 boot 遗留的到期 CP；
      * 随后整个用例期间冻结后台——pure 用例不应被调度器按当时水位自行起的
      * CP/压缩/reclaim 干扰，否则结果取决于上一条命令/上次上电留下的状态。 */
     ftl_ut_settle_background(ftl);
-    ftl->flags.bg_suspend = true;
+    ftl->dev->flags.bg_suspend = true;
 
     ftl_ut_ram_init();
     ftl_ut_pure_l2p_lines_clear(ftl);
@@ -704,7 +776,7 @@ void ftl_ut_pure_teardown(void *fixture)
 
     ftl_ctx_s *ftl = ftl_ut_live();
 
-    ftl->flags.bg_suspend = s_pure_bg_saved;
+    ftl->dev->flags.bg_suspend = s_pure_bg_saved;
     ftl_ut_assert_clean(ftl);
 }
 
@@ -724,8 +796,8 @@ void ftl_ut_assert_clean(ftl_ctx_s *ftl)
     munit_assert_not_null(ftl->mig_handle);
     munit_assert_not_null(ftl->wbuf);
 
-    munit_assert_uint16(pend_slot_count(&ftl->pending), ==, 0U);
-    munit_assert_uint16(pend_group_count(&ftl->pending), ==, 0U);
+    munit_assert_uint16(pend_slot_count(ftl->dev->pending), ==, 0U);
+    munit_assert_uint16(pend_group_count(ftl->dev->pending), ==, 0U);
 
     /* ctx 残留 = 有能力登记却没被派发的命令留在队列里。这里把「谁卡住」一并打出来
      * （只读快照；munit_errorf 会带出这行），否则只有一句 count!=0 无法定位。 */
@@ -776,14 +848,14 @@ void ftl_ut_assert_clean(ftl_ctx_s *ftl)
     munit_assert_uint32(ftl->cache->inflight.load, ==, 0U);
     munit_assert_uint32(ftl->cache->inflight.flush, ==, 0U);
     /* scheduler 账本同样必须归零：item 泄漏/credit 未还是静默容量流失。 */
-    munit_assert_uint32(ftl->sched.host_items, ==, 0U);
-    munit_assert_uint32(ftl->sched.flush_items, ==, 0U);
-    munit_assert_uint32(ftl->sched.prefetch_items, ==, 0U);
-    munit_assert_uint32(ftl->sched.credit[FTL_WORK_CLASS_L2P_LOAD], ==, 0U);
-    munit_assert_uint32(ftl->sched.credit[FTL_WORK_CLASS_L2P_FLUSH], ==, 0U);
+    munit_assert_uint32(ftl->sched->host_items, ==, 0U);
+    munit_assert_uint32(ftl->sched->flush_items, ==, 0U);
+    munit_assert_uint32(ftl->sched->prefetch_items, ==, 0U);
+    munit_assert_uint32(ftl->sched->credit[FTL_WORK_CLASS_L2P_LOAD], ==, 0U);
+    munit_assert_uint32(ftl->sched->credit[FTL_WORK_CLASS_L2P_FLUSH], ==, 0U);
     /* 写序列的页表 / 在飞成员 / dirty CMT 是跨用例污染的主要来源：teardown 必须
      * 证明它们已排空，否则下一用例可能读到旧页或被序列门控拒绝。 */
-    munit_assert_uint32(ftl->cache_stream.seq.write.count, ==, 0U);
-    munit_assert_uint32(ftl->cache_stream.seq.write_inflight, ==, 0U);
+    munit_assert_uint32(ftl->dev->cache_stream.seq.write.count, ==, 0U);
+    munit_assert_uint32(ftl->dev->cache_stream.seq.write_inflight, ==, 0U);
     munit_assert_uint32(ftl->cache->stats.cmt_dirty, ==, 0U);
 }

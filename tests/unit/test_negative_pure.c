@@ -50,7 +50,7 @@ static void *neg_pure_setup(const MunitParameter params[], void *data)
 
     ftl_ctx_s *ftl = ftl_ut_live();
 
-    s_neg_pure_bg_saved = ftl->flags.bg_suspend;
+    s_neg_pure_bg_saved = ftl->dev->flags.bg_suspend;
 
     /* pure 用例复用的是 live 实例的 cache/journal/metadata_dir；先排空上一条
      * media 用例可能留下的后台 job，再清掉 reclaim/compact 触发位，
@@ -66,7 +66,7 @@ static void *neg_pure_setup(const MunitParameter params[], void *data)
      * （log 区 free、journal 增量）起 CP/压缩/reclaim，结果取决于上一条命令/
      * 上一次上电留下的状态 —— 这正是单测通过、全量随机失败的根因。
      * 需要后台的用例自己直接调 md_handle/cp_handle 等模块入口，不经调度器。 */
-    ftl->flags.bg_suspend = true;
+    ftl->dev->flags.bg_suspend = true;
     md_reclaim_reset(ftl->metadata_dir);
     md_handle_reset(ftl->metadata_dir);
 
@@ -82,7 +82,7 @@ static void neg_pure_teardown(void *fixture)
 
     fi_reset();
     fi_wrap_reset();
-    ftl_ut_live()->flags.bg_suspend = s_neg_pure_bg_saved;
+    ftl_ut_live()->dev->flags.bg_suspend = s_neg_pure_bg_saved;
     ftl_ut_assert_clean(ftl_ut_live());
 }
 
@@ -226,7 +226,7 @@ static MunitResult test_pend_table_guard(const MunitParameter params[], void *da
 #if !defined(NDEBUG)
     return MUNIT_SKIP;
 #else
-    pend_ctx_s *table = &ftl_ut_live()->pending;
+    pend_ctx_s *table = ftl_ut_live()->dev->pending;
 
     ftl_ut_trace_begin();
 
@@ -659,7 +659,7 @@ static MunitResult test_read_column_fail_seam(const MunitParameter params[], voi
     SSD_DISCARD(params);
     SSD_DISCARD(data);
 
-    const DWORD pba = pba_make(0U, 0U, 0U, 0U, 0U, 0U, 0U);
+    const DWORD pba = pba_make(0U, 0U, 0U, 0U, 0U);
     BYTE        out[4];
     const DWORD hits0 = fi_hits(FI_READ_COLUMN_FAIL);
 
@@ -734,7 +734,7 @@ static MunitResult test_sync_timeout_late_completion(const MunitParameter params
     SSD_DISCARD(data);
 
     ftl_ctx_s  *ftl = ftl_ut_live();
-    const DWORD pba = pba_make(0U, 0U, 0U, 0U, 0U, 0U, 0U);
+    const DWORD pba = pba_make(0U, 0U, 0U, 0U, 0U);
     BYTE        buf[FTL_IU_BYTES];
 
     fc_resource_stats_s before;
@@ -762,10 +762,10 @@ static MunitResult test_sync_timeout_late_completion(const MunitParameter params
     /* 本轮泵会给后台发 credit，可能在接近结束时起 metadata 检查点/reclaim；
      * 判据要证的是「迟到完成释放了那条读命令」，不是「后台永远不干活」。
      * 先让后台稳定到空闲再比池基线：真正没被释放的命令不会因 quiesce 消失。 */
-    const BOOL saved_suspend = ftl->flags.bg_suspend;
+    const BOOL saved_suspend = ftl->dev->flags.bg_suspend;
 
     ftl_ut_quiesce(ftl);
-    ftl->flags.bg_suspend = saved_suspend;
+    ftl->dev->flags.bg_suspend = saved_suspend;
 
     fc_resource_stats_s after;
 
@@ -792,8 +792,8 @@ static MunitResult test_cache_pad_early_exit_releases(const MunitParameter param
 
     fc_resource_stats_get(&before);
 
-    ftl->cache_stream.seq.kind    = FTL_CACHE_SEQ_NONE;
-    ftl->cache_stream.seq.closing = false;
+    ftl->dev->cache_stream.seq.kind    = FTL_CACHE_SEQ_NONE;
+    ftl->dev->cache_stream.seq.closing = false;
 
     fc_cmd_s *cmd = fc_command_alloc();
 
@@ -926,7 +926,7 @@ static MunitResult test_l2p_cmt_dirty_double_release(const MunitParameter params
 #else
     l2p_cache_s *cache = ftl_ut_live()->cache;
     const DWORD  lba   = 0U;
-    const BYTE   die   = lba_2_die(lba);
+    const BYTE   die   = l2p_region_owner_die(lba_to_global_region(lba)); /* CMT dirty 按 region owner */
 
     cache->cmt_dirty_owner[die] = 1U;
     cache->stats.cmt_dirty      = 1U;
@@ -1026,7 +1026,7 @@ static MunitResult test_bg_busy_cfg_single_source(const MunitParameter params[],
     SSD_DISCARD(data);
 
     ftl_ctx_s  *ftl = ftl_ut_live();
-    pend_ctx_s *t   = &ftl->pending;
+    pend_ctx_s *t   = ftl->dev->pending;
     BYTE        gi  = 0U;
 
     munit_assert_true(pend_group_alloc(t, &gi));
@@ -1034,10 +1034,10 @@ static MunitResult test_bg_busy_cfg_single_source(const MunitParameter params[],
     /* 只验证选档 + cfg 发布；不跑任务表，避免这里启一个搬移 job 污染 teardown。 */
     ftl_sched_bg_test_publish(ftl);
 
-    munit_assert_int(ftl->sched.bg.level, ==, BG_LEVEL_BUSY);
-    munit_assert_not_null(ftl->sched.bg.cfg);
-    munit_assert_uint32(ftl->sched.bg.cfg->grant_units, ==, 1U);
-    munit_assert_uint32(ftl->sched.bg.cfg->task_mask, !=, 0U);
+    munit_assert_int(ftl->sched->bg.level, ==, BG_LEVEL_BUSY);
+    munit_assert_not_null(ftl->sched->bg.cfg);
+    munit_assert_uint32(ftl->sched->bg.cfg->grant_units, ==, 1U);
+    munit_assert_uint32(ftl->sched->bg.cfg->task_mask, !=, 0U);
 
     memset(&t->groups[gi], 0, sizeof(t->groups[gi]));
 
@@ -1097,7 +1097,7 @@ static MunitResult test_l2p_fail_page_undo_precise(const MunitParameter params[]
     const DWORD  region = lba_to_global_region(0U);
     const DWORD  lba_a  = (region * L2P_ENTRIES_PER_REGION);
     const DWORD  lba_b  = lba_a + FTL_LBA_PER_PAIR;
-    const BYTE   die    = lba_2_die(lba_a);
+    const BYTE   die    = l2p_region_owner_die(lba_to_global_region(lba_a)); /* CMT dirty 按 region owner */
 
     l2p_cmt_entry_s *a = &cache->cmt[0][0];
     l2p_cmt_entry_s *b = &cache->cmt[0][1];
@@ -1245,8 +1245,8 @@ static MunitResult test_md_victim_skips_reserved(const MunitParameter params[], 
     munit_assert_uint16(md_test_compact_victim_find(d, a), ==, g2);
 
     /* 给 g2 挂一个在飞快照：选择必须退回 g1。 */
-    d->slot_resv[0] = ftl_gblock_plane(g2) == 0U ? pba_make(0U, 0U, 0U, ftl_gblock_block(g2), 0U, 0U, 0U)
-                                                 : pba_make(0U, 0U, 0U, ftl_gblock_block(g2), 1U, 0U, 0U);
+    d->slot_resv[0] = ftl_gblock_plane(g2) == 0U ? pba_make(0U, ftl_gblock_block(g2), 0U, 0U, 0U)
+                                                 : pba_make(0U, ftl_gblock_block(g2), 1U, 0U, 0U);
     munit_assert_uint16(md_test_compact_victim_find(d, a), ==, g1);
 
     memset(d->slot_resv, 0xFF, sizeof(d->slot_resv));
@@ -1381,7 +1381,7 @@ static MunitResult test_cache_release_sees_inflight(const MunitParameter params[
     SSD_DISCARD(data);
 
     ftl_ctx_s       *ftl = ftl_ut_live();
-    ftl_cache_seq_s *seq = &ftl->cache_stream.seq;
+    ftl_cache_seq_s *seq = &ftl->dev->cache_stream.seq;
 
     const BYTE kind0 = (BYTE)seq->kind;
     const BYTE gen0  = seq->gen;
@@ -1411,7 +1411,7 @@ static MunitResult test_cache_pad_skips_proven(const MunitParameter params[], vo
     SSD_DISCARD(data);
 
     ftl_ctx_s       *ftl = ftl_ut_live();
-    ftl_cache_seq_s *seq = &ftl->cache_stream.seq;
+    ftl_cache_seq_s *seq = &ftl->dev->cache_stream.seq;
 
     const BYTE kind0    = (BYTE)seq->kind;
     const BOOL closing0 = seq->closing;
@@ -1422,7 +1422,7 @@ static MunitResult test_cache_pad_skips_proven(const MunitParameter params[], vo
     seq->write.count          = 1U;
     seq->write.head           = 0U;
     seq->write.page[0].proven = true;
-    seq->pad_pba[0]           = pba_make(0U, 0U, 0U, 1U, 0U, 1U, 0U); /* page1，避开 page0 屏障 */
+    seq->pad_pba[0]           = pba_make(0U, 1U, 0U, 1U, 0U); /* page1，避开 page0 屏障 */
 
     fc_cmd_s       *cmd = fc_command_alloc();
     fc_cmd_status_s st;
@@ -1452,7 +1452,7 @@ static MunitResult test_l2p_thrash_does_not_gate_flush(const MunitParameter para
     SSD_DISCARD(data);
 
     l2p_cache_s *cache = ftl_ut_live()->cache;
-    const BYTE   die   = 0U;
+    const BYTE   die   = ftl_ut_live()->die;
 
     const BOOL  enabled0  = cache->cmt_enabled;
     const DWORD owner0    = cache->cmt_dirty_owner[die];
@@ -1563,8 +1563,8 @@ static MunitResult test_rr_gate_ignores_hosted_read(const MunitParameter params[
     SSD_DISCARD(data);
 
     ftl_ctx_s       *ftl   = ftl_ut_live();
-    ftl_cache_seq_s *seq   = &ftl->cache_stream.seq;
-    pend_ctx_s      *table = &ftl->pending;
+    ftl_cache_seq_s *seq   = &ftl->dev->cache_stream.seq;
+    pend_ctx_s      *table = ftl->dev->pending;
     BYTE             gi    = 0U;
 
     munit_assert_true(pend_group_alloc(table, &gi));
@@ -1604,7 +1604,7 @@ static MunitResult test_cache_pad_no_free_aborts(const MunitParameter params[], 
     SSD_DISCARD(data);
 
     ftl_ctx_s       *ftl = ftl_ut_live();
-    ftl_cache_seq_s *seq = &ftl->cache_stream.seq;
+    ftl_cache_seq_s *seq = &ftl->dev->cache_stream.seq;
 
     const BYTE kind0   = (BYTE)seq->kind;
     const BYTE gen0    = seq->gen;
@@ -1669,7 +1669,7 @@ static MunitResult test_mirror_oversize_guard(const MunitParameter params[], voi
     memset(dummy, 0xA5, sizeof(dummy));
 
     fc_cmd_s   *cmd = NULL;
-    const DWORD pba = pba_make(0U, 0U, 0U, 0U, 0U, 0U, 0U);
+    const DWORD pba = pba_make(0U, 0U, 0U, 0U, 0U);
 
     munit_assert_int(ftl_async_write_page_mirror(&cmd, pba, dummy, PAGE_MAIN_SIZE + 1U, FTL_PAGE_CFG_META()), ==, FTL_ERROR);
     munit_assert_ptr_null(cmd);

@@ -74,6 +74,16 @@ BOOL wl_ec_spread_get(const alc_s *alloc, DWORD total_writes, DWORD *out_max_fre
 BOOL wl_trigger_is_due(const alc_s *alloc, DWORD total_writes);
 
 /**
+ * @brief 全局选择本轮执行静态 WL 的 die（EC spread 最大者）。
+ *
+ * @param total_writes 设备累计编程次数（启动门 / 判定共用）
+ * @return 选中的 die；无 die 满足 WL 触发（或 spread 相同）时返回 FTL_DIE_INVALID。
+ *
+ * @note 只选 die；victim 仍由该 die 的 `wl_select_victim` 在 closed list 内选。
+ */
+BYTE wl_pick_die_global(DWORD total_writes);
+
+/**
  * @brief 选择 WL victim Super Block。
  *
  * @note 与 GC 相反：选平均擦除次数最少（最冷）且有效 CW ≥ 70% 的 Closed SB

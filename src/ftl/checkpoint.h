@@ -128,7 +128,7 @@ typedef enum CP_MEDIA_STATUS_E
     CP_MEDIA_IO_ERROR,         /* 有介质内容但 CP 读不通 / 头损坏 */
 } cp_media_status_e;
 
-/* ── Checkpoint 池游标/序号（per-instance，归 handle）──
+/* ── Checkpoint 池游标/序号（per-die 后端，归 handle）──
  *
  * 开机由 cp_pool_find_latest 恢复。不能做成 file-scope static：多实例会共享同一份
  * 游标/序号，各自往同一个池槽写、sequence 互相踩。
@@ -205,6 +205,7 @@ typedef struct CP_HANDLE_S
     /* ① job 起点快照（必须先于任何 flush）。 */
     DWORD region_bitmap[L2P_LOCAL_DIRTY_WORDS];
     DWORD journal_seq;
+    DWORD barrier_wal; /* 本 CP 的全局 barrier 序号（Header 落盘） */
 #if SSD_STATS_ENABLE
     DWORD start_us;    /* 本 job 启动时刻（µs，延迟直方图） */
     BOOL  start_timed; /* true = start_us 有效 */
@@ -221,13 +222,13 @@ typedef struct CP_HANDLE_S
     md_dir_cache_s *metadata_dir;
     alc_s          *alloc;
     ftl_topo_s      topo;
+    BYTE            die; /* 紧凑 die 号（与 backend 同一归属） */
 
     cp_state_s cp_state;
 
     /* 心跳与限流（跨 job 保留） */
     log_heartbeat_s hb;
     log_ratelimit_s rl_abort;
-    log_ratelimit_s rl_done;
 } cp_handle_s;
 
 /* ── Header 格式：**恰好一页主区**（2048 B）──
@@ -243,6 +244,7 @@ typedef struct CP_HEADER_S
     DWORD           region_count;                                     /* 非零 bitmap word 数（无消费方，仅信息量）*/
     DWORD           region_bitmap[64];                                /* 2048 bit，哪些 region 在 checkpoint 中 */
     DWORD           journal_sequence;                                 /* 截断到此 sequence 之前的 journal */
+    DWORD           barrier_wal;                                      /* 全局 CP barrier（所有 die 共识） */
     DWORD           layout_version;                                   /* FTL_MEDIA_LAYOUT_VERSION（版本不符 ⇒ 该记录作废）*/
     DWORD           block_word_count;                                 /* 块元数据 word 数（= FTL_BLOCK_TOTAL；0 = 无快照）*/
     DWORD           block_word_bytes;                                 /* 每 word 字节数（2；0 = 无快照）*/
@@ -254,8 +256,18 @@ typedef struct CP_HEADER_S
     DWORD           wear_page_crc[FTL_CHECKPOINT_WEAR_PAGES];         /* 每页磨损快照的 CRC32 */
     DWORD           record_pages;                                     /* 1 + block_page_count + wear_page_count */
     lifetime_disk_s lifetime;                                         /* 终身计数块（自描述 magic/version/crc32）*/
-    BYTE            padding[2048 - 94 * 4 - sizeof(lifetime_disk_s)]; /* 补齐到一页主区 */
+    BYTE            padding[2048 - 95 * 4 - sizeof(lifetime_disk_s)]; /* 补齐到一页主区 */
 } cp_header_s;
+
+/* cp_init 的窄上下文（一次性绑定）。 */
+typedef struct CP_BIND_S
+{
+    BYTE            die;          /* 紧凑 die 号（stats / lifetime 分组） */
+    l2p_cache_s    *cache;        /* L2P cache（本 die 的 owner cache） */
+    l2p_jrn_s      *journal;      /* Journal */
+    md_dir_cache_s *metadata_dir; /* Directory */
+    alc_s          *alloc;        /* allocator（拓扑来源） */
+} cp_bind_s;
 
 /* cp_handle 的位图是**本 die 的局部**尺寸；共享 cache 的脏位图是全局尺寸，二者
  * 不再同尺寸。这里钉死本地位图 = L2P_REGIONS_PER_INSTANCE bit。 */
@@ -351,6 +363,15 @@ void cp_bind_sched(cp_handle_s *h, ftl_sched_s *sched);
 ftl_status_e cp_pool_find_latest(cp_handle_s *h, cp_header_s *cp, WORD *out_record_idx);
 
 /**
+ * @brief 找「全局 barrier ≤ limit 的最新一条」CP 记录（只读，不动写游标）。
+ *
+ * @param out_record_idx 可 NULL；未命中不写
+ * @param out_barrier    可 NULL；未命中不写
+ * @return true = 找到；false = 池内无满足条件的有效记录
+ */
+BOOL cp_pool_find_barrier_le(cp_handle_s *h, DWORD limit, cp_header_s *cp, WORD *out_record_idx, DWORD *out_barrier);
+
+/**
  * @brief 开机格式化判据：区分「空片 / 版本不符 / 读失败」。
  *
  * @note 只做只读探测，不格式化；避免把一次瞬时读错误变成整片擦除。
@@ -401,7 +422,7 @@ void cp_wear_page_build(const alc_s *alloc, WORD page_index, BYTE page[PAGE_MAIN
 /* ── 入口 ── */
 
 /** @brief 复位 checkpoint handle 并绑定窄上下文（拓扑取 alloc 的 ch/ce/lun）。 */
-void cp_init(cp_handle_s *h, l2p_cache_s *cache, l2p_jrn_s *journal, md_dir_cache_s *metadata_dir, alc_s *alloc);
+void cp_init(cp_handle_s *h, const cp_bind_s *bind);
 
 /**
  * @brief 推进 Checkpoint（typed handle；提交即返回）。
@@ -410,5 +431,21 @@ void cp_init(cp_handle_s *h, l2p_cache_s *cache, l2p_jrn_s *journal, md_dir_cach
  *       已在跑则续跑下一步——任何档位都要调。
  */
 void cp_handle(cp_handle_s *h, const cp_trigger_s *trigger);
+
+/**
+ * @brief 全局 CP epoch 是否要求本 die 强制启动 CP。
+ *
+ * @param ftl 实例
+ * @return true = epoch 进行中且本 die 尚未参与
+ */
+BOOL ftl_cp_epoch_force(const ftl_ctx_s *ftl);
+
+/**
+ * @brief 设备级 CP 两阶段推进（main 每轮调用一次）。
+ *
+ * @note 所有 die 到达 Header 写之前才置 commit（commit gate 在 cp_job_step）；
+ *       所有 die 的 CP 结束后关闭 epoch。
+ */
+void ftl_cp_device_step(void);
 
 #endif /* FTL_CHECKPOINT_H */

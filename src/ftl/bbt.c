@@ -10,7 +10,7 @@
  *   · 单一数据源：内存坏块 = BST block.state 的 BAD 位；NAND 持久化用紧凑 bad_map；
  *   · 两条持久化路径刻意并存：`bbt_store` 同步（开机/格式化，superloop 未建、无人 drain CQ），
  *     `bbt_handle` 异步（后台攒批）；两者 record 格式与游标推进规则逐字相同；
- *   · 池游标 / 序号 per-instance（收在 alc_s.bbt）；
+ *   · 池游标 / 序号 per-die 后端（收在 alc_s.bbt）；
  *   · 提交失败收敛：AGAIN 续跑，ERROR 标坏 ring 块并重建候选池。
  *
  * 与其他模块：
@@ -32,7 +32,7 @@
 #include <stdio.h>
 #include <string.h>
 
-// BBT 内部状态：**per-instance**，落在 alc_s.bbt（bbt_state_s）。
+// BBT 内部状态：**per-die 后端**，落在 alc_s.bbt（bbt_state_s）。
 // 多实例（多 LUN）下每实例一份游标/序号，互不覆盖。
 //
 // 坏块状态存于 bst_block_s.state（Block State Table 单数据源；该字段是互斥枚举，
@@ -210,7 +210,7 @@ static BOOL bbt_probe_block_bad(alc_s *alloc, BYTE plane, WORD block, BOOL do_er
 {
     // page / cw 恒 0：擦除不看它们；列地址由 ftl_sync_read_column 显式给，
     // 不依赖 PBA 的 cw 字段。LUN 必须取本分配器实例的坐标（多 LUN 下不能写 0）。
-    DWORD addr = pba_make(alloc->ch, alloc->ce, alloc->lun, block, plane, 0U, 0U);
+    DWORD addr = pba_make(alloc->die, block, plane, 0U, 0U);
 
     // ① 出厂标记（擦除前读，擦除会永久毁掉它）。读失败 ⇒ 坏块。
     BYTE mark[4];
@@ -257,7 +257,7 @@ BOOL bbt_medium_has_ftl_data(alc_s *alloc)
                 continue; /* 该 plane 的这个块号不是固定元数据（可能是用户数据） */
             }
 
-            const DWORD addr  = pba_make(alloc->ch, alloc->ce, alloc->lun, block, plane, 0U, 0U);
+            const DWORD addr  = pba_make(alloc->die, block, plane, 0U, 0U);
             BOOL        blank = false;
 
             if ((ftl_page_blank_check(addr, &blank) == FTL_OK) && (blank == false))
@@ -289,7 +289,7 @@ BOOL bbt_medium_has_ftl_data(alc_s *alloc)
             {
                 for (WORD block = start; block < BLOCKS_PER_PLANE; block = (block + step))
                 {
-                    const DWORD addr = pba_make(alloc->ch, alloc->ce, alloc->lun, block, plane, 0U, 0U);
+                    const DWORD addr = pba_make(alloc->die, block, plane, 0U, 0U);
 
                     // 判空走解码路径（ECC 是否成码字 + 整条 CW 的 1 比特占比），
                     // 不是「RAW 读数 FF」：RAW 读跳过 ECC，也看不到 META/parity。
@@ -882,7 +882,7 @@ ftl_status_e bbt_format_erase(alc_s *alloc)
             }
 
             const WORD  gblock = ftl_gblock(plane, block);
-            const DWORD addr   = pba_make(alloc->ch, alloc->ce, alloc->lun, block, plane, 0U, 0U);
+            const DWORD addr   = pba_make(alloc->die, block, plane, 0U, 0U);
 
             if (ftl_sync_erase_block(addr) == FTL_OK)
             {

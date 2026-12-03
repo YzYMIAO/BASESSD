@@ -2,17 +2,17 @@
  * ftl.c — FTL 组合根（初始化装配 / 服务主循环 / 序列守卫 / 对外门面）
  *
  * 职责：
- *   · 启动装配：全局 once 复位 → 设备级完成表/实例归属/L2P cache → 逐实例
+ *   · 启动装配：全局 once 复位 → 设备级完成表/LUN 后端归属/L2P cache → 逐 LUN 后端
  *     workspace 绑定与模块 init；
- *   · 服务主循环：ftl_service_pump（全局 NAND 泵 + 完成泵）与 ftl_service（逐实例写确认 /
+ *   · 服务主循环：ftl_service_pump（全局 NAND 泵 + 完成泵）与 ftl_service（逐 LUN 后端写确认 /
  *     host 补发 / 序列守卫 / wbuf 空闲 flush / 后台调度）；
  *   · cache 序列生命周期守卫（排空 / 空闲超时 / 让出 / 关闭）与紧凑 die 表。
  *
  * 关键机制：
  *   · 初始化顺序是承重的：BBT BAD 集 → 元数据候选池 → Journal/Directory/CP workspace 绑定；
  *     全部 NOLOAD 数组在绑定前显式 memset；
- *   · once 守卫（设备 / 每实例 / timer）防止重复初始化静默清表；
- *   · 多实例：泵每轮一次（全局），ftl_service 必须逐实例调用；序列门控只在 owner 组
+ *   · once 守卫（设备 / 每 LUN 后端 / timer）防止重复初始化静默清表；
+ *   · 多 LUN 后端：泵每轮一次（全局），ftl_service 必须逐 LUN 后端调用；序列门控只在 owner 组
  *     在飞子操作归零时放开 LUN，超时兜底放锁并留日志。
  *
  * 与其他模块：
@@ -57,12 +57,14 @@
 #define FTL_CACHE_SEQ_DRAIN_STALL_MS (1000U)
 
 /* 文件级变量 */
-// FTL 每 I/O 热数据（实例描述符）：定义与内存域（DTCM）都归本模块。
+// FTL 每 die 上下文数组（唯一 die 维度）：定义与内存域（DTCM）都归本模块。
 // CPU-only：NAND/FC 的 DMA buffer 不在这里，DMA1/2 也访问不到 DTCM。
-// `.dtcm_data` 是 NOLOAD ⇒ ftl_init 对每个实例显式 memset。
+// `.dtcm_data` 是 NOLOAD ⇒ ftl_init 对每个 LUN 后端显式 memset。
 // 其余 workspace 由各自拥有的模块定义（wbuf/journal/allocator/...），
 // 本文件只经 workspace_get() 取引用装配。
-ftl_ctx_s g_ftl[FTL_DIE_MAX] DTCM_DATA;
+ftl_ctx_s                g_ftl_ctx[FTL_DIE_MAX] DTCM_DATA;
+ftl_dev_s g_ftl_dev      DTCM_DATA;
+pend_ctx_s g_ftl_pending DTCM_DATA;
 
 // 公共 boot 入口的 once 守卫：重复初始化会清掉共享 cache / 重复注册 timer，
 // 现象是静默停摆。本仓无运行期 re-init；若将来增加，必须同时复位这些守卫。
@@ -71,14 +73,9 @@ static BOOL s_device_prepared;
 
 static BOOL s_timers_started;
 
-static BOOL s_instance_initialized[FTL_DIE_MAX];
+static BOOL s_ftl_ctx_initialized[FTL_DIE_MAX];
 
 static DWORD s_bbt_last_ms; /* BBT 起新 job 的节拍时间戳（NOLOAD，同需复位） */
-
-// 日志限流：同一类异常在短时间内重复出现时按间隔打一行；
-// 时钟缺失时由 log_rate_due 按条数兜底。统一使用 log.h / timer.h 的
-// log_ratelimit_s，本文件只保留一套限流类型（C9）。
-static log_ratelimit_s s_seq_drain_stall_log; /* 序列 draining 兜底放锁（5 s） */
 
 // 紧凑 die 表（扫描结果的 FTL 调度坐标）：板级 target 扫描只给出存在的 (ch,ce) target
 // 与 logical_units；这里给实际存在的 LUN 分配紧凑 die 号，并填两张逆映射表。
@@ -95,17 +92,16 @@ ftl_topo_s g_die_table[FTL_DIE_MAX];
  *
  * 只置 flag，不跑业务；真正执行在 ftl_service 的固定位置。
  *
- * @param ftl     实例
+ * @param ftl     后端
  * @param bbt_due true = BBT 起新 job 的节拍到
  */
 static void ftl_periodic_tick(ftl_ctx_s *ftl, BOOL bbt_due)
 {
-    ftl_sched_bg_refill(&ftl->sched);
-    ftl->l2p_flush_due = 1U;
+    ftl->dev->l2p_flush_due = 1U;
 
     if (bbt_due != false)
     {
-        ftl->alloc.bbt.flush_due = 1U;
+        ftl->alloc->bbt.flush_due = 1U;
     }
 }
 
@@ -130,9 +126,12 @@ static void ftl_bg_tick_task(void *context, DWORD now_ms)
         s_bbt_last_ms = now;
     }
 
+    // scheduler 是设备一份：token bucket 每拍只补一次，不能按 die 重复补。
+    ftl_sched_bg_refill(ftl_sched_get());
+
     for (BYTE die = 0U; die < DIE_MAX; die++)
     {
-        ftl_periodic_tick(&g_ftl[die], bbt_due);
+        ftl_periodic_tick(&g_ftl_ctx[die], bbt_due);
     }
 }
 
@@ -142,7 +141,7 @@ static void ftl_bg_tick_task(void *context, DWORD now_ms)
  * @brief 序列守卫：两件事 —— ① `draining` 的排空判定；② chunk 边界序列等下一 chunk 的
  *        空闲超时。
  *
- * @param ftl 实例。
+ * @param ftl 后端。
  *
  * @note ① `draining`：所有者组的在飞子操作归零 ⇒ 清 `draining` 放开 LUN；超过
  *       FTL_CACHE_SEQ_DRAIN_STALL_MS 也强制清（命令卡死时不能把 LUN 永久锁死）。
@@ -151,80 +150,81 @@ static void ftl_bg_tick_task(void *context, DWORD now_ms)
  *       END 收尾，不丢提前回执页）；读序列直接释放（不发 LAST）。
  *       两者时钟缺失（now_ms == 0）时都不计时。
  */
-static void SSD_CODE_FAST ftl_cache_seq_idle_check(ftl_ctx_s *ftl)
+static void SSD_CODE_FAST ftl_cache_seq_idle_check(void)
 {
+    ftl_ctx_s *ftl = ftl_ctx_get(0U);
     // 排空守卫：窗口已提交、命令仍在飞 ⇒ 门控继续关着，直到所有者组的在飞子操作
     // 归零（或 1 s 兜底：命令卡死时不能把 LUN 永久锁死；放锁时留 WRN 现场）。
     // 与 ftl_cache_seq_release 同口径：RR 托管的读子操作已脱钩，不算序列在飞。
-    if (ftl->cache_stream.seq.draining == true)
+    if (ftl->dev->cache_stream.seq.draining == true)
     {
-        const WORD gi        = ftl->cache_stream.seq.owner_gi;
-        const BOOL in_flight = (gi < FTL_GROUP_MAX) && (ftl->pending.groups[gi].used == true) &&
-                               (pend_group_has_op(&ftl->pending, gi, PENDING_OP_READ) == true);
+        const WORD gi        = ftl->dev->cache_stream.seq.owner_gi;
+        const BOOL in_flight = (gi < FTL_GROUP_MAX) && (ftl->dev->pending->groups[gi].used == true) &&
+                               (pend_group_has_op(ftl->dev->pending, gi, PENDING_OP_READ) == true);
 
         if (in_flight == false)
         {
-            ftl->cache_stream.seq.draining = false;
-            ftl->cache_stream.seq.idle_ms  = 0U;
+            ftl->dev->cache_stream.seq.draining = false;
+            ftl->dev->cache_stream.seq.idle_ms  = 0U;
             return;
         }
 
         const DWORD now_ms = platform_now_ms();
 
-        if ((now_ms == 0U) || (ftl->cache_stream.seq.idle_ms == 0U))
+        if ((now_ms == 0U) || (ftl->dev->cache_stream.seq.idle_ms == 0U))
         {
             if (now_ms != 0U)
             {
-                ftl->cache_stream.seq.idle_ms = now_ms;
+                ftl->dev->cache_stream.seq.idle_ms = now_ms;
             }
             return;
         }
 
-        if ((now_ms - ftl->cache_stream.seq.idle_ms) > FTL_CACHE_SEQ_DRAIN_STALL_MS)
+        if ((now_ms - ftl->dev->cache_stream.seq.idle_ms) > FTL_CACHE_SEQ_DRAIN_STALL_MS)
         {
-            // 兜底放锁是异常路径（命令 1s 没排空）：必须留现场，否则真卡死时无记录。
-            LOGW_RL(&s_seq_drain_stall_log, LOG_TAG_FTL "seq drain force-clear gi=%hu outstanding=%hu age=%lums (LUN gate reopened)", gi, ftl->pending.groups[gi].outstanding, now_ms - ftl->cache_stream.seq.idle_ms);
+            // 兜底放锁是恢复动作（命令 1s 没排空）：留现场但不占 W/E；每个组至多一次。
+            LOGI(LOG_TAG_FTL "seq drain force-clear gi=%hu outstanding=%hu age=%lums (LUN gate reopened)\r\n", gi, ftl->dev->pending->groups[gi].outstanding, now_ms - ftl->dev->cache_stream.seq.idle_ms);
 
-            ftl->cache_stream.seq.draining = false;
-            ftl->cache_stream.seq.idle_ms  = 0U;
+            ftl->dev->cache_stream.seq.draining = false;
+            ftl->dev->cache_stream.seq.idle_ms  = 0U;
         }
         return;
     }
 
-    if (ftl->cache_stream.seq.active == false)
+    if (ftl->dev->cache_stream.seq.active == false)
     {
         return;
     }
 
     // 所有者组仍在**下发**本序列的页 ⇒ 有进展，不计空闲。
     // 组已释放（读）或已把本 chunk 全部下发、在等下一 chunk 确认尾页（写）⇒ 开始计时。
-    const BOOL owner_valid   = (ftl->cache_stream.seq.owner_gi < FTL_GROUP_MAX) && (ftl->pending.groups[ftl->cache_stream.seq.owner_gi].used == true);
-    const BOOL owner_issuing = (owner_valid == true) && (ftl->pending.groups[ftl->cache_stream.seq.owner_gi].next < ftl->pending.groups[ftl->cache_stream.seq.owner_gi].total);
+    const BOOL owner_valid   = (ftl->dev->cache_stream.seq.owner_gi < FTL_GROUP_MAX) && (ftl->dev->pending->groups[ftl->dev->cache_stream.seq.owner_gi].used == true);
+    const BOOL owner_issuing = (owner_valid == true) && (ftl->dev->pending->groups[ftl->dev->cache_stream.seq.owner_gi].next < ftl->dev->pending->groups[ftl->dev->cache_stream.seq.owner_gi].total);
 
     if (owner_issuing == true)
     {
-        ftl->cache_stream.seq.idle_ms = 0U; /* 所有者仍在推进：不计空闲 */
+        ftl->dev->cache_stream.seq.idle_ms = 0U; /* 所有者仍在推进：不计空闲 */
         return;
     }
 
     const DWORD now_ms = platform_now_ms();
 
-    if ((now_ms == 0U) || (ftl->cache_stream.seq.idle_ms == 0U))
+    if ((now_ms == 0U) || (ftl->dev->cache_stream.seq.idle_ms == 0U))
     {
         if (now_ms != 0U)
         {
-            ftl->cache_stream.seq.idle_ms = now_ms;
+            ftl->dev->cache_stream.seq.idle_ms = now_ms;
         }
         return;
     }
 
-    if ((now_ms - ftl->cache_stream.seq.idle_ms) > FTL_CACHE_SEQ_IDLE_MS)
+    if ((now_ms - ftl->dev->cache_stream.seq.idle_ms) > FTL_CACHE_SEQ_IDLE_MS)
     {
-        if (ftl->cache_stream.seq.kind == FTL_CACHE_SEQ_WRITE)
+        if (ftl->dev->cache_stream.seq.kind == FTL_CACHE_SEQ_WRITE)
         {
             // 写序列：没有新数据页可发 END ⇒ 请 service 用 padding END 有序收尾
             // （提前回执后最后一页未确认，不能 abort）。
-            ftl->cache_stream.seq.close_requested = true;
+            ftl->dev->cache_stream.seq.close_requested = true;
         }
         else
         {
@@ -316,21 +316,23 @@ SSD_CODE_FAST BOOL ftl_topology_build(const nand_target_info_s targets[CH_NUM][C
 /* ── init ── */
 
 /**
- * @brief 初始化 FTL 实例
+ * @brief 初始化 LUN 后端
  *
- * 只绑指针；storage 引用的 workspace 由各模块自持（ftl_instance_init 装配），
+ * 只绑指针；storage 引用的 workspace 由各模块自持（ftl_ctx_init 装配），
  * 本函数只对绑定到的表显式 memset。
  *
- * @param ftl     实例
- * @param topo    本实例归属
+ * @param ftl     后端
+ * @param die     紧凑 die 号（后端在 g_ftl_ctx[] 中的坐标）
+ * @param topo    本 LUN 后端归属
  * @param cache   共享 L2P cache
  * @param storage storage 数组/挂载块
  * @return FTL_OK；FTL_ERROR 元数据候选池构建失败
  */
 
-SSD_CODE_FAST ftl_status_e ftl_init(ftl_ctx_s *ftl, ftl_topo_s topo, l2p_cache_s *cache, const ftl_storage_s *storage)
+SSD_CODE_FAST ftl_status_e ftl_init(ftl_ctx_s *ftl, BYTE die, ftl_topo_s topo, l2p_cache_s *cache, const ftl_storage_s *storage)
 {
     ASSERT(ftl != NULL);
+    ASSERT(die < DIE_MAX);
     ASSERT(cache != NULL);
     ASSERT(storage != NULL);
     ASSERT(storage->table_refs != NULL);
@@ -350,7 +352,17 @@ SSD_CODE_FAST ftl_status_e ftl_init(ftl_ctx_s *ftl, ftl_topo_s topo, l2p_cache_s
     // 强转（*(DWORD *)&fields）会静默算错地址 ⇒ 在此硬失败。
     ASSERT(pba_fields_layout_matches());
 
-    ftl->topo = topo;
+    ftl->dev   = &g_ftl_dev;
+    ftl->die   = die;
+    ftl->topo  = topo;
+    ftl->alloc = alc_workspace_get(die);
+    ftl->sched = ftl_sched_get();
+
+    // scheduler 是设备一份，已在 ftl_global_init（任何 LUN 后端 boot I/O 之前）
+    // init + bg init；本处只挂指针。
+
+    // 全局 allocator 数组是 NOLOAD ⇒ 本 die 元素必须显式清零。
+    memset(ftl->alloc, 0, sizeof(*ftl->alloc));
 
     // 异步 TRIM job 初态（NOLOAD 段不清零，显式复位）。
     ftl->trim.active    = false;
@@ -360,7 +372,7 @@ SSD_CODE_FAST ftl_status_e ftl_init(ftl_ctx_s *ftl, ftl_topo_s topo, l2p_cache_s
     ftl->trim.start_ms  = 0U;
     timer_deadline_clear(&ftl->trim.deadline);
 
-    // ├─ 绑定 workspace（各模块自持，ftl_instance_init 按 die 装配）──
+    // ├─ 绑定 workspace（各模块自持，ftl_ctx_init 按 die 装配）──
     // ⚠ .sram*_data 是 NOLOAD，启动代码不清零 ⇒ 下面必须逐表 memset。
     ftl->table_refs      = *storage->table_refs;
     ftl->metadata_dir    = storage->metadata_dir;
@@ -370,16 +382,12 @@ SSD_CODE_FAST ftl_status_e ftl_init(ftl_ctx_s *ftl, ftl_topo_s topo, l2p_cache_s
     ftl->wbuf            = storage->wbuf;
     ftl->rr_page_scratch = storage->rr_page_scratch;
 
-    // ⚠ 这里**不**调 ftl_op_init()：request 表与实例归属表都是**全局**资源
-    // （ftl_op.c 的 file-static），而本函数是**逐实例**调用的 ——
-    // 在此清表会抹掉其它实例在飞的 ctx 登记，也会抹掉已设好的归属表。
-    // 该函数由 ftl_device_init 在**所有实例 boot 之前**调用一次。
+    // ⚠ 这里**不**调 ftl_op_init()：request 表与LUN 后端归属表都是**全局**资源
+    // （ftl_op.c 的 file-static），而本函数是**逐 LUN 后端**调用的 ——
+    // 在此清表会抹掉其它 LUN 后端在飞的 ctx 登记，也会抹掉已设好的归属表。
+    // 该函数由 ftl_device_init 在**所有 LUN 后端 boot 之前**调用一次。
     // （完成派发不需要在此注册 handler：request 表里带 op，g_op_callbacks[] 是
     // 编译期常量数组，见 ftl_op.c；request 表只回答"这条命令的私有状态在哪"。）
-
-    // ├─ Pending Request 表（per-instance） ──
-    // 待入账项存本实例的 pending 表；推进由 ftl_service 的写确认服务负责。
-    pend_init(&ftl->pending);
 
     // ├─ storage 数组显式清零（启动不碰 .sram*_data；装配挂载块同）──
     // 五张表：alc_init 逐块读 ftl_block_is_bad() ⇒ blocks 必须先清零；
@@ -407,21 +415,24 @@ SSD_CODE_FAST ftl_status_e ftl_init(ftl_ctx_s *ftl, ftl_topo_s topo, l2p_cache_s
     ftl->cache = cache;
 
     // ├─ Allocator（各指针绑到 table_refs） ──
-    alc_init(&ftl->alloc, ftl->topo, &ftl->table_refs);
-    ftl->alloc.md_dir = ftl->metadata_dir; /* bbt_mark_bad 的借用日志块判定 */
+    alc_init(ftl->alloc, ftl->topo, &ftl->table_refs);
+    ftl->alloc->die           = die;
+    ftl->alloc->device_member = true;              /* 生产 die：参与设备级 free 账本 */
+    ftl->alloc->md_dir        = ftl->metadata_dir; /* bbt_mark_bad 的借用日志块判定 */
 
     // ├─ 候选池存储绑定（metadata_dir 自持 md_pools_s；allocator 只持有指针）──
     // 必须在 bbt_init 之前：BBT 自举扫描/出厂扫描后要按 BAD 集建正式候选池。
     ftl->metadata_dir->topo  = ftl->topo;
-    ftl->metadata_dir->alloc = &ftl->alloc;
-    ftl->alloc.pools         = &ftl->metadata_dir->pools;
+    ftl->metadata_dir->die   = die;
+    ftl->metadata_dir->alloc = ftl->alloc;
+    ftl->alloc->pools        = &ftl->metadata_dir->pools;
 
     // ├─ BBT：先自举扫描/出厂扫描，再用 BAD 集建元数据候选池 ──
     // 顺序是承重的：目录检查点/CP/Journal 的候选池都依赖 BBT 的 BAD 集；
     // 而 BBT 自身靠 record 的 magic/sequence 在「名义块 + shared spare」上自举。
-    bbt_init(&ftl->alloc);
+    bbt_init(ftl->alloc);
 
-    if (md_pool_build_all(&ftl->alloc) == false)
+    if (md_pool_build_all(ftl->alloc) == false)
     {
         LOGE("[FTL ] metadata candidate pool build failed — refuse boot\r\n");
         return FTL_ERROR;
@@ -430,54 +441,56 @@ SSD_CODE_FAST ftl_status_e ftl_init(ftl_ctx_s *ftl, ftl_topo_s topo, l2p_cache_s
     // ├─ Journal ──
     // 持续擦除失败的环形块要标进 BBT；journal 只持有 allocator 指针，
     // 通过 allocator/bbt 的 owner API 查询与标坏，不直接改其内部字段。
-    jrn_init(ftl->journal, ftl->topo, &ftl->alloc);
+    jrn_init(ftl->journal, ftl->topo, ftl->alloc);
+    ftl->journal->die = die;
 
     // ├─ Metadata Directory（目录检查点候选池已就绪）──
-    ftl->stats.total_writes   = 0U; /* 元数据 job 的 total_writes 指针在建目录前就有效 */
-    ftl->stats.dangling_total = 0U;
-
-    // cache_stream 的其余字段已由上面的整块 memset 清零；只有顺序流检测器的
-    // 「无上一请求」哨兵不是 0（FTL_LBA_INVALID），必须显式写。
-    ftl->cache_stream.read.last_end  = FTL_LBA_INVALID;
-    ftl->cache_stream.write.last_end = FTL_LBA_INVALID;
+    // total_writes / dangling_total 是设备级统计，由 ftl_global_init 复位；逐 die
+    // init 不重复清零，否则后一个 die 会覆盖前一个 die 的累计。
     {
-        const ftl_status_e md_ret = md_load(ftl->metadata_dir, &ftl->alloc, &ftl->stats.total_writes);
+        const ftl_status_e md_ret = md_load(ftl->metadata_dir, ftl->alloc, &ftl->dev->stats.total_writes);
 
         // 失败时仍建空 Directory（空片首启 / 格式化路径需要），但把失败状态留给
         // pfr_boot_recovery：介质若已有有效 Checkpoint，空 Directory = 映射整体丢失
         // ⇒ 必须拒绝启动。
-        ftl->flags.md_load_failed = (md_ret != FTL_OK) ? 1U : 0U;
+        if (md_ret != FTL_OK)
+        {
+            ftl->dev->flags.md_load_failed = true;
+        }
 
         if (md_ret != FTL_OK)
         {
-            md_init(ftl->metadata_dir, &ftl->alloc, &ftl->stats.total_writes);
+            md_init(ftl->metadata_dir, ftl->alloc, &ftl->dev->stats.total_writes);
         }
     }
 
     // ├─ 搬移引擎（GC / WL / 预测性退役）：窄上下文 + 自持节拍 ──
-    mig_init(ftl->mig_handle, &ftl->alloc, ftl->journal, ftl->cache, &ftl->stats.total_writes);
+    mig_init(ftl->mig_handle, ftl->alloc, ftl->journal, ftl->cache, &ftl->dev->stats.total_writes);
+    ftl->mig_handle->die = die;
 
     // ├─ Read Recovery：窄上下文（L2P / allocator / 整页暂存 / pending 表）──
-    rr_init(&ftl->read_recovery_handle, ftl->cache, &ftl->alloc, ftl->rr_page_scratch, &ftl->pending);
+    rr_init(&ftl->read_recovery_handle, ftl->cache, ftl->alloc, ftl->rr_page_scratch, ftl->dev->pending);
+    ftl->read_recovery_handle.die = die;
 
     // ├─ Wbuf：窄上下文（allocator / pending 表 / migrate handle）──
-    wb_init(ftl->wbuf, &ftl->alloc, &ftl->pending, ftl->mig_handle);
+    wb_init(ftl->wbuf, ftl->alloc, ftl->dev->pending, ftl->mig_handle);
+    ftl->wbuf->die = die;
 
     // ├─ Checkpoint：窄上下文（l2p / journal / metadata / allocator / topo）──
     // cp_init 内部整体 memset ⇒ 池游标 cursor_valid==0，首次 job 先扫池定位。
-    cp_init(ftl->cp_handle, ftl->cache, ftl->journal, ftl->metadata_dir, &ftl->alloc);
-    cp_bind_sched(ftl->cp_handle, &ftl->sched);
+    cp_bind_s bind;
+
+    bind.die          = die;
+    bind.cache        = ftl->cache;
+    bind.journal      = ftl->journal;
+    bind.metadata_dir = ftl->metadata_dir;
+    bind.alloc        = ftl->alloc;
+
+    cp_init(ftl->cp_handle, &bind);
+    cp_bind_sched(ftl->cp_handle, ftl->sched);
 
     // ├─ 统计 ──
     ftl_stats_register_modules(ftl);
-
-    // ├─ request scheduler：L2P/host 请求调度 + 后台任务表。item workspace 自持。
-    ftl_sched_init(&ftl->sched, topo_2_die(topo));
-
-    // 后台策略状态必须在上面的 memset 之后装载（ftl_sched_init 会清空整个 sched）。
-    ftl_sched_bg_init(&ftl->sched);
-
-    ftl_stats_register_sched(ftl);
 
     return FTL_OK;
 }
@@ -485,19 +498,19 @@ SSD_CODE_FAST ftl_status_e ftl_init(ftl_ctx_s *ftl, ftl_topo_s topo, l2p_cache_s
 /* ── instance ── */
 
 /**
- * @brief 取紧凑 die 号对应的 FTL 实例（不透明句柄）
+ * @brief 取紧凑 die 号对应的 LUN 后端（不透明句柄）
  *
  * @param die 紧凑 die 号（< DIE_MAX；未分配的尾项不得访问）
- * @return 实例指针（非空）
+ * @return 后端指针（非空）
  */
-ftl_ctx_s *ftl_instance_get(BYTE die)
+ftl_ctx_s *ftl_ctx_get(BYTE die)
 {
     ASSERT(die < DIE_MAX);
-    return &g_ftl[die];
+    return &g_ftl_ctx[die];
 }
 
 /**
- * @brief 初始化一个 FTL 实例的 workspace 与模块状态
+ * @brief 初始化一个 LUN 后端的 workspace 与模块状态
  *
  * workspace 由各模块自持（本函数只取引用装配），调用者不需要知道任何内部类型。
  * 每个 die 只能成功初始化一次；重复调用返回 FTL_ERROR（release 也拒绝）。
@@ -505,14 +518,14 @@ ftl_ctx_s *ftl_instance_get(BYTE die)
  * @param die 紧凑 die 号（< DIE_MAX）
  * @return FTL_OK；FTL_ERROR 重复初始化 / 本 target 无 L2P cache / 元数据候选池构建失败
  */
-SSD_CODE_FAST ftl_status_e ftl_instance_init(BYTE die)
+SSD_CODE_FAST ftl_status_e ftl_ctx_init(BYTE die)
 {
-    ftl_ctx_s *ftl = ftl_instance_get(die); /* 同时校验 die < DIE_MAX */
+    ftl_ctx_s *ftl = ftl_ctx_get(die); /* 同时校验 die < DIE_MAX */
 
-    ASSERT(!s_instance_initialized[die]);
-    if (s_instance_initialized[die] != false)
+    ASSERT(!s_ftl_ctx_initialized[die]);
+    if (s_ftl_ctx_initialized[die] != false)
     {
-        LOGE("[FTL ] instance already initialized die=%hhu\r\n", die);
+        LOGE("[FTL ] die backend already initialized die=%hhu\r\n", die);
         return FTL_ERROR;
     }
 
@@ -521,11 +534,11 @@ SSD_CODE_FAST ftl_status_e ftl_instance_init(BYTE die)
     ftl_table_refs_s refs;
     alc_bind_workspace(die, &refs);
 
-    l2p_cache_s *cache = l2p_cache_workspace_get(topo);
+    l2p_cache_s *cache = l2p_cache_workspace_get(die);
 
     if (cache == NULL)
     {
-        LOGE("[FTL ] no L2P cache for ch=%hhu ce=%hhu (topology/board target max mismatch)\r\n", topo.ch, topo.ce);
+        LOGE("[FTL ] no L2P cache for die=%hhu (topology mismatch)\r\n", die);
         return FTL_ERROR;
     }
 
@@ -538,7 +551,7 @@ SSD_CODE_FAST ftl_status_e ftl_instance_init(BYTE die)
     storage.wbuf            = wb_workspace_get(die);
     storage.rr_page_scratch = rr_workspace_get(die);
 
-    if (ftl_init(ftl, topo, cache, &storage) != FTL_OK)
+    if (ftl_init(ftl, die, topo, cache, &storage) != FTL_OK)
     {
         return FTL_ERROR;
     }
@@ -547,15 +560,15 @@ SSD_CODE_FAST ftl_status_e ftl_instance_init(BYTE die)
     l2p_owner_s owner;
     owner.die          = die;
     owner.metadata_dir = ftl->metadata_dir;
-    owner.alloc        = &ftl->alloc;
+    owner.alloc        = ftl->alloc;
     owner.topo         = ftl->topo;
     owner.journal      = ftl->journal;
-    owner.sched        = &ftl->sched;
+    owner.sched        = ftl->sched;
     l2p_owner_register(die, &owner);
 
     ftl_contract_verify(ftl);
 
-    s_instance_initialized[die] = true;
+    s_ftl_ctx_initialized[die] = true;
     return FTL_OK;
 }
 
@@ -564,7 +577,7 @@ SSD_CODE_FAST ftl_status_e ftl_instance_init(BYTE die)
 /**
  * @brief 复位 ftl.o 的文件级静态（NOLOAD 段不清零）
  *
- * 只调用一次，且必须在所有实例 ftl_init 之前。
+ * 只调用一次，且必须在所有 LUN 后端 ftl_init 之前。
  */
 SSD_CODE_FAST void ftl_global_init(void)
 {
@@ -573,24 +586,37 @@ SSD_CODE_FAST void ftl_global_init(void)
     s_device_prepared = false;
     s_timers_started  = false;
     s_bbt_last_ms     = 0U;
-    memset(s_instance_initialized, 0, sizeof(s_instance_initialized));
+    memset(s_ftl_ctx_initialized, 0, sizeof(s_ftl_ctx_initialized));
 
     // NOLOAD 段不清零：限流对象的 interval 必须在这里装好（last/suppressed 归零）。
-    log_ratelimit_init(&s_seq_drain_stall_log, LOG_RATE_SLOW_INTERVAL_MS);
+    memset(&g_ftl_dev, 0, sizeof(g_ftl_dev));
+    g_ftl_dev.pending                     = &g_ftl_pending;
+    g_ftl_dev.cache_stream.read.last_end  = FTL_LBA_INVALID;
+    g_ftl_dev.cache_stream.write.last_end = FTL_LBA_INVALID;
+
+    // scheduler 是设备一份；必须在任何 LUN 后端 boot I/O 之前 init（boot 期 metadata
+    // 读会产生完成并回调 ftl_sched_note_completion）。
+    ftl_sched_init(ftl_sched_get());
+    ftl_sched_bg_init(ftl_sched_get());
+#if SSD_STATS_ENABLE
+    ftl_sched_stats_register(ftl_sched_get(), 0U);
+#endif
+
     ftl_flush_trim_init();
     ftl_host_io_init();
     ftl_confirm_init();
     ftl_cache_write_init();
+    pend_init(&g_ftl_pending);
 }
 
 /* ── device ── */
 
 /**
- * @brief 设备级一次初始化：全局完成表 + 实例归属+ 每 (ch,ce) 共享 L2P cache
+ * @brief 设备级一次初始化：全局完成表 + LUN 后端归属 + 每 (ch,ce) 共享 L2P cache
  *
- * 调用顺序：ftl_topology_build → ftl_global_init → 本函数 → 逐实例 init。
+ * 调用顺序：ftl_topology_build → ftl_global_init → 本函数 → 逐 LUN 后端 init。
  * 重复调用会被拒绝（debug ASSERT；release 记日志后返回，不重复清 cache）。
- * 归属必须早于实例 boot：恢复期的 full metadata rebuild 会抽完成表，归属为 NULL
+ * 归属必须早于后端 boot：恢复期的 full metadata rebuild 会抽完成表，归属为 NULL
  * 时完成无法派发，job 永久卡死。
  */
 SSD_CODE_FAST void ftl_device_init(void)
@@ -608,7 +634,7 @@ SSD_CODE_FAST void ftl_device_init(void)
     memset(route, 0, sizeof(route));
     for (BYTE die = 0U; die < DIE_MAX; die++)
     {
-        route[die] = ftl_instance_get(die);
+        route[die] = ftl_ctx_get(die);
     }
 
     ftl_op_init();
@@ -619,9 +645,9 @@ SSD_CODE_FAST void ftl_device_init(void)
 /* ── trim ── */
 
 /**
- * @brief 中止本实例的 TRIM job
+ * @brief 中止本 LUN 后端的 TRIM job
  *
- * @param ftl 实例
+ * @param ftl 后端
  */
 void ftl_trim_abort(ftl_ctx_s *ftl)
 {
@@ -638,17 +664,22 @@ void ftl_trim_abort(ftl_ctx_s *ftl)
 /**
  * @brief 计算主机可见的 LBA 上限（开机一次）
  *
- * 按实际坏块集，取各实例/plane 的最小可用块数；runtime 新增坏块不缩容。
+ * 按实际坏块集，取各 LUN 后端/plane 的最小可用块数；runtime 新增坏块不缩容。
  *
  * @return 主机 LBA 上限（>= 1）
  */
+DWORD ftl_cp_barrier_next(void)
+{
+    return ++g_ftl_dev.cp_barrier;
+}
+
 DWORD ftl_host_lba_max(void)
 {
     DWORD cap_blocks = UINT32_MAX;
 
     for (BYTE die = 0U; die < DIE_MAX; die++)
     {
-        const ftl_ctx_s *ftl              = &g_ftl[die];
+        const ftl_ctx_s *ftl              = &g_ftl_ctx[die];
         DWORD            plane_usable_min = UINT32_MAX;
 
         for (BYTE plane = 0U; plane < PLANE_NUM; plane++)
@@ -659,7 +690,7 @@ DWORD ftl_host_lba_max(void)
             {
                 const WORD g = ftl_gblock(plane, block);
 
-                if (!ftl_block_is_bad(&ftl->alloc.blocks[g]))
+                if (!ftl_block_is_bad(&ftl->alloc->blocks[g]))
                 {
                     good++;
                 }
@@ -674,11 +705,11 @@ DWORD ftl_host_lba_max(void)
             }
         }
 
-        const DWORD instance_blocks = plane_usable_min * PLANE_NUM;
+        const DWORD lun_blocks = plane_usable_min * PLANE_NUM;
 
-        if (instance_blocks < cap_blocks)
+        if (lun_blocks < cap_blocks)
         {
-            cap_blocks = instance_blocks;
+            cap_blocks = lun_blocks;
         }
     }
 
@@ -687,7 +718,9 @@ DWORD ftl_host_lba_max(void)
         cap_blocks = 0U;
     }
 
-    QWORD lba = (QWORD)cap_blocks * PAGES_PER_BLOCK * CW_NUM * DIE_MAX;
+    /* cap_blocks ≤ 每 LUN 后端数据块，DIE_MAX ≤ FTL_DIE_MAX；静态断言已证明上界装进 DWORD。 */
+    const QWORD lba_q = (QWORD)cap_blocks * PAGES_PER_BLOCK * CW_NUM * DIE_MAX;
+    DWORD       lba   = (DWORD)lba_q;
 
     if (lba > FTL_LBA_MAX)
     {
@@ -698,9 +731,11 @@ DWORD ftl_host_lba_max(void)
         lba = 1U; /* 极端坏块：保留至少 1 个 LBA，避免 READ CAPACITY 为 0 */
     }
 
-    LOGI(LOG_TAG_CAP "host_data_blocks=%lu lba_max=%llu (%lluMiB)\r\n", cap_blocks, lba, (lba * FTL_IU_BYTES) / (1024UL * 1024UL));
+    const QWORD capacity_mib = ((QWORD)lba * FTL_IU_BYTES) / (1024UL * 1024UL);
 
-    return (DWORD)lba;
+    LOGI(LOG_TAG_CAP "host_data_blocks=%lu lba_max=%lu (%lluMiB)\r\n", cap_blocks, lba, capacity_mib);
+
+    return lba;
 }
 
 /* ── timer ── */
@@ -708,7 +743,7 @@ DWORD ftl_host_lba_max(void)
 /**
  * @brief 注册 FTL 的周期任务（后台节拍 / GC-WL 求值）
  *
- * 必须在全部实例 boot 成功之后调用一次；失败回退 fc_service 时不调用。
+ * 必须在全部 LUN 后端 boot 成功之后调用一次；失败回退 fc_service 时不调用。
  * 周期与内部策略由 FTL 决定，调用者不需要知道。
  * 重复调用会被拒绝（debug ASSERT；release 记日志后返回，不重复注册）。
  */
@@ -729,9 +764,12 @@ SSD_CODE_FAST void ftl_timer_tasks_start(void)
         LOGE("[FTL ] bg tick task add failed\r\n");
     }
 
+    /* boot/MBR 已完成，主循环切换为全局 host 阶段派发。 */
+    ftl_sched_set_global_dispatch(true);
+
     for (BYTE die = 0U; die < DIE_MAX; die++)
     {
-        if (!mig_timer_register(g_ftl[die].mig_handle))
+        if (!mig_timer_register(g_ftl_ctx[die].mig_handle))
         {
             LOGE("[FTL ] migrate timer register failed die=%hhu\r\n", die);
         }
@@ -741,7 +779,7 @@ SSD_CODE_FAST void ftl_timer_tasks_start(void)
 /* ── topo ── */
 
 /**
- * @brief 取实例拓扑（只读）。
+ * @brief 取后端拓扑（只读）。
  * @param ftl FTL 上下文
  * @return 拓扑指针（非 NULL）
  */
@@ -753,9 +791,9 @@ const ftl_topo_s *ftl_topo_get(const ftl_ctx_s *ftl)
 /* ── service ── */
 
 /**
- * @brief 实例无关的每轮泵：推进 NAND + 完成派发
+ * @brief 设备级每轮泵：推进 NAND + 完成派发 + cache 异步拷贝
  *
- * 每轮只调一次；NAND 引擎与完成表是全局单份。
+ * 每轮只调一次；NAND 引擎、完成表与 cache 拷贝流水都是全局单份。
  */
 void ftl_service_pump(void)
 {
@@ -772,20 +810,26 @@ void ftl_service_pump(void)
 
     // [pump] 完成泵：按 request.op 派发到服务函数数组（见 ftl_op.c）
     ftl_op_drain();
+
+    // [pump] cache program 异步页拷贝：设备级单流水，每轮只推进一次。
+    cache_batch_copy_step();
+
+    // [pump] 序列空闲安全网：跨 host 段/命令保持打开的序列，超时后收尾。
+    ftl_cache_seq_idle_check();
 }
 
 /**
- * @brief 单个 FTL 实例的服务（每轮每实例一次）
+ * @brief 单个 LUN 后端的服务（每轮每 LUN 后端一次）
  *
- * 调用方须先 ftl_service_pump()；漏调实例其后台永不推进。
+ * 调用方须先 ftl_service_pump()；漏调某个 LUN 后端其后台永不推进。
  *
- * @param ftl 实例
+ * @param ftl 后端
  */
 void ftl_service(ftl_ctx_s *ftl)
 {
-    // 唯一调用点 main.c 传 ftl_instance_get(die)（结构性恒非空）；
+    // 唯一调用点 main.c 传 ftl_ctx_get(die)（结构性恒非空）；
     // NULL 属「不该发生」⇒ ASSERT（release 裁空后 NULL 解引用=HardFault 留现场，
-    // 优于静默返回⇒该实例 journal/GC 永不推进的无声损坏）。
+    // 优于静默返回⇒该后端 journal/GC 永不推进的无声损坏）。
     ASSERT(ftl != NULL);
 
     // [svc] 元数据候选池重算：运行期元数据 BAD 后重算候选池（纯 RAM；等元数据 job 空闲才做）。
@@ -803,14 +847,11 @@ void ftl_service(ftl_ctx_s *ftl)
 
     // [svc] host 补发：request scheduler 按 HOST_READ 先于 HOST_WRITE 派发；
     // 组状态仍由 pending 持有，scheduler item 只承载调度坐标。
-    ftl_sched_run_host(ftl);
-
-    // [svc] 异步页拷贝推进：启动队列头 / 处理完成与错误（完成 ⇒ 命令 copy_state=READY，
-    // 下一轮 fc_service 才允许 encode；失败 ⇒ 整窗命令 ERROR，FC 按派发失败结算）。
-    cache_batch_copy_step(ftl);
-
-    // 安全网：序列跨 host 段/命令保持打开等同一 LBA 流的下一段；孤儿序列超时关闭。
-    ftl_cache_seq_idle_check(ftl);
+    // 全局 host 阶段模式下由 main 的 ftl_sched_dispatch_all 统一派发。
+    if (ftl_sched_global_dispatch() == false)
+    {
+        ftl_sched_run_host(ftl);
+    }
 
     // 有序收尾：写序列用 padding END（给提前回执的最后一页补 FAIL_CACHE 结算），
     // 读序列直接放弃。放在补发之后：本轮的窗口先发出去，再决定是否收尾。
@@ -818,7 +859,7 @@ void ftl_service(ftl_ctx_s *ftl)
 
     // [svc] 双副本写回：重试被序列门控拒绝的备副本提交。主副本已编程，
     // 不能因为第二次提交被门控就作废整对（那会白写一个页）。
-    l2p_flush_resume(ftl->cache, topo_2_die(ftl->topo));
+    l2p_flush_resume(ftl->cache, ftl->die);
 
     // [svc] wbuf 空闲 flush：页打包写缓冲的**确定性空闲 flush**——补发循环跑完后，若再无写组会
     // 向当前窗口 append，就把缓冲编程掉（否则这些 host 写永不完成）。放在 bg_suspend
@@ -832,5 +873,9 @@ void ftl_service(ftl_ctx_s *ftl)
 
     // [svc] 唯一仲裁入口：后台策略（选档 + token bucket + 按表序提交）→ host（本轮通常
     // 已由上面的快路径派发）→ 后台 job → L2P 写回，均按 FTL_SCHED_PRIO_E 顺序。
-    ftl_sched_dispatch(ftl);
+    // 全局 host 阶段模式下由 main 的 ftl_sched_dispatch_all 统一派发。
+    if (ftl_sched_global_dispatch() == false)
+    {
+        ftl_sched_dispatch(ftl);
+    }
 }

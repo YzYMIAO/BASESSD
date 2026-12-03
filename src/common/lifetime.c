@@ -3,7 +3,7 @@
  *
  * 设计见 docs/design/common/statistics_design.md §9.4：
  *   · 介质块在 CP Header 的 padding 内；只随 CP 落盘。
- *   · per-instance 与 controller-wide 字段分开；controller-wide 在多 die 的块内复制，
+ *   · per-die 后端 与 controller-wide 字段分开；controller-wide 在多 die 的块内复制，
  *     加载取 max。
  *   · 块自带 magic/version/crc32；失效只把计数当 0，不使 CP 记录作废。
  */
@@ -252,7 +252,7 @@ void lifetime_get_bytes(QWORD *read_bytes, QWORD *write_bytes)
     *write_bytes = write_total;
 }
 
-/** @brief host 成功完成的 I/O 字节数（per-instance） */
+/** @brief host 成功完成的 I/O 字节数（per-die 后端） */
 void lifetime_note_host(BYTE inst, BOOL write, DWORD bytes)
 {
     if (inst >= LIFETIME_INST_MAX)
@@ -279,7 +279,7 @@ void lifetime_note_cmd(lifetime_cmd_e cmd)
     }
 }
 
-/** @brief 读命令的 ECC 健康（per-instance） */
+/** @brief 读命令的 ECC 健康（per-die 后端） */
 void lifetime_note_read_health(BYTE inst, DWORD ecc_max, BOOL unc)
 {
     if (inst >= LIFETIME_INST_MAX)
@@ -297,7 +297,7 @@ void lifetime_note_read_health(BYTE inst, DWORD ecc_max, BOOL unc)
     }
 }
 
-/** @brief 页编程失败（per-instance） */
+/** @brief 页编程失败（per-die 后端） */
 void lifetime_note_program_fail(BYTE inst)
 {
     if (inst < LIFETIME_INST_MAX)
@@ -306,7 +306,7 @@ void lifetime_note_program_fail(BYTE inst)
     }
 }
 
-/** @brief 块擦除失败（per-instance） */
+/** @brief 块擦除失败（per-die 后端） */
 void lifetime_note_erase_fail(BYTE inst)
 {
     if (inst < LIFETIME_INST_MAX)
@@ -316,7 +316,7 @@ void lifetime_note_erase_fail(BYTE inst)
 }
 
 /**
- * @brief 打印终身计数（聚合 per-instance + controller-wide）
+ * @brief 打印终身计数（聚合 per-die 后端 + controller-wide）
  *
  * @param inst_count 有效实例数
  */

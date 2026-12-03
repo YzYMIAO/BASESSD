@@ -222,6 +222,8 @@ void log_ratelimit_init(log_ratelimit_s *rl, DWORD interval_ms)
  * @param rl 限流对象
  * @return true 应打印；false 继续抑制
  */
+static BOOL log_rate_due(DWORD *last_ms, DWORD *count, DWORD interval_ms);
+
 BOOL log_ratelimit_due(log_ratelimit_s *rl)
 {
     return log_rate_due(&rl->last_ms, &rl->suppressed, rl->interval_ms);
@@ -264,7 +266,7 @@ BOOL log_tick(DWORD *log_ms)
  * @param interval_ms 时间间隔（毫秒）
  * @return true 应打印；false 继续抑制
  */
-BOOL log_rate_due(DWORD *last_ms, DWORD *count, DWORD interval_ms)
+static BOOL log_rate_due(DWORD *last_ms, DWORD *count, DWORD interval_ms)
 {
     const DWORD now_ms = platform_now_ms();
     BOOL        due;

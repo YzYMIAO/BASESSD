@@ -37,6 +37,7 @@
 #include "l2p_cache.h"        /* l2p_read / l2p_write */
 #include "log.h"
 #include "read_recovery.h" /* rr_record_ecc / rr_predictive_scan / rr_retire_block */
+#include "ssd_compiler.h"
 #include "ssd_types.h"
 #include "stats.h"
 #include "timer.h"         /* timer_scheduler_add（周期求值注册） */
@@ -54,9 +55,6 @@ static mig_handle_s s_mig_handle[FTL_DIE_MAX];
 static BYTE s_zero_page[PAGE_MAIN_SIZE];
 
 // abort 日志限流：上一行日志的时刻 + 本窗口内被抑制的条数。
-static DWORD s_abort_log_ms;
-
-static DWORD s_abort_suppressed;
 
 #if SSD_STATS_ENABLE
 #    define MIG_STATS_LIST(X)                             \
@@ -93,32 +91,92 @@ static const stats_hist_name_s s_stats_gc_hist_names[] = {
 STATS_CHECK_HIST_FIELD(mig_counters_s, job_us);
 #endif /* SSD_STATS_ENABLE */
 
+/* 单 plane 映射提交的数组视图（普通路径 / batch 路径共用）。 */
+typedef struct MIG_PLANE_META_S
+{
+    const DWORD *bitmap;           /* [PLANE_NUM] 逐 plane 的 CW 位图 */
+    const DWORD (*cw_lba)[CW_NUM]; /* [PLANE_NUM][CW_NUM] 逐 CW 的 LBA */
+    const DWORD *src;              /* [PLANE_NUM] 源 PBA */
+    const DWORD *dst;              /* [PLANE_NUM] 目的 PBA */
+} mig_plane_meta_s;
+
 /* ── 前向声明（按新布局：被后文调用；环断点取声明少的方向） ── */
 static void              mig_job_abort(mig_handle_s *m, mig_abort_e reason);
 static BOOL              mig_job_stall(mig_handle_s *m);
 static BOOL              mig_job_wait(mig_handle_s *m, mig_abort_e reason, DWORD progress);
 static void              mig_job_step(mig_handle_s *m);
-static BOOL              mig_flush_jrn_step(mig_handle_s *m);
+static BOOL              SSD_CODE_FAST __attribute__((noinline)) mig_flush_jrn_step(mig_handle_s *m);
 static gc_benefit_mode_e mig_gc_mode_select(DWORD triggers, BOOL host_writing);
 static void              mig_gc_nogain_note(mig_handle_s *m, gc_benefit_mode_e mode, WORD best_valid_pct, DWORD now_ms);
 static DWORD             mig_gc_benefit_eval(mig_handle_s *m, DWORD now_ms, BOOL *host_writing);
 static BOOL              mig_gc_begin(mig_handle_s *m, gc_benefit_mode_e mode, DWORD now_ms, mig_gc_start_reason_e reason, DWORD triggers);
 
+/* L2P WAL 与 host 写确认同一条漏斗：落 region owner 的 Journal，而不是
+ * data die（GC 目的块所在 die）的 Journal。 */
+static l2p_jrn_s *mig_jrn_for_lba(DWORD lba)
+{
+    const BYTE owner_die = l2p_region_owner_die(lba_to_global_region(lba));
+
+    return ftl_ctx_get(owner_die)->journal;
+}
+
+/* CP / Journal 的持久性失败是设备级的：任一 owner Journal 失败都禁止擦 victim。
+ * noinline + Flash：调用点在三个 begin 路径，内联会把同一扫描复制三份，挤占 ITCM。 */
+static BOOL SSD_CODE_FAST __attribute__((noinline)) mig_any_journal_write_failure(void)
+{
+    for (BYTE die = 0U; die < DIE_MAX; die++)
+    {
+        if (jrn_has_write_failure(ftl_ctx_get(die)->journal))
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/**
+ * @brief 设备级 migration 单飞行：是否有**其它** die 的 mig job 在跑/在飞。
+ *
+ * 目的 cold SB 可以跨 die（GC/predict），同一时刻只允许一个 job 使用目的 die，
+ * 否则两个引擎会在同一个 open SB 上交错分配页。
+ *
+ * @param self 本 handle
+ * @return true = 其它 job 活动
+ */
+static BOOL mig_device_any_active(const mig_handle_s *self)
+{
+    for (BYTE die = 0U; die < DIE_MAX; die++)
+    {
+        const mig_handle_s *m = ftl_ctx_get(die)->mig_handle;
+
+        if ((m != NULL) && (m != self) && ((m->job.active != false) || (m->state.inflight != 0U)))
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 /* ── abort ── */
 
 /**
- * @brief abort 日志限流：坏块介质上 GC 会反复选中不可读 victim、每次
- * 重试都 abort；逐次 WRN 会把有效进展淹没。5 s 一行（时钟缺失时 64 次一行）；
- * `mark BAD` 仍逐块 LOGE（每个坏块只发生一次，是真正的结论）。
+ * @brief 该 abort 原因是否属于「预期/瞬态」（资源背压、超时、满盘死路）。
  *
- * @return true  —— 本行应打印；
- *         false —— 本行被抑制（内部已累加计数）。
+ * @param reason 中止原因
+ * @return true = 预期；false = 真错误（数据/介质/簿记层）
+ *
+ * @note 预期原因只在 debug 档打；真错误走 LOGE + 限流，保留 release 可见性。
  */
-static BOOL mig_abort_log_is_due(void)
+static BOOL mig_abort_is_expected(mig_abort_e reason)
 {
-    // 时间优先（1 行/5 s），条数只作无时钟时的兜底：free=1 的 abort 循环一秒能撞
-    // 几十次，把 count>=64 当主判据仍会刷屏。
-    return log_rate_due(&s_abort_log_ms, &s_abort_suppressed, LOG_RATE_SLOW_INTERVAL_MS);
+    static const DWORD expected_mask = BIT(MIGRATE_ABORT_L2P_LOAD_TIMEOUT) | BIT(MIGRATE_ABORT_JRN_CAPACITY_TIMEOUT) | BIT(MIGRATE_ABORT_JRN_FLUSH_TIMEOUT) |
+                                       BIT(MIGRATE_ABORT_SUBMIT_TIMEOUT) | BIT(MIGRATE_ABORT_CACHE_DRAIN_TIMEOUT) | BIT(MIGRATE_ABORT_COMPLETION_TIMEOUT) | BIT(MIGRATE_ABORT_NO_FREE_BLOCK) |
+                                       BIT(MIGRATE_ABORT_DST_ALLOC_FAIL) | BIT(MIGRATE_ABORT_READ_REJECTED) | BIT(MIGRATE_ABORT_WRITE_REJECTED) | BIT(MIGRATE_ABORT_ERASE_REJECTED) |
+                                       BIT(MIGRATE_ABORT_JRN_WRITE_PENDING);
+
+    return bit_mask_any(BIT(reason), expected_mask);
 }
 
 /**
@@ -248,6 +306,67 @@ static BOOL mig_deadline_is_expired(timer_deadline_s *d, DWORD timeout_ms)
 
 /* ── dst ── */
 
+/**
+ * @brief 目的块的 allocator（dst_die）。
+ *
+ * @param m job
+ * @return 目的 die 的 allocator
+ */
+static alc_s *mig_dst_alc(const mig_handle_s *m)
+{
+    return alc_workspace_get(m->job.dst_die);
+}
+
+/**
+ * @brief 选择目的 die：GC/predict 取 free 最多的 die；WL 固定在源 die。
+ *
+ * @param m    job（m->die = 源 die）
+ * @param kind job 类型
+ * @return 目的 die
+ *
+ * @note 目的 die 与源 die 可以不同；设备级 migration 单飞行（`mig_device_any_active`）
+ *       保证同一时刻只有一个 job 使用目的 die 的 cold SB。
+ */
+static BYTE mig_pick_dst_die(const mig_handle_s *m, mig_kind_e kind)
+{
+    if (kind == MIG_KIND_WL)
+    {
+        return m->die; /* 静态 WL 在源 die 内换块 */
+    }
+
+    BYTE best      = m->die;
+    WORD best_minp = 0U;
+
+    for (BYTE die = 0U; die < DIE_MAX; die++)
+    {
+        const alc_s *alloc = alc_workspace_get(die);
+
+        if (alloc == NULL)
+        {
+            continue;
+        }
+
+        // 目的分配是 plane 成对：按 min-plane free 比较，避免选到单 plane 枯竭的 die。
+        WORD minp = alloc->free_plane_count[0];
+
+        for (BYTE p = 1U; p < PLANE_NUM; p++)
+        {
+            if (alloc->free_plane_count[p] < minp)
+            {
+                minp = alloc->free_plane_count[p];
+            }
+        }
+
+        if (minp > best_minp)
+        {
+            best_minp = minp;
+            best      = die;
+        }
+    }
+
+    return best;
+}
+
 #if defined(DEBUG)
 /**
  * @brief 目标页 PBA 的全局块号；该 plane 没有目标页 ⇒ UINT16_MAX。仅 DEBUG move 行使用。
@@ -298,12 +417,12 @@ static void mig_dst_fail_cleanup(mig_handle_s *m, BOOL command_attempted)
     if (command_attempted || pair_programmed)
     {
         LOGD(LOG_TAG_MIG "dst failure plane=%hhu — close cold SB\r\n", m->job.plane);
-        SSD_DISCARD(alc_super_close(m->alloc, FTL_TEMP_COLD));
+        SSD_DISCARD(alc_super_close(mig_dst_alc(m), FTL_TEMP_COLD));
     }
     else
     {
         LOGD(LOG_TAG_MIG "dst failure plane=%hhu — rewind pair\r\n", m->job.plane);
-        alc_super_open_rewind_pair(m->alloc, FTL_TEMP_COLD);
+        alc_super_open_rewind_pair(mig_dst_alc(m), FTL_TEMP_COLD);
     }
 }
 
@@ -348,23 +467,24 @@ static const char *mig_kind_name(mig_kind_e kind)
  * @param m   job（取 topo 做实例归属判断）。
  * @param lba META 中解析出的扇区 LBA。
  *
- * @return true  —— 非 FTL_LBA_INVALID、在 L2P 全局范围内且归属到本实例；
+ * @return true  —— 非 FTL_LBA_INVALID 且在 L2P 全局范围内；
  *         false —— 不可用于查 L2P。
+ *
+ * @note data die 由 L2P 条目的 PBA 给出（route 2）；不再用 `lba_routes_to` 过滤——
+ *       真正的归属校验是调用者随后 `cur == src_cw` 的 L2P 比对。
  */
-static BOOL mig_lba_is_usable(const mig_handle_s *m, DWORD lba)
+static BOOL mig_lba_is_usable(DWORD lba)
 {
     if (lba == FTL_LBA_INVALID)
     {
         return false;
     }
-    if ((QWORD)lba >= L2P_GLOBAL_LBA_MAX)
+    if (lba >= L2P_GLOBAL_LBA_MAX)
     {
         return false;
     }
 
-    const BOOL routed = lba_routes_to(lba, m->topo);
-
-    return routed;
+    return true;
 }
 
 /* ── page ── */
@@ -540,7 +660,7 @@ static void mig_batch_rewind_dst(mig_handle_s *m, BYTE n)
 {
     for (BYTE k = 0U; k < n; k++)
     {
-        alc_super_open_rewind_pair(m->alloc, FTL_TEMP_COLD);
+        alc_super_open_rewind_pair(mig_dst_alc(m), FTL_TEMP_COLD);
     }
 }
 
@@ -587,9 +707,11 @@ static void mig_batch_store_page(mig_handle_s *m)
  * @return true  —— L2P 全部就绪且 Journal 容量预留成功，可以提交；
  *         false —— 尚未就绪 / 容量不足（已挂起等待，超时会中止 job）。
  */
-static BOOL mig_batch_prepare_commit(mig_handle_s *m)
+static BOOL SSD_CODE_FAST mig_batch_prepare_commit(mig_handle_s *m)
 {
-    DWORD entries = 0U;
+    WORD entries_by_owner[FTL_DIE_MAX];
+
+    memset(entries_by_owner, 0, sizeof(entries_by_owner));
 
     for (BYTE j = 0U; j < m->job.batch_count; j++)
     {
@@ -605,28 +727,41 @@ static BOOL mig_batch_prepare_commit(mig_handle_s *m)
                 }
                 const DWORD lba = bp->cw_lba[p][cw];
 
-                if (mig_lba_is_usable(m, lba) == false)
+                if (mig_lba_is_usable(lba) == false)
                 {
                     continue;
                 }
-                if (l2p_is_ready(m->cache, lba) == false)
+                if (l2p_is_ready_owner(lba) == false)
                 {
-                    const DWORD progress = l2p_line_progress(m->cache, lba);
+                    const DWORD progress = l2p_line_progress(l2p_cache_owner(lba), lba);
 
                     SSD_DISCARD(mig_job_wait(m, MIGRATE_ABORT_L2P_LOAD_TIMEOUT, progress));
                     return false;
                 }
-                entries++;
+
+                const BYTE owner_die = l2p_region_owner_die(lba_to_global_region(lba));
+
+                entries_by_owner[owner_die]++;
             }
         }
     }
 
-    if (jrn_reserve(m->journal, (WORD)entries) == false)
+    for (BYTE die = 0U; die < FTL_DIE_MAX; die++)
     {
-        const DWORD progress = jrn_persisted_seq(m->journal);
+        if (entries_by_owner[die] == 0U)
+        {
+            continue;
+        }
 
-        SSD_DISCARD(mig_job_wait(m, MIGRATE_ABORT_JRN_CAPACITY_TIMEOUT, progress));
-        return false;
+        l2p_jrn_s *jrn = ftl_ctx_get(die)->journal;
+
+        if (jrn_reserve(jrn, entries_by_owner[die]) == false)
+        {
+            const DWORD progress = jrn_persisted_seq(jrn);
+
+            SSD_DISCARD(mig_job_wait(m, MIGRATE_ABORT_JRN_CAPACITY_TIMEOUT, progress));
+            return false;
+        }
     }
 
     timer_deadline_clear(&m->job.external_deadline);
@@ -667,7 +802,15 @@ static ftl_status_e mig_batch_build_cmds(mig_handle_s *m, BYTE n, fc_cmd_s *cmds
 
         const ftl_page_cfg_s *cfg = FTL_PAGE_CFG_DATA(ftl_lba_page(base));
 
-        const ftl_status_e st = ftl_async_write_pair_cmd(&cmds[j], bp->dst, &m->batch_buf[j][0][0], FTL_CACHE_FULL_CW, op, cfg);
+        ftl_pair_write_s write;
+
+        write.out_cmd   = &cmds[j];
+        write.pba       = bp->dst;
+        write.cw_bitmap = FTL_CACHE_FULL_CW;
+        write.operation = op;
+        write.cfg       = cfg;
+
+        const ftl_status_e st = ftl_async_write_pair_cmd(&write, &m->batch_buf[j][0][0]);
 
         if (st != FTL_OK)
         {
@@ -696,7 +839,7 @@ static BOOL mig_batch_alloc_dst(mig_handle_s *m, BYTE n)
 {
     for (BYTE j = 0U; j < n; j++)
     {
-        if (alc_super_open_alloc_pair(m->alloc, ALC_SUPER_ALLOC_COLD, m->job.batch[j].dst) != FTL_OK)
+        if (alc_super_open_alloc_pair(mig_dst_alc(m), ALC_SUPER_ALLOC_COLD, m->job.batch[j].dst) != FTL_OK)
         {
             mig_batch_rewind_dst(m, j);
             return false;
@@ -711,52 +854,51 @@ static BOOL mig_batch_alloc_dst(mig_handle_s *m, BYTE n)
  * @brief 提交单个 plane 的页级映射（Journal→L2P→BST）。调用前已做就绪/容量前置。
  * 普通路径传 m 的字段、batch 路径传 batch 页的字段，故按数组传入。
  *
- * @param m       job（更新有效计数与 migrated）。
- * @param plane   本 plane 下标。
- * @param bitmap  逐 CW 有效位（flat 绝对编号，bit = plane*CW_NUM+cw）。
- * @param cw_lba  逐 CW 的扇区 LBA（未写过 = FTL_LBA_INVALID）。
- * @param src     各 plane 的源 PBA。
- * @param dst     各 plane 的目标 PBA。
+ * @param m     job（更新有效计数与 migrated）。
+ * @param plane 本 plane 下标。
+ * @param meta  逐 plane 数组视图（bitmap / cw_lba / src / dst）。
  */
-static void mig_plane_meta_commit(mig_handle_s *m, BYTE plane, const DWORD bitmap[PLANE_NUM], const DWORD cw_lba[PLANE_NUM][CW_NUM], const DWORD src[PLANE_NUM], const DWORD dst[PLANE_NUM])
+static void SSD_CODE_FAST mig_plane_meta_commit(mig_handle_s *m, BYTE plane, const mig_plane_meta_s *meta)
 {
     for (BYTE cw = 0U; cw < CW_NUM; cw++)
     {
-        if ((bitmap[plane] & ftl_cw_bit(plane, cw)) == 0U)
+        if ((meta->bitmap[plane] & ftl_cw_bit(plane, cw)) == 0U)
         {
             continue;
         }
 
-        const DWORD lba = cw_lba[plane][cw];
+        const DWORD lba = meta->cw_lba[plane][cw];
 
-        if (mig_lba_is_usable(m, lba) == false)
+        if (mig_lba_is_usable(lba) == false)
         {
             continue;
         }
 
         DWORD cur;
 
-        if (l2p_read(m->cache, lba, &cur) != FTL_OK)
+        if (l2p_read_owner(lba, &cur) != FTL_OK)
         {
             mig_job_abort(m, MIGRATE_ABORT_L2P_READ_FAIL);
             return;
         }
 
-        const DWORD src_cw = pba_with_cw(src[plane], cw);
+        const DWORD src_cw = pba_with_cw(meta->src[plane], cw);
 
         if (cur != src_cw)
         {
             continue; /* host 写 / TRIM 已生效 */
         }
 
-        const DWORD dst_cw = pba_with_cw(dst[plane], cw);
+        const DWORD dst_cw = pba_with_cw(meta->dst[plane], cw);
+        l2p_jrn_s  *jrn    = mig_jrn_for_lba(lba);
 
-        if (jrn_append(m->journal, lba, src_cw, dst_cw) == false)
+        if (jrn_append(jrn, lba, src_cw, dst_cw) == false)
         {
             mig_job_abort(m, MIGRATE_ABORT_JRN_APPEND_FAIL);
             return;
         }
-        if (l2p_write(m->cache, lba, dst_cw) != FTL_OK)
+        jrn_watermark_update(jrn);
+        if (l2p_write_owner(lba, dst_cw) != FTL_OK)
         {
             mig_job_abort(m, MIGRATE_ABORT_L2P_WRITE_FAIL);
             return;
@@ -765,8 +907,11 @@ static void mig_plane_meta_commit(mig_handle_s *m, BYTE plane, const DWORD bitma
         const WORD src_gblock = ftl_gblock(plane, m->job.victim.plane_blocks[plane]);
         const WORD dst_gblock = ftl_pba_gblock(dst_cw);
 
+        // 源块在 victim die；目的块按 PBA 的 die 记账（GC 目的 die 可以跨 die）。
+        const ftl_ctx_s *dst_ftl = ftl_ctx_get(pba_to_die(dst_cw));
+
         ftl_block_sub_valid_if_live(&m->alloc->blocks[src_gblock]);
-        ftl_block_add_valid(&m->alloc->blocks[dst_gblock]);
+        ftl_block_add_valid(&dst_ftl->alloc->blocks[dst_gblock]);
         m->job.migrated++;
     }
 }
@@ -821,15 +966,15 @@ static BOOL mig_read_settle_step(mig_handle_s *m)
         // 下轮重扫（重扫幂等：ready 命中不记账、不动 access_count）。
         for (BYTE cw = 0U; cw < CW_NUM; cw++)
         {
-            if (mig_lba_is_usable(m, m->job.cw_lba[plane][cw]) == false)
+            if (mig_lba_is_usable(m->job.cw_lba[plane][cw]) == false)
             {
                 continue;
             }
-            if (l2p_is_ready(m->cache, m->job.cw_lba[plane][cw]) == false)
+            if (l2p_is_ready_owner(m->job.cw_lba[plane][cw]) == false)
             {
                 // 加载在飞不计提交卡死，但**必须**计入独立的等待上限：
                 // 加载永久卡住时 job 否则永不中止。
-                const DWORD progress = l2p_line_progress(m->cache, m->job.cw_lba[plane][cw]);
+                const DWORD progress = l2p_line_progress(l2p_cache_owner(m->job.cw_lba[plane][cw]), m->job.cw_lba[plane][cw]);
 
                 SSD_DISCARD(mig_job_wait(m, MIGRATE_ABORT_L2P_LOAD_TIMEOUT, progress));
                 return true;
@@ -844,12 +989,12 @@ static BOOL mig_read_settle_step(mig_handle_s *m)
         {
             DWORD cur;
 
-            if (mig_lba_is_usable(m, m->job.cw_lba[plane][cw]) == false)
+            if (mig_lba_is_usable(m->job.cw_lba[plane][cw]) == false)
             {
                 continue;
             }
             // 用**该 CW 自己的 META** 查，仍指向 (本页, 本 CW) 才算有效
-            if ((l2p_read(m->cache, m->job.cw_lba[plane][cw], &cur) == FTL_OK) && (cur == pba_with_cw(m->job.src[plane], cw)))
+            if ((l2p_read_owner(m->job.cw_lba[plane][cw], &cur) == FTL_OK) && (cur == pba_with_cw(m->job.src[plane], cw)))
             {
                 m->job.cw_bitmap[plane] |= ftl_cw_bit(plane, cw);
             }
@@ -1050,7 +1195,7 @@ static BOOL mig_read_step(mig_handle_s *m)
 
         // 只有普通 GC/预测搬移走 batch；静态 WL 的 high-wear 目标选块与连续页假设
         // 冲突；room 已蕴含：SB 开着、所有 plane 的 page0 已成功、剩余 ≥4 页。
-        if ((m->job.batch_mode == false) && (m->job.dst_high_wear == false) && (m->state.batch_disabled == false) && (alc_super_open_room(m->alloc, FTL_TEMP_COLD) >= MIG_BATCH_PAGES))
+        if ((m->job.batch_mode == false) && (m->job.dst_high_wear == false) && (m->state.batch_disabled == false) && (alc_super_open_room(mig_dst_alc(m), FTL_TEMP_COLD) >= MIG_BATCH_PAGES))
         {
             m->job.batch_mode = true;
         }
@@ -1100,7 +1245,7 @@ static BOOL mig_read_step(mig_handle_s *m)
         // L2P 未动，下轮 GC 再来）——**不得**先擦后搬。
         // 静态 WL 走 high-wear 变体：目标取擦除最多的空闲块。
         const alc_super_alloc_mode_e dst_mode = m->job.dst_high_wear ? ALC_SUPER_ALLOC_COLD_HIGH_WEAR : ALC_SUPER_ALLOC_COLD;
-        const ftl_status_e           dst_st   = alc_super_open_alloc_pair(m->alloc, dst_mode, m->job.dst);
+        const ftl_status_e           dst_st   = alc_super_open_alloc_pair(mig_dst_alc(m), dst_mode, m->job.dst);
 
         if (dst_st != FTL_OK)
         {
@@ -1156,9 +1301,9 @@ static ftl_status_e mig_write_submit(mig_handle_s *m)
     // page0 异步写屏障：同 plane 的 page>0 必须等 page0 成功。
     // 若该 plane 的 page0 本来无数据，先写一页零补齐（不映射），再重试本页——
     // 这样 full rebuild 的「page0 空白⇒整块空白」捷径仍然成立。
-    if ((pba_to_page(m->job.dst[m->job.plane]) > 0U) && (alc_super_open_pba_state(m->alloc, FTL_TEMP_COLD, m->job.dst[m->job.plane]) != ALC_SUPER_PBA_OPEN_PAGE0_DONE))
+    if ((pba_to_page(m->job.dst[m->job.plane]) > 0U) && (alc_super_open_pba_state(mig_dst_alc(m), FTL_TEMP_COLD, m->job.dst[m->job.plane]) != ALC_SUPER_PBA_OPEN_PAGE0_DONE))
     {
-        const DWORD pba0 = super_block_page_pba(m->topo, &m->alloc->cold_sb, m->job.plane, 0U);
+        const DWORD pba0 = super_block_page_pba(alc_topo(mig_dst_alc(m)), &mig_dst_alc(m)->cold_sb, m->job.plane, 0U);
         fc_cmd_s   *zero_cmd;
 
         const ftl_status_e zst = ftl_async_write_page_cw(&zero_cmd, pba0, s_zero_page, ftl_cw_plane_mask(m->job.plane), FTL_PAGE_CFG_DATA(0U)); /* 已知 LBA ⇒ META 非 FF，page0 不算空白 */
@@ -1209,9 +1354,9 @@ static BOOL mig_write_settle_step(mig_handle_s *m)
             {
                 continue;
             }
-            if (l2p_is_ready(m->cache, m->job.cw_lba[plane][cw]) == false)
+            if (l2p_is_ready_owner(m->job.cw_lba[plane][cw]) == false)
             {
-                const DWORD progress = l2p_line_progress(m->cache, m->job.cw_lba[plane][cw]);
+                const DWORD progress = l2p_line_progress(l2p_cache_owner(m->job.cw_lba[plane][cw]), m->job.cw_lba[plane][cw]);
 
                 SSD_DISCARD(mig_job_wait(m, MIGRATE_ABORT_L2P_LOAD_TIMEOUT, progress));
                 return true;
@@ -1223,28 +1368,58 @@ static BOOL mig_write_settle_step(mig_handle_s *m)
         // migrate 里同步刷 Journal（那会在 service 调用栈里再开完成泵）。
         // ⚠ wait_ms 必须等容量也拿到才清：否则每轮 L2P ready 都会重置等待超时，
         // Journal 永久无容量时 job 永不中止。
-        const BYTE n_entries = ftl_cw_bitmap_popcount(m->job.cw_bitmap[plane]);
+        WORD entries_by_owner[FTL_DIE_MAX];
 
-        if (jrn_reserve(m->journal, n_entries) == false)
+        memset(entries_by_owner, 0, sizeof(entries_by_owner));
+
+        for (BYTE cw = 0U; cw < CW_NUM; cw++)
         {
-            const DWORD progress = jrn_persisted_seq(m->journal);
+            if ((m->job.cw_bitmap[plane] & ftl_cw_bit(plane, cw)) == 0U)
+            {
+                continue;
+            }
 
-            SSD_DISCARD(mig_job_wait(m, MIGRATE_ABORT_JRN_CAPACITY_TIMEOUT, progress));
-            return true;
+            const DWORD lba       = m->job.cw_lba[plane][cw];
+            const BYTE  owner_die = l2p_region_owner_die(lba_to_global_region(lba));
+
+            entries_by_owner[owner_die]++;
+        }
+
+        for (BYTE die = 0U; die < FTL_DIE_MAX; die++)
+        {
+            if (entries_by_owner[die] == 0U)
+            {
+                continue;
+            }
+
+            l2p_jrn_s *jrn = ftl_ctx_get(die)->journal;
+
+            if (jrn_reserve(jrn, entries_by_owner[die]) == false)
+            {
+                const DWORD progress = jrn_persisted_seq(jrn);
+
+                SSD_DISCARD(mig_job_wait(m, MIGRATE_ABORT_JRN_CAPACITY_TIMEOUT, progress));
+                return true;
+            }
         }
 
         timer_deadline_clear(&m->job.external_deadline); /* L2P 与 Journal 容量均已就绪 */
 
-        mig_plane_meta_commit(m, plane, m->job.cw_bitmap, m->job.cw_lba, m->job.src, m->job.dst);
+        mig_plane_meta_s meta;
+
+        meta.bitmap = m->job.cw_bitmap;
+        meta.cw_lba = m->job.cw_lba;
+        meta.src    = m->job.src;
+        meta.dst    = m->job.dst;
+
+        mig_plane_meta_commit(m, plane, &meta);
 
         if (m->job.aborted)
         {
             return false;
         }
 
-        // GC/WL 的 Journal 追加同样推进水位；漏掉会让 journal 只靠 T2/T3 触发 CP，
-        // 大量搬移时可能撞 ring_full（新背压路径会把 host 写停到超时）。
-        jrn_watermark_update(m->journal);
+        // 每条迁移条目的水位已在 mig_plane_meta_commit 里按 owner Journal 推进。
     }
 
     m->job.write_ok = false;
@@ -1351,7 +1526,7 @@ static BOOL mig_write_settle_batch_step(mig_handle_s *m)
     {
         if (m->job.aborted)
         {
-            SSD_DISCARD(alc_super_close(m->alloc, FTL_TEMP_COLD));
+            SSD_DISCARD(alc_super_close(mig_dst_alc(m), FTL_TEMP_COLD));
         }
         return true;
     }
@@ -1360,9 +1535,16 @@ static BOOL mig_write_settle_batch_step(mig_handle_s *m)
     {
         const mig_batch_page_s *bp = &m->job.batch[j];
 
+        mig_plane_meta_s meta;
+
+        meta.bitmap = bp->cw_bitmap;
+        meta.cw_lba = bp->cw_lba;
+        meta.src    = bp->src;
+        meta.dst    = bp->dst;
+
         for (BYTE p = 0U; p < PLANE_NUM; p++)
         {
-            mig_plane_meta_commit(m, p, bp->cw_bitmap, bp->cw_lba, bp->src, bp->dst);
+            mig_plane_meta_commit(m, p, &meta);
 
             if (m->job.aborted)
             {
@@ -1371,7 +1553,7 @@ static BOOL mig_write_settle_batch_step(mig_handle_s *m)
         }
     }
 
-    jrn_watermark_update(m->journal);
+    // 每条迁移条目的水位已在 mig_plane_meta_commit 里按 owner Journal 推进。
 
     m->job.batch_count   = 0U;
     m->job.batch_mode    = false;
@@ -1409,7 +1591,7 @@ static void mig_write_handle_callback(mig_handle_s *m, fc_cmd_s *cmd, const fc_c
             return;
         }
 
-        alc_super_open_note_page_programmed(m->alloc, FTL_TEMP_COLD, m->job.dummy_pba);
+        alc_super_open_note_page_programmed(mig_dst_alc(m), FTL_TEMP_COLD, m->job.dummy_pba);
         m->job.phase = MIG_WRITE; /* 重试原 page>0 的写 */
         mig_job_step(m);
         return;
@@ -1428,7 +1610,7 @@ static void mig_write_handle_callback(mig_handle_s *m, fc_cmd_s *cmd, const fc_c
     }
 
     // page0 异步写屏障：只记**本 plane**；另一 plane 可能没有数据、page0 仍未编程。
-    alc_super_open_note_page_programmed(m->alloc, FTL_TEMP_COLD, m->job.dst[m->job.plane]);
+    alc_super_open_note_page_programmed(mig_dst_alc(m), FTL_TEMP_COLD, m->job.dst[m->job.plane]);
 
     m->job.write_ok = true;
     m->job.phase    = MIG_WRITE_SETTLE;
@@ -1464,7 +1646,7 @@ static void mig_write_batch_handle_callback(mig_handle_s *m, fc_cmd_s *cmd, cons
     {
         if (m->job.batch_cleanup_done == false)
         {
-            SSD_DISCARD(alc_super_close(m->alloc, FTL_TEMP_COLD));
+            SSD_DISCARD(alc_super_close(mig_dst_alc(m), FTL_TEMP_COLD));
             m->state.counters.batch_aborts++;
             m->job.batch_cleanup_done = true;
         }
@@ -1711,7 +1893,7 @@ static void mig_job_time_note(mig_handle_s *m)
 
 /**
  * @brief 中止 job：不擦 victim、不动 L2P、不移除 closed 条目（源数据仍有效，下轮重试）。
- * 默认档限流打一行 abort；逐 plane 源块号属诊断细节，降到 LOGD。
+ * 预期原因（背压/超时/满盘）只在 debug 档可见；真错误 LOGE + 限流。
  *
  * @param m      job。
  * @param reason 中止原因（枚举；日志字符串由 mig_abort_name 给出）。
@@ -1736,7 +1918,22 @@ static void mig_job_abort(mig_handle_s *m, mig_abort_e reason)
         const WORD g1 = (PLANE_NUM > 1U) ? mig_victim_get_gblock(m, 1U) : UINT16_MAX;
 
         SSD_DISCARD(fc_cmd_status_str(m->job.last_fc_status, stbuf, sizeof(stbuf)));
-        LOGW_RATE(mig_abort_log_is_due(), s_abort_suppressed, LOG_TAG_MIG "abort kind=%s g0=%hu g1=%hu phase=%d page=%hhu plane=%hhu — %s fc=0x%08lx(%s)", mig_kind_name(m->job.kind), g0, g1, m->job.phase, m->job.page, m->job.plane, mig_abort_name(reason), m->job.last_fc_status, stbuf);
+
+        if (mig_abort_is_expected(reason) != false)
+        {
+            LOGD(LOG_TAG_MIG "abort kind=%s g0=%hu g1=%hu phase=%d page=%hhu plane=%hhu — %s fc=0x%08lx(%s)\r\n", mig_kind_name(m->job.kind), g0, g1, m->job.phase, m->job.page, m->job.plane, mig_abort_name(reason), m->job.last_fc_status, stbuf);
+        }
+        else if ((g0 != UINT16_MAX) && (m->state.abort_log_gblock == g0))
+        {
+            // 同一 victim 反复 abort：只计重复次数，不重复打行（实体去重）。
+            m->state.abort_log_repeat++;
+        }
+        else
+        {
+            LOGE(LOG_TAG_MIG "abort kind=%s g0=%hu g1=%hu phase=%d page=%hhu plane=%hhu — %s fc=0x%08lx(%s) repeat=%lu\r\n", mig_kind_name(m->job.kind), g0, g1, m->job.phase, m->job.page, m->job.plane, mig_abort_name(reason), m->job.last_fc_status, stbuf, m->state.abort_log_repeat);
+            m->state.abort_log_gblock = g0;
+            m->state.abort_log_repeat = 0U;
+        }
     }
 
 #if SSD_STATS_ENABLE
@@ -2125,6 +2322,7 @@ static void mig_job_start(mig_handle_s *m, const super_block_s *victim, mig_kind
     m->job.victim         = *victim;
     m->job.victim.is_open = false; /* 本引擎只处理 Closed SB（见 allocator.h） */
     m->job.kind           = kind;
+    m->job.dst_die        = mig_pick_dst_die(m, kind);
     m->job.log_reason     = reason;
     m->job.log_triggers   = triggers;
 #if SSD_STATS_ENABLE
@@ -2172,7 +2370,7 @@ static BOOL mig_flush_jrn_step(mig_handle_s *m)
     // Journal 持久性失败 pending（页写失败 ⇒ 条目已丢）：
     // 在 CP 确认当前 L2P 已落盘之前，任何 victim 都不许擦——包括本 job 没有搬移
     // 任何 CW（migrated == 0）的情况，因为上一次 job 的迁移映射可能只在 RAM 里。
-    if (jrn_has_write_failure(m->journal))
+    if (mig_any_journal_write_failure() != false)
     {
         mig_job_abort(m, MIGRATE_ABORT_JRN_WRITE_PENDING); /* [待上板] */
         return false;
@@ -2181,24 +2379,28 @@ static BOOL mig_flush_jrn_step(mig_handle_s *m)
     // F10 契约：搬移条目先落盘再擦 victim。journal 是 write-back（page_buf
     // 攒满才 flush），掉电落在"条目未落盘 + victim 已擦除"窗口 ⇒ 恢复回放指向
     // 已擦除块 = 数据损坏。
-    // ⚠ 屏障**不看本 job 的 migrated**：上一个 job 可能已提交映射后 abort，其条目
-    // 还在页缓冲里；空 victim 快路径同样要过这道闸（无条目时 jrn_handle 空转一步）。
-    jrn_handle(m->journal, NULL);
+    // 单 FTL 下迁移条目按 L2P region owner 分散到各 die 的 Journal，屏障必须覆盖
+    // **全部** owner Journal；不能只看本 data die 的 m->journal。
+    DWORD progress = 0U;
 
-    if (jrn_is_idle(m->journal) == false)
+    for (BYTE die = 0U; die < DIE_MAX; die++)
     {
-        // 有命令在飞不计提交卡死，但计入独立的等待上限：Journal job 永久卡住时
-        // job 否则永不中止。
-        const DWORD progress = jrn_persisted_seq(m->journal);
+        l2p_jrn_s *jrn = ftl_ctx_get(die)->journal;
 
-        SSD_DISCARD(mig_job_wait(m, MIGRATE_ABORT_JRN_FLUSH_TIMEOUT, progress));
-        return true;
-    }
-    if ((jrn_has_erase_pending(m->journal)) || (jrn_has_pending_entries(m->journal)))
-    {
-        // 想刷却刷不动（命令池空）⇒ 计卡死轮数；超限中止（**不擦 victim**）
-        SSD_DISCARD(mig_job_stall(m));
-        return true;
+        jrn_handle(jrn, NULL);
+        progress += jrn_persisted_seq(jrn);
+
+        if (jrn_is_idle(jrn) == false)
+        {
+            SSD_DISCARD(mig_job_wait(m, MIGRATE_ABORT_JRN_FLUSH_TIMEOUT, progress));
+            return true;
+        }
+        if ((jrn_has_erase_pending(jrn)) || (jrn_has_pending_entries(jrn)))
+        {
+            // 想刷却刷不动（命令池空）⇒ 计卡死轮数；超限中止（**不擦 victim**）
+            SSD_DISCARD(mig_job_stall(m));
+            return true;
+        }
     }
 
     timer_deadline_clear(&m->job.submit_deadline);
@@ -2229,7 +2431,7 @@ void mig_eval(mig_handle_s *m)
     // ④ host 饱和档：不跑 WL/predict，也不做普通周期求值；但 free 已跌破
     // GC 目标线时必须做水位 GC——否则 BUSY 会一直挡到 wbuf 分配失败（free≈1），
     // 那时已没有目的页可分配，只能 no-gain。目标 200 的水位因此形同虚设。
-    if ((m->state.level == BG_LEVEL_BUSY) && (m->alloc->free_count >= FREE_POOL_TARGET))
+    if ((m->state.level == BG_LEVEL_BUSY) && (alc_free_count_global(m->alloc) >= FREE_POOL_TARGET))
     {
         return;
     }
@@ -2537,7 +2739,12 @@ static BOOL mig_gc_begin(mig_handle_s *m, gc_benefit_mode_e mode, DWORD now_ms, 
         return false;
     }
 
-    if (jrn_has_write_failure(m->journal))
+    if (mig_device_any_active(m))
+    {
+        return false; /* 设备级单飞行：目的 cold SB 可以跨 die */
+    }
+
+    if (mig_any_journal_write_failure())
     {
         return false; /* L2P 尚未 durable：禁止回收，等 CP 清 pending */
     }
@@ -2615,7 +2822,12 @@ static BOOL mig_wl_begin(mig_handle_s *m)
         return false;
     }
 
-    if (jrn_has_write_failure(m->journal))
+    if (mig_device_any_active(m))
+    {
+        return false; /* 设备级单飞行：目的 cold SB 可以跨 die */
+    }
+
+    if (mig_any_journal_write_failure())
     {
         return false; /* L2P 尚未 durable：禁止回收，等 CP 清 pending */
     }
@@ -2628,7 +2840,7 @@ static BOOL mig_wl_begin(mig_handle_s *m)
 
     // 容量紧张时把单飞行引擎让给 GC：WL 只是磨损维护，GC 是前台写的前置条件。
     // （FREE_POOL_TARGET 也是 GC T1 的触发线；低于/等于它时不应再启动 WL。）
-    if (m->alloc->free_count <= FREE_POOL_TARGET)
+    if (alc_free_count_global(m->alloc) <= FREE_POOL_TARGET)
     {
         return false;
     }
@@ -2680,6 +2892,12 @@ static void mig_wl_eval(mig_handle_s *m)
 
     if (host_quiet)
     {
+        // 全局选一个 die（EC spread 最大者）；其余 die 本轮不跑 WL，避免各 die 同时搬移。
+        if (m->die != wl_pick_die_global(writes))
+        {
+            return;
+        }
+
         // 独立步骤：多守卫 + 选 victim，保留命名函数（H49 ⑤ 多语句 / 守卫）。
         SSD_DISCARD(mig_wl_begin(m));
     }
@@ -2717,7 +2935,12 @@ static BOOL mig_predict_begin(mig_handle_s *m)
         return false;
     }
 
-    if (jrn_has_write_failure(m->journal))
+    if (mig_device_any_active(m))
+    {
+        return false; /* 设备级单飞行：目的 cold SB 可以跨 die */
+    }
+
+    if (mig_any_journal_write_failure())
     {
         return false; /* L2P 尚未 durable：禁止回收，等 CP 清 pending */
     }
@@ -2833,11 +3056,12 @@ void mig_init(mig_handle_s *m, alc_s *alloc, l2p_jrn_s *journal, l2p_cache_s *ca
     // 前置条件：ftl_init 调本函数前已由 contract_check_handles 证明各容器非空
     // （cache / journal / alloc / total_writes 均为实例内嵌对象的地址）⇒ 不重复检查。
     memset(m, 0, sizeof(*m));
-    m->alloc        = alloc;
-    m->journal      = journal;
-    m->cache        = cache;
-    m->total_writes = total_writes;
-    m->topo         = alc_topo(alloc);
+    m->state.abort_log_gblock = UINT16_MAX;
+    m->alloc                  = alloc;
+    m->journal                = journal;
+    m->cache                  = cache;
+    m->total_writes           = total_writes;
+    m->topo                   = alc_topo(alloc);
     for (BYTE plane = 0U; plane < PLANE_NUM; plane++)
     {
         m->state.failure.fail_gblock[plane] = UINT16_MAX;
@@ -2899,7 +3123,8 @@ void mig_handle(mig_handle_s *m, bg_level_e level)
 
         // free 仍高于紧急线时按 OFF（不筛），因为 urgent 的语义是「写不进去」，
         // 不是「空闲补池」。
-        const gc_benefit_mode_e mode = (m->alloc->free_count <= FREE_POOL_EMERGENCY) ? GC_BENEFIT_EMERGENCY : GC_BENEFIT_OFF;
+        const DWORD             free_all = alc_free_count_global(m->alloc);
+        const gc_benefit_mode_e mode     = ((free_all <= FREE_POOL_EMERGENCY) || (m->alloc->free_count <= FREE_POOL_EMERGENCY)) ? GC_BENEFIT_EMERGENCY : GC_BENEFIT_OFF;
         SSD_DISCARD(mig_gc_begin(m, mode, now_ms, MIG_GC_START_URGENT, 0U));
 
         return;
@@ -2988,7 +3213,7 @@ void ftl_migrate_op_callback(ftl_ctx_s *ftl, const fc_cmd_status_s *completion, 
 
     // 实例由 ctx 反推（job 就长在实例里）；ftl 形参是 dispatch 解析出来的归属实例，
     // 二者必须一致——不一致说明派发归属错了。
-    ASSERT(ftl->mig_handle == m);
+    ASSERT((ftl->mig_handle == m) || (ftl->die == m->job.dst_die));
 
     // 孤儿 / 重复完成：job 已收尾或当前没有在飞命令 ⇒ 只释放命令，不改状态。
     // 否则迟到的完成会按新 job 的 phase 被误解释（同 read_recovery.c 的守卫）。

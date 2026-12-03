@@ -11,7 +11,7 @@
  *     不升全局介质布局版本；旧固件把这段当 padding 忽略。
  *   · 更新节拍：只随 CP 落盘（T3 10 s / journal 水位 1024 写）⇒ 掉电最多丢
  *     一个 CP 间隔的增量。
- *   · 归属：per-instance 字段写各自 die 的 CP；controller-wide 字段（上电时长 /
+ *   · 归属：per-die 后端 字段写各自 die 的 CP；controller-wide 字段（上电时长 /
  *     启动次数 / host 命令数）在每个 die 的块内复制，加载时取 max。
  *   · SSD_STATS_PERSIST_ENABLE=0 时只有介质结构定义，读写/计数函数整体不编译。
  */
@@ -44,7 +44,7 @@ typedef struct LIFETIME_DISK_S
     DWORD crc32;
     DWORD reserved;
 
-    /* per-instance（每个 die 自己的 CP 记录） */
+    /* per-die 后端（每个 die 自己的 CP 记录） */
     DWORD read_bytes_lo;
     DWORD read_bytes_hi;
     DWORD write_bytes_lo;
@@ -102,23 +102,23 @@ void lifetime_snapshot(BYTE inst, lifetime_disk_s *out);
  */
 void lifetime_get_bytes(QWORD *read_bytes, QWORD *write_bytes);
 
-/** @brief host 成功完成的 I/O 字节数（per-instance） */
+/** @brief host 成功完成的 I/O 字节数（per-die 后端） */
 void lifetime_note_host(BYTE inst, BOOL write, DWORD bytes);
 
 /** @brief host 命令成功完成计数（controller-wide） */
 void lifetime_note_cmd(lifetime_cmd_e cmd);
 
-/** @brief 读命令的 ECC 健康（per-instance）：纠正命令数 + UNC 事件 */
+/** @brief 读命令的 ECC 健康（per-die 后端）：纠正命令数 + UNC 事件 */
 void lifetime_note_read_health(BYTE inst, DWORD ecc_max, BOOL unc);
 
-/** @brief 页编程失败（per-instance） */
+/** @brief 页编程失败（per-die 后端） */
 void lifetime_note_program_fail(BYTE inst);
 
-/** @brief 块擦除失败（per-instance） */
+/** @brief 块擦除失败（per-die 后端） */
 void lifetime_note_erase_fail(BYTE inst);
 
 /**
- * @brief 打印终身计数（聚合 per-instance + controller-wide）
+ * @brief 打印终身计数（聚合 per-die 后端 + controller-wide）
  *
  * @param inst_count 有效实例数（主循环已知的 die 数）
  */

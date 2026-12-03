@@ -39,25 +39,6 @@ static BYTE s_page_scratch[FTL_DIE_MAX][FTL_READ_USER_SIZE];
 
 /* ── 文件级静态数据 ── */
 
-// 不可恢复读的限流日志：坏块上的 LBA 会被 host（文件系统元数据）反复读，
-// 逐次 LOGE 会写满 UART 并拖慢校验。5 s 一行 + suppressed；已 BAD 的块不再重复标坏。
-static DWORD s_rr_unrec_log_ms;
-
-static DWORD s_rr_unrec_suppressed;
-
-/* ── unrec ── */
-
-/**
- * @brief 判断不可恢复读日志是否该输出：5 s 一行；时钟缺失时每 64 条一行。
- *
- * @return true  本次输出
- *         false 限流中，本次只累加抑制计数
- */
-static BOOL rr_unrec_log_is_due(void)
-{
-    return log_rate_due(&s_rr_unrec_log_ms, &s_rr_unrec_suppressed, LOG_RATE_SLOW_INTERVAL_MS);
-}
-
 /* ── desc ── */
 
 /* 完成服务（ftl_read_recovery_op_callback 按 rr->stage 分派）
@@ -321,7 +302,7 @@ static rr_plane_step_e rr_select_plane(rr_handle_s *rr)
         {
             DWORD cur;
 
-            if (l2p_read(rr->cache, l, &cur) == FTL_AGAIN)
+            if (l2p_read_owner(l, &cur) == FTL_AGAIN)
             {
                 return RR_PLANE_WAIT; /* region 在加载：下轮再来 */
             }
@@ -410,7 +391,9 @@ static void rr_settle_plane(rr_handle_s *rr)
         }
         else
         {
-            LOGE_RATE(rr_unrec_log_is_due(), s_rr_unrec_suppressed, LOG_TAG_RR "unc lba=%lu pba=0x%08lx paa=0x%08lx g=%hu pl=%hhu bk=%hu pg=%hhu cw=%hhu retry=%hhu st=%s", lba, fail_pba, fail_paa, gblock, pba_to_plane(fail_pba), pba_to_block(fail_pba), pba_to_page(fail_pba), pba_to_cw(fail_pba), rr->retry_count, stbuf);
+            // 首次不可纠 ⇒ 立即标坏；同一块之后走 already_bad 的一次性日志。
+            // 每个坏块只在这里出现一次（实体天然去重），不再按时间限流。
+            LOGE(LOG_TAG_RR "unc lba=%lu pba=0x%08lx paa=0x%08lx g=%hu pl=%hhu bk=%hu pg=%hhu cw=%hhu retry=%hhu st=%s\r\n", lba, fail_pba, fail_paa, gblock, pba_to_plane(fail_pba), pba_to_block(fail_pba), pba_to_page(fail_pba), pba_to_cw(fail_pba), rr->retry_count, stbuf);
 
             // 首次不可纠：dump 与失败 PBA/LBA 相关的最近写轨迹（判二次编程/写后读坏）。
             alc_trace_dump(rr->alloc, lba, fail_pba);

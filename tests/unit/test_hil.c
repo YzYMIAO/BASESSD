@@ -129,8 +129,12 @@ static BOOL hil_wait(const ssd_req_s *req, DWORD timeout_ms)
 
         for (BYTE die = 0U; die < DIE_MAX; die++)
         {
-            ftl_service(g_ctrl.ftl[die]);
+            ftl_service(ftl_ctx_get(die));
         }
+
+        /* 与生产主循环一致：全局派发模式下 ftl_service 内部不再调 sched dispatch，
+         * 必须在这里补（sched bg / CP 设备步 / 设备级 L2P flush item）。 */
+        ftl_service_dispatch_all();
         ssd_controller_service(&g_ctrl);
 
         /* 与生产主循环一致：timer 表补 sched bg credit，CP/Journal/WL 才能推进；
@@ -149,19 +153,19 @@ static BOOL hil_wait(const ssd_req_s *req, DWORD timeout_ms)
  * wbuf/cache 仍可能持有在飞状态，必须一起判。 */
 static BOOL hil_ftl_idle(const ftl_ctx_s *ftl)
 {
-    return (ftl->cp_handle->active == 0U) && (ftl->cp_handle->waiting == 0U) && (ftl->mig_handle->job.active == 0U) && (ftl->mig_handle->job.waiting == 0U) && md_handle_is_idle(ftl->metadata_dir) && jrn_is_idle(ftl->journal) && wb_is_idle(ftl->wbuf) && (ftl->cache_stream.seq.write.count == 0U) && (ftl->cache_stream.seq.write_inflight == 0U) && (ftl->cache->inflight.load == 0U) && (ftl->cache->inflight.flush == 0U);
+    return (ftl->cp_handle->active == 0U) && (ftl->cp_handle->waiting == 0U) && (ftl->mig_handle->job.active == 0U) && (ftl->mig_handle->job.waiting == 0U) && md_handle_is_idle(ftl->metadata_dir) && jrn_is_idle(ftl->journal) && wb_is_idle(ftl->wbuf) && (ftl->dev->cache_stream.seq.write.count == 0U) && (ftl->dev->cache_stream.seq.write_inflight == 0U) && (ftl->cache->inflight.load == 0U) && (ftl->cache->inflight.flush == 0U);
 }
 
 /* 排空 FTL/FC 在飞资源；bg_suspend 恢复原值（与 /ftl/media/ 同口径）。
  * 超时先恢复 bg_suspend 再让 munit 失败：断言 longjmp 会跳过恢复，污染后续用例。 */
 static void hil_quiesce(void)
 {
-    ftl_ctx_s  *ftl       = g_ctrl.ftl[0];
-    const BOOL  saved     = ftl->flags.bg_suspend;
+    ftl_ctx_s  *ftl       = ftl_ctx_get(0);
+    const BOOL  saved     = ftl->dev->flags.bg_suspend;
     const DWORD t0        = platform_now_ms();
     BOOL        timed_out = false;
 
-    ftl->flags.bg_suspend = 1U;
+    ftl->dev->flags.bg_suspend = 1U;
 
     for (;;)
     {
@@ -171,7 +175,7 @@ static void hil_quiesce(void)
 
         for (BYTE die = 0U; die < DIE_MAX; die++)
         {
-            ftl_service(g_ctrl.ftl[die]);
+            ftl_service(ftl_ctx_get(die));
         }
 
         /* 与 ftl_ut_quiesce 同口径：主动推进 CP/MIG/metadata/Journal，不能只等
@@ -188,6 +192,10 @@ static void hil_quiesce(void)
         }
         md_handle(ftl->metadata_dir);
         jrn_handle(ftl->journal, NULL);
+
+        /* bg_suspend=1 时 sched bg 不跑，但设备级 CP epoch 提交与已登记的 L2P
+         * flush item 仍要派发（否则 CP 停在 CP_HDR_WRITE 等 epoch commit）。 */
+        ftl_service_dispatch_all();
 
         ssd_controller_service(&g_ctrl);
         ftl_service_pump();
@@ -220,8 +228,8 @@ static void hil_quiesce(void)
                          md_handle_is_idle(ftl->metadata_dir),
                          jrn_is_idle(ftl->journal),
                          wb_is_idle(ftl->wbuf),
-                         ftl->cache_stream.seq.write.count,
-                         ftl->cache_stream.seq.write_inflight,
+                         ftl->dev->cache_stream.seq.write.count,
+                         ftl->dev->cache_stream.seq.write_inflight,
                          ftl->cache->inflight.load,
                          ftl->cache->inflight.flush,
                          ftl_op_req_count(),
@@ -229,7 +237,7 @@ static void hil_quiesce(void)
                          (g_ctrl.trim_req != NULL));
     }
 
-    ftl->flags.bg_suspend = saved;
+    ftl->dev->flags.bg_suspend = saved;
     munit_assert_false(timed_out);
 }
 
@@ -239,7 +247,7 @@ static void *hil_setup(const MunitParameter params[], void *data)
     SSD_DISCARD(data);
 
     munit_assert_int(g_ctrl.state, ==, SSD_CONTROLLER_READY);
-    munit_assert_not_null(g_ctrl.ftl[0]);
+    munit_assert_not_null(ftl_ctx_get(0));
     hil_trace_begin();
     return NULL;
 }
@@ -250,7 +258,7 @@ static void hil_teardown(void *fixture)
     hil_quiesce();
 }
 
-static void hil_req_init(ssd_req_s *req, ssd_req_opcode_e opcode, QWORD lba, DWORD count, void *buffer, size_t buffer_size)
+static void hil_req_init(ssd_req_s *req, ssd_req_opcode_e opcode, DWORD lba, DWORD count, void *buffer, size_t buffer_size)
 {
     memset(req, 0, sizeof(*req));
     req->opcode      = opcode;
@@ -264,11 +272,11 @@ static void hil_req_init(ssd_req_s *req, ssd_req_opcode_e opcode, QWORD lba, DWO
  * Controller 状态 / 初始化 / 校验（不碰 NAND）
  * ══════════════════════════════════════════════════════════════════ */
 
-/* state_machine — 状态机合法/非法转换与 NULL 守卫。
+/* state_machine — 状态机合法/非法转换。
  *
- * 覆盖：RESET→INITIALIZING→READY→FAILED；RESET→READY 与 FAILED→READY 被忽略；
- *       state_transition(NULL, …) 不崩。
- * 判据：非法转换必须保持现态、FAILED 为终态；否则失效设备可能被重新放行。 */
+ * 覆盖：RESET→INITIALIZING→READY→FAILED；RESET→READY 与 FAILED→READY 被忽略。
+ * 判据：非法转换必须保持现态、FAILED 为终态；否则失效设备可能被重新放行。
+ * controller 非空是调用者契约（ASSERT），不再测 NULL。 */
 
 static MunitResult test_hil_state_machine(const MunitParameter params[], void *data)
 {
@@ -296,10 +304,7 @@ static MunitResult test_hil_state_machine(const MunitParameter params[], void *d
     ssd_controller_state_transition(&c, SSD_CONTROLLER_READY);
     munit_assert_int(c.state, ==, SSD_CONTROLLER_FAILED);
 
-    /* NULL 守卫：不得解引用，也不得改变任何状态。 */
-    ssd_controller_state_transition(NULL, SSD_CONTROLLER_READY);
-
-    hil_trace_detail("state: RESET->READY ignored; INITIALIZING->READY; READY->FAILED; FAILED->READY ignored; NULL no-op");
+    hil_trace_detail("state: RESET->READY ignored; INITIALIZING->READY; READY->FAILED; FAILED->READY ignored");
     hil_trace_summary("hil state: legal transitions applied; illegal/FAILED ignored");
 
     return MUNIT_OK;
@@ -315,10 +320,16 @@ static MunitResult test_hil_init_ready(const MunitParameter params[], void *data
     SSD_DISCARD(params);
     SSD_DISCARD(data);
 
-    ssd_ctl_s c;
+    ssd_ctl_s  c;
+    ftl_ctx_s *route[FTL_DIE_MAX];
+
+    for (BYTE die = 0U; die < DIE_MAX; die++)
+    {
+        route[die] = ftl_ctx_get(die);
+    }
 
     memset(&c, 0, sizeof(c));
-    munit_assert_int(ssd_controller_init(&c, g_ctrl.ftl), ==, SSD_STATUS_OK);
+    munit_assert_int(ssd_controller_init(&c, route), ==, SSD_STATUS_OK);
     munit_assert_int(c.state, ==, SSD_CONTROLLER_READY);
     munit_assert_uint32(c.host_lba_max, ==, FTL_LBA_MAX);
 
@@ -386,57 +397,6 @@ static MunitResult test_hil_init_topo_mismatch(const MunitParameter params[], vo
     return MUNIT_OK;
 }
 
-/* host_req_table — host tag 表分配/释放/owner。
- *
- * 覆盖：填满 SSD_HOST_ENTRY_NUM 个 entry（tag=下标）→ alloc 返回 NULL；
- *       释放 tag0 → CLI 可再分配。
- * 判据：tag 必须唯一且 free 后 entry 归零；否则 USB/CLI 会复用旧请求。 */
-
-static MunitResult test_hil_host_req_table(const MunitParameter params[], void *data)
-{
-    SSD_DISCARD(params);
-    SSD_DISCARD(data);
-
-    ssd_host_req_table_s table;
-    ssd_host_entry_s    *entries[SSD_HOST_ENTRY_NUM];
-
-    ssd_host_req_table_init(&table);
-
-    for (BYTE i = 0U; i < SSD_HOST_ENTRY_NUM; i++)
-    {
-        entries[i] = ssd_host_req_table_alloc(&table, SSD_HOST_OWNER_USB);
-        munit_assert_not_null(entries[i]);
-        munit_assert_uint8(entries[i]->tag, ==, i);
-        munit_assert_uint8(entries[i]->owner, ==, SSD_HOST_OWNER_USB);
-    }
-    munit_assert_uint32(table.used, ==, SSD_HOST_ENTRY_NUM);
-    munit_assert_ptr_null(ssd_host_req_table_alloc(&table, SSD_HOST_OWNER_CLI));
-
-    ssd_host_req_table_free(&table, entries[0]);
-    ssd_host_entry_s *reused = ssd_host_req_table_alloc(&table, SSD_HOST_OWNER_CLI);
-
-    munit_assert_not_null(reused);
-    munit_assert_uint8(reused->tag, ==, 0U);
-    munit_assert_uint8(reused->owner, ==, SSD_HOST_OWNER_CLI);
-    munit_assert_uint32(table.used, ==, SSD_HOST_ENTRY_NUM);
-
-    /* free 会 memset entry；owner/tag 必须在 free 前取快照。 */
-    const BYTE reused_tag   = reused->tag;
-    const BYTE reused_owner = reused->owner;
-
-    for (BYTE i = 0U; i < SSD_HOST_ENTRY_NUM; i++)
-    {
-        ssd_host_req_table_free(&table, entries[i]);
-    }
-    munit_assert_uint32(table.used, ==, 0U);
-    munit_assert_uint8(entries[1]->in_use, ==, 0U);
-
-    hil_trace_detail("host req table: depth=%u full; tag0 freed -> CLI alloc tag=%hhu owner=%hhu; free all -> used=%hhu", SSD_HOST_ENTRY_NUM, reused_tag, reused_owner, table.used);
-    hil_trace_summary("hil host req table: full reject, free/realloc/free-all ok");
-
-    return MUNIT_OK;
-}
-
 /* host_io — entry + mutex 唯一所有者。
  *
  * 覆盖：begin 分配 entry/mutex；另一前端 begin → BUSY 但 entry 已占；
@@ -450,7 +410,7 @@ static MunitResult test_hil_host_io(const MunitParameter params[], void *data)
 
     ssd_ctl_s c;
     memset(&c, 0, sizeof(c));
-    ssd_host_req_table_init(&c.host_req_table);
+    memset(&c.host_req_table, 0, sizeof(c.host_req_table));
 
     ssd_host_io_s usb_io;
     ssd_host_io_s cli_io;
@@ -458,23 +418,24 @@ static MunitResult test_hil_host_io(const MunitParameter params[], void *data)
     memset(&cli_io, 0, sizeof(cli_io));
 
     munit_assert_int(ssd_host_io_begin(&cli_io, &c, SSD_HOST_OWNER_CLI), ==, SSD_STATUS_OK);
-    munit_assert_true(ssd_host_io_active(&cli_io));
-    munit_assert_not_null(ssd_host_io_request(&cli_io));
-    munit_assert_true(ssd_host_mutex_is_held(&c.host_req_table));
+    munit_assert_not_null(cli_io.entry);
+    munit_assert_uint8(cli_io.entry->tag, ==, 0U);
+    munit_assert_uint8(cli_io.entry->owner, ==, SSD_HOST_OWNER_CLI);
+    munit_assert_int(c.host_req_table.mutex_owner, !=, SSD_HOST_OWNER_NONE);
     munit_assert_uint32(c.host_req_table.used, ==, 1U);
 
     /* 另一前端：entry 已分配，但 mutex 被 CLI 持有 ⇒ BUSY。 */
     munit_assert_int(ssd_host_io_begin(&usb_io, &c, SSD_HOST_OWNER_USB), ==, SSD_STATUS_BUSY);
-    munit_assert_true(ssd_host_io_active(&usb_io));
+    munit_assert_not_null(usb_io.entry);
     munit_assert_uint32(c.host_req_table.used, ==, 2U);
 
     ssd_host_io_end(&usb_io);
-    munit_assert_false(ssd_host_io_active(&usb_io));
+    munit_assert_ptr_null(usb_io.entry);
     munit_assert_uint32(c.host_req_table.used, ==, 1U);
 
     ssd_host_io_end(&cli_io);
     ssd_host_io_end(&cli_io); /* 幂等 */
-    munit_assert_false(ssd_host_mutex_is_held(&c.host_req_table));
+    munit_assert_int(c.host_req_table.mutex_owner, ==, SSD_HOST_OWNER_NONE);
     munit_assert_uint32(c.host_req_table.used, ==, 0U);
 
     /* 表满：begin 返回 BUSY 且不持有 entry。 */
@@ -484,28 +445,36 @@ static MunitResult test_hil_host_io(const MunitParameter params[], void *data)
     for (BYTE i = 0U; i < SSD_HOST_ENTRY_NUM; i++)
     {
         munit_assert_int(ssd_host_io_begin(&ios[i], &c, SSD_HOST_OWNER_CLI), ==, SSD_STATUS_OK);
+        munit_assert_uint8(ios[i].entry->tag, ==, i);
+        munit_assert_uint8(ios[i].entry->owner, ==, SSD_HOST_OWNER_CLI);
     }
 
     ssd_host_io_s extra;
     memset(&extra, 0, sizeof(extra));
     munit_assert_int(ssd_host_io_begin(&extra, &c, SSD_HOST_OWNER_CLI), ==, SSD_STATUS_BUSY);
-    munit_assert_false(ssd_host_io_active(&extra));
+    munit_assert_ptr_null(extra.entry);
     munit_assert_uint32(c.host_req_table.used, ==, SSD_HOST_ENTRY_NUM);
 
-    for (BYTE i = 0U; i < SSD_HOST_ENTRY_NUM; i++)
+    /* 释放 tag0 后必须能原地复用。 */
+    ssd_host_io_end(&ios[0]);
+    munit_assert_uint32(c.host_req_table.used, ==, SSD_HOST_ENTRY_NUM - 1U);
+
+    ssd_host_io_s reused;
+    memset(&reused, 0, sizeof(reused));
+    munit_assert_int(ssd_host_io_begin(&reused, &c, SSD_HOST_OWNER_CLI), ==, SSD_STATUS_OK);
+    munit_assert_uint8(reused.entry->tag, ==, 0U);
+    ssd_host_io_end(&reused);
+
+    for (BYTE i = 1U; i < SSD_HOST_ENTRY_NUM; i++)
     {
         ssd_host_io_end(&ios[i]);
     }
     ssd_host_io_end(&extra);
 
     munit_assert_uint32(c.host_req_table.used, ==, 0U);
-    munit_assert_false(ssd_host_mutex_is_held(&c.host_req_table));
+    munit_assert_int(c.host_req_table.mutex_owner, ==, SSD_HOST_OWNER_NONE);
 
-    /* 未 begin 就 submit 必须拒绝，不能裸调 controller。 */
-    ssd_host_io_s idle;
-    memset(&idle, 0, sizeof(idle));
-    munit_assert_int(ssd_host_io_submit(&idle), ==, SSD_STATUS_BUSY);
-
+    /* 未 begin 就 submit 是契约错误（ASSERT），不再构造该负例。 */
     hil_trace_detail("host io: mutex conflict -> entry kept + BUSY; end idempotent; table full -> no entry");
     hil_trace_summary("hil host io: entry/mutex lifecycle held");
 
@@ -564,11 +533,10 @@ static MunitResult test_hil_submit_not_ready(const MunitParameter params[], void
     ssd_controller_state_transition(&c, SSD_CONTROLLER_INITIALIZING);
     ssd_controller_state_transition(&c, SSD_CONTROLLER_FAILED);
     munit_assert_int(ssd_controller_submit(&c, &req), ==, SSD_STATUS_INVALID_ARGUMENT);
-    munit_assert_int(ssd_controller_submit(NULL, &req), ==, SSD_STATUS_INVALID_ARGUMENT);
-    munit_assert_int(ssd_controller_submit(&g_ctrl, NULL), ==, SSD_STATUS_INVALID_ARGUMENT);
 
-    hil_trace_detail("submit not ready: RESET/FAILED -> INVALID_ARGUMENT; NULL controller/request -> INVALID_ARGUMENT");
-    hil_trace_summary("hil submit: non-READY / NULL inputs rejected");
+    /* controller/request 非空是调用者契约（ASSERT），不再作为返回码负例。 */
+    hil_trace_detail("submit not ready: RESET/FAILED -> INVALID_ARGUMENT");
+    hil_trace_summary("hil submit: non-READY rejected");
 
     return MUNIT_OK;
 }
@@ -654,7 +622,7 @@ static MunitResult test_hil_is_complete(const MunitParameter params[], void *dat
 /* write_read_roundtrip — 经 controller 的真实写读闭环。
  *
  * 覆盖：尾窗 4 LBA 写 → 不 flush 立即读回逐字节一致。
- * 判据：早回执/读覆盖路径必须返回新数据；sub_requests_remaining 归零证明组完成一次。 */
+ * 判据：早回执/读覆盖路径必须返回新数据；group_done 置位证明组完成一次。 */
 
 static MunitResult test_hil_write_read_roundtrip(const MunitParameter params[], void *data)
 {
@@ -673,7 +641,7 @@ static MunitResult test_hil_write_read_roundtrip(const MunitParameter params[], 
     munit_assert_int(ssd_controller_submit(&g_ctrl, &req), ==, SSD_STATUS_OK);
     munit_assert_true(hil_wait(&req, HIL_IO_TIMEOUT_MS));
     munit_assert_int(req.completion_status, ==, SSD_STATUS_OK);
-    munit_assert_uint32(req.sub_requests_remaining, ==, 0U);
+    munit_assert_true(req.group_done);
 
     memset(s_hil_rd, 0, sizeof(s_hil_rd));
     hil_req_init(&req, SSD_REQUEST_READ, lba, HIL_IO_LBAS, s_hil_rd, sizeof(s_hil_rd));
@@ -682,7 +650,7 @@ static MunitResult test_hil_write_read_roundtrip(const MunitParameter params[], 
     munit_assert_int(req.completion_status, ==, SSD_STATUS_OK);
     munit_assert_memory_equal(sizeof(s_hil_wr), s_hil_wr, s_hil_rd);
 
-    hil_trace_detail("write/read: lba=%lu count=%u bytes=%u sub_requests_remaining=%lu status=%d; memory equal", lba, HIL_IO_LBAS, sizeof(s_hil_wr), req.sub_requests_remaining, req.completion_status);
+    hil_trace_detail("write/read: lba=%lu count=%u bytes=%u group_done=%d status=%d; memory equal", lba, HIL_IO_LBAS, sizeof(s_hil_wr), (int)req.group_done, req.completion_status);
     hil_trace_summary("hil io: write->read byte-equal lba=%lu count=%u", lba, HIL_IO_LBAS);
 
     return MUNIT_OK;
@@ -904,7 +872,7 @@ static void hil_age_request(ssd_req_s *req)
 /* request_timeout_latched — 超时后迟到完成不得覆盖 TIMEOUT。
  *
  * READ/WRITE 的到期检测在前端（usb_msc / cli），HIL 直接调 mark_timeout
- * 构造「已回执但 FTL 仍在飞」的状态；泵完后迟到完成只能递减 sub_requests_remaining。
+ * 构造「已回执但 FTL 仍在飞」的状态；泵完后迟到完成只置 group_done。
  * 判据：completion_status 保持 TIMEOUT、complete_flag 保持 1、最终可 reclaim。 */
 static MunitResult test_hil_request_timeout_latched(const MunitParameter params[], void *data)
 {
@@ -929,14 +897,14 @@ static MunitResult test_hil_request_timeout_latched(const MunitParameter params[
     munit_assert_int(req->completion_status, ==, SSD_STATUS_TIMEOUT);
     munit_assert_uint8(req->complete_flag, ==, 1U);
 
-    hil_quiesce(); /* 泵完在飞写；迟到完成走 on_sub_request_complete 的 timed_out 分支 */
+    hil_quiesce(); /* 泵完在飞写；迟到完成走 ssd_request_group_complete 的 timed_out 分支 */
 
-    munit_assert_uint32(req->sub_requests_remaining, ==, 0U);
+    munit_assert_true(req->group_done);
     munit_assert_int(req->completion_status, ==, SSD_STATUS_TIMEOUT);
     munit_assert_uint8(req->complete_flag, ==, 1U);
     munit_assert_true(ssd_controller_request_can_release(&g_ctrl, req));
 
-    hil_trace_detail("timeout latch: late completion decremented sub_requests_remaining, status stayed TIMEOUT, can_release");
+    hil_trace_detail("timeout latch: late completion set group_done, status stayed TIMEOUT, can_release");
     hil_trace_summary("hil timeout: latched TIMEOUT not overwritten by late completion");
 
     return MUNIT_OK;
@@ -1097,12 +1065,12 @@ static MunitResult test_hil_instance_init_twice(const MunitParameter params[], v
 #else
     hil_trace_begin();
 
-    munit_assert_int(ftl_instance_init(0U), ==, FTL_ERROR);
+    munit_assert_int(ftl_ctx_init(0U), ==, FTL_ERROR);
 
     /* 第二次 device_init 是 no-op：不得改变 controller READY / 实例状态。 */
     ftl_device_init();
     munit_assert_int(g_ctrl.state, ==, SSD_CONTROLLER_READY);
-    munit_assert_not_null(g_ctrl.ftl[0]);
+    munit_assert_not_null(ftl_ctx_get(0));
 
     hil_trace_detail("instance init twice: duplicate -> FTL_ERROR; device_init no-op; controller still READY");
     hil_trace_summary("ftl init: duplicate instance_init rejected in release");
@@ -1117,7 +1085,6 @@ MunitTest g_hil_contract_tests[] = {
     {              "init_ready",               test_hil_init_ready, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
     {       "init_missing_slot",        test_hil_init_missing_slot, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
     {      "init_topo_mismatch",       test_hil_init_topo_mismatch, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {          "host_req_table",           test_hil_host_req_table, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
     {                 "host_io",                  test_hil_host_io, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
     {            "lba_range_ok",             test_hil_lba_range_ok, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
     {        "submit_not_ready",         test_hil_submit_not_ready, hil_setup, hil_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},

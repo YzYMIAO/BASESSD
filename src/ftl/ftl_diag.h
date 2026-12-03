@@ -24,9 +24,6 @@ void ftl_contract_verify(const ftl_ctx_s *ftl);
 /** @brief 注册模块级 stats（mig / alloc / stream / journal / gc / rr）。 */
 void ftl_stats_register_modules(ftl_ctx_s *ftl);
 
-/** @brief 注册 scheduler stats（必须在 ftl_sched_init 之后调用）。 */
-void ftl_stats_register_sched(ftl_ctx_s *ftl);
-
 /**
  * @brief 断言终端的 FTL 现场钩子（强符号覆盖 assertion.c 的弱默认）。
  */

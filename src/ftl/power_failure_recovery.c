@@ -52,6 +52,7 @@ typedef enum PFR_PLAN_E
 typedef struct PFR_BOOT_SCAN_S
 {
     const cp_header_s *cp;
+    pfr_plan_e         plan; /* 由扫描结果判出的恢复计划（与扫描结果同生命周期） */
     WORD               cp_idx;
     jrn_page_ref_s     ring;
     BOOL               has_cp;
@@ -61,6 +62,15 @@ typedef struct PFR_BOOT_SCAN_S
 } pfr_boot_scan_s;
 
 /* 块元数据表：显式携带「对账到哪一步」，顺序由阶段函数固定。 */
+/* 全局恢复两阶段：prepare 只扫 CP/加载块表；replay 统一回放 Journal。
+ * 数组按 die 索引，避免一个 die 的 Journal replay 被另一个 die 后加载的 CP 快照覆盖。 */
+static pfr_boot_scan_s s_pfr_scan[FTL_DIE_MAX];
+static BOOL            s_pfr_prepared[FTL_DIE_MAX];
+static BOOL            s_pfr_restored[FTL_DIE_MAX];
+
+// barrier 共识回滚用的 Header 暂存：单线程 boot 串行调用，避免 2 KB 栈帧。
+static cp_header_s s_pfr_probe_hdr;
+
 typedef struct PFR_BLOCK_TABLE_S
 {
     WORD *word; /* 指向 cp_handle->hdr.block_words（FTL_BLOCK_TOTAL 项） */
@@ -99,6 +109,7 @@ typedef struct PFR_LEDGER_RESULT_S
     BOOL  ctx_ok;
     BYTE  fail_reason;
     DWORD fail_pba;
+    DWORD journal_entries; /* 回放条数（SNAPSHOT 保持 0） */
 } pfr_ledger_result_s;
 
 /* ── 前向声明（按新布局：被后文调用；环断点取声明少的方向） ── */
@@ -143,7 +154,7 @@ static BOOL pfr_closed_sb_add(ftl_ctx_s *ftl, WORD g, BYTE temperature)
     }
     plane_blocks[ftl_gblock_plane(g)] = ftl_gblock_block(g);
 
-    if (alc_super_closed_add(&ftl->alloc, plane_blocks, temperature) == FTL_BLOCK_NO_SB)
+    if (alc_super_closed_add(ftl->alloc, plane_blocks, temperature) == FTL_BLOCK_NO_SB)
     {
         LOGE(LOG_TAG_BLK "closed_sb_list full, g=%hu dropped\r\n", g);
         return false;
@@ -323,7 +334,7 @@ static void pfr_format_reset_bad_map(alc_s *alloc, BYTE old_bad[BBT_BITMAP_SIZE]
  */
 static ftl_status_e pfr_format_verify_blocks(ftl_ctx_s *ftl)
 {
-    alc_s *alloc  = &ftl->alloc;
+    alc_s *alloc  = ftl->alloc;
     DWORD  tested = 0U;
     DWORD  bad    = 0U;
 
@@ -346,7 +357,7 @@ static ftl_status_e pfr_format_verify_blocks(ftl_ctx_s *ftl)
         }
 
         // 唯一判据：擦除命令成功。carve 假定 Free 块是空白的，擦成功即为空白。
-        const DWORD epba = pba_make(alloc->ch, alloc->ce, alloc->lun, block, plane, 0U, 0U);
+        const DWORD epba = pba_make(alloc->die, block, plane, 0U, 0U);
         const BOOL  ok   = (ftl_sync_erase_block(epba) == FTL_OK);
 
         tested++;
@@ -386,9 +397,9 @@ static void pfr_refill_spare_pools(ftl_ctx_s *ftl)
 {
     for (BYTE p = 0U; p < PLANE_NUM; p++)
     {
-        SSD_DISCARD(alc_spare_refill_from_free(&ftl->alloc, p));
+        SSD_DISCARD(alc_spare_refill_from_free(ftl->alloc, p));
 
-        const WORD n = alc_spare_get_count(&ftl->alloc, p);
+        const WORD n = alc_spare_get_count(ftl->alloc, p);
 
         LOGW_IF(n < FTL_SPARE_POOL_PER_PLANE, LOG_TAG_BLK "spare plane%hhu=%hu/%u (Free pool 不足)\r\n", p, n, FTL_SPARE_POOL_PER_PLANE);
     }
@@ -406,7 +417,7 @@ static void pfr_refill_spare_pools(ftl_ctx_s *ftl)
  */
 static void pfr_reset_blocks(ftl_ctx_s *ftl)
 {
-    alc_s *alloc = &ftl->alloc;
+    alc_s *alloc = ftl->alloc;
 
     for (WORD g = 0U; g < FTL_BLOCK_TOTAL; g++)
     {
@@ -462,7 +473,7 @@ static BYTE pfr_scan_write_pointer(const ftl_ctx_s *ftl, BYTE plane, WORD block)
 {
     // 快路径：page 0 是擦除页 ⇒ 整块空白（顺序追加 + page0 失败即关 SB，后续页不可达）。
     // 这把空闲块扫描从 64 页降到 1 页；若将来允许 page0 失败后继续写，必须恢复全块扫描。
-    DWORD first = pba_make(ftl->topo.ch, ftl->topo.ce, ftl->topo.lun, block, plane, 0U, 0U);
+    DWORD first = pba_make(ftl->die, block, plane, 0U, 0U);
 
     if (ftl_page_is_blank(first))
     {
@@ -476,7 +487,7 @@ static BYTE pfr_scan_write_pointer(const ftl_ctx_s *ftl, BYTE plane, WORD block)
                 break;
             }
 
-            DWORD addr = pba_make(ftl->topo.ch, ftl->topo.ce, ftl->topo.lun, block, plane, page, 0U);
+            DWORD addr = pba_make(ftl->die, block, plane, page, 0U);
 
             if (ftl_page_is_blank(addr) == false)
             {
@@ -493,7 +504,7 @@ static BYTE pfr_scan_write_pointer(const ftl_ctx_s *ftl, BYTE plane, WORD block)
 
     for (BYTE page = 1U; page < PAGES_PER_BLOCK; page++)
     {
-        DWORD addr = pba_make(ftl->topo.ch, ftl->topo.ce, ftl->topo.lun, block, plane, page, 0U);
+        DWORD addr = pba_make(ftl->die, block, plane, page, 0U);
 
         if (ftl_page_is_blank(addr))
         {
@@ -549,17 +560,17 @@ static void pfr_stats_report(const pfr_stats_s *stats)
  */
 static void pfr_valid_add(void *ctx, DWORD pba, BOOL *ok)
 {
-    ftl_ctx_s *ftl = ((pfr_replay_ctx_s *)ctx)->ftl;
+    SSD_DISCARD(ctx);
 
     const WORD g = ftl_pba_gblock(pba);
 
-    if (g >= FTL_BLOCK_TOTAL)
+    if ((g >= FTL_BLOCK_TOTAL) || (pba_to_die(pba) >= DIE_MAX))
     {
         *ok = false;
         return;
     }
 
-    bst_block_s *b = &ftl->alloc.blocks[g];
+    bst_block_s *b = &ftl_ctx_get(pba_to_die(pba))->alloc->blocks[g];
 
     if (ftl_block_is_bad(b))
     {
@@ -583,18 +594,17 @@ static void pfr_valid_add(void *ctx, DWORD pba, BOOL *ok)
 static void pfr_valid_remove(void *ctx, DWORD pba, BOOL *ok)
 {
     pfr_replay_ctx_s *rctx  = (pfr_replay_ctx_s *)ctx;
-    ftl_ctx_s        *ftl   = rctx->ftl;
     pfr_stats_s      *stats = rctx->stats;
 
     const WORD g = ftl_pba_gblock(pba);
 
-    if (g >= FTL_BLOCK_TOTAL)
+    if ((g >= FTL_BLOCK_TOTAL) || (pba_to_die(pba) >= DIE_MAX))
     {
         *ok = false;
         return;
     }
 
-    bst_block_s *b = &ftl->alloc.blocks[g];
+    bst_block_s *b = &ftl_ctx_get(pba_to_die(pba))->alloc->blocks[g];
 
     if (ftl_block_is_bad(b))
     {
@@ -633,7 +643,7 @@ static void pfr_valid_remove(void *ctx, DWORD pba, BOOL *ok)
  */
 static BOOL pfr_build_pools(ftl_ctx_s *ftl, const pfr_block_table_s *tbl)
 {
-    alc_s *alloc = &ftl->alloc;
+    alc_s *alloc = ftl->alloc;
 
     ASSERT(tbl->probed);
 
@@ -720,8 +730,7 @@ static BOOL pfr_build_pools(ftl_ctx_s *ftl, const pfr_block_table_s *tbl)
  * （只计 L2P 仍指向本页本 CW 的真有效 CW，覆盖/torn 页不计；无常驻位图）。
  *
  * @param ftl         FTL 实例
- * @param plane       物理 plane 号
- * @param block       plane 内的物理块号
+ * @param g           flat 全局块号（plane / block 由 ftl_gblock_* 单点解码）
  * @param pages_written 已写页数（来自 pfr_scan_write_pointer；调用者已跳过 0）
  * @param temperature 块温度（FTL_TEMP_HOT / FTL_TEMP_COLD）
  * @param stats       统计（只累加 closed / l2p_read_errors / l2p_degraded_cw / valid_cw）
@@ -729,10 +738,11 @@ static BOOL pfr_build_pools(ftl_ctx_s *ftl, const pfr_block_table_s *tbl)
  * @note Policy B 下配对不再需要被恢复——两 plane 的块各自独立归位即可，故本函数按
  * **单个物理块** 建一条 Closed 条目，另一 plane 记 FTL_BLOCK_NO_PLANE 哨兵。
  */
-static BOOL pfr_close_block(ftl_ctx_s *ftl, BYTE plane, WORD block, BYTE pages_written, BYTE temperature, pfr_stats_s *stats)
+static BOOL pfr_close_block(ftl_ctx_s *ftl, WORD g, BYTE pages_written, BYTE temperature, pfr_stats_s *stats)
 {
-    alc_s *const alloc = &ftl->alloc;
-    const WORD   g     = ftl_gblock(plane, block);
+    alc_s *const alloc = ftl->alloc;
+    const BYTE   plane = ftl_gblock_plane(g);
+    const WORD   block = ftl_gblock_block(g);
 
     // 退化单 plane 条目的构造与快照恢复同源（C2）。列表满（结构上不应发生）⇒ 放弃本块。
     if (pfr_closed_sb_add(ftl, g, temperature) == false)
@@ -747,7 +757,7 @@ static BOOL pfr_close_block(ftl_ctx_s *ftl, BYTE plane, WORD block, BYTE pages_w
     for (WORD page = 0U; page < pages_written; page++)
     {
         // 条目只含本 plane 的块号 ⇒ 页基址直接由 (block, plane, page) 构造。
-        DWORD pba = pba_make(ftl->topo.ch, ftl->topo.ce, ftl->topo.lun, block, plane, page, 0U);
+        DWORD pba = pba_make(ftl->die, block, plane, page, 0U);
 
         // 读失败 / 全页无写过 CW → 该页不可用，跳过。
         // CW 级映射：逐 CW 从页内 META（= OOB 反向映射）取回扇区 LBA。
@@ -761,7 +771,7 @@ static BOOL pfr_close_block(ftl_ctx_s *ftl, BYTE plane, WORD block, BYTE pages_w
         {
             // ⚠ 先校验不可信 META LBA 再使用：FTL_LBA_INVALID / 越界都不查表
             // （H29；全全局化后坏值可能落进另一个合法区间）。
-            if ((cw_lba[cw] == FTL_LBA_INVALID) || ((QWORD)cw_lba[cw] >= L2P_GLOBAL_LBA_MAX) || (lba_routes_to(cw_lba[cw], ftl->topo) == false))
+            if ((cw_lba[cw] == FTL_LBA_INVALID) || (cw_lba[cw] >= L2P_GLOBAL_LBA_MAX))
             {
                 continue;
             }
@@ -822,17 +832,18 @@ static BOOL pfr_close_block(ftl_ctx_s *ftl, BYTE plane, WORD block, BYTE pages_w
  */
 static BOOL pfr_materialize_pba(void *ctx, DWORD pba)
 {
-    ftl_ctx_s *ftl = ((pfr_replay_ctx_s *)ctx)->ftl;
+    SSD_DISCARD(ctx);
 
-    // journal 条目来自介质（H29 不可信输入）：先校验 PBA 属于本实例且字段合法，
-    // 否则会把 valid_count 记到别的块，而 L2P 存下一个越界地址。
-    if ((pba_is_valid(pba) == false) || (pba_to_ch(pba) != ftl->topo.ch) || (pba_to_ce(pba) != ftl->topo.ce) || (pba_to_lun(pba) != ftl->topo.lun))
+    // journal 条目来自介质（H29 不可信输入）：owner Journal 可以引用任意 data die
+    // 的 PBA；按 pba_to_die() 路由到该 die 的 allocator 记账。
+    if ((pba_is_valid(pba) == false) || (pba_to_die(pba) >= DIE_MAX))
     {
         return false; /* block_ctx.ok=false ⇒ 调用者回退 full metadata rebuild */
     }
 
-    alc_s     *alloc = &ftl->alloc;
-    const WORD g     = ftl_pba_gblock(pba);
+    ftl_ctx_s *target = ftl_ctx_get(pba_to_die(pba));
+    alc_s     *alloc  = target->alloc;
+    const WORD g      = ftl_pba_gblock(pba);
 
     if (g >= FTL_BLOCK_TOTAL || pfr_block_is_fixed(g))
     {
@@ -845,7 +856,7 @@ static BOOL pfr_materialize_pba(void *ctx, DWORD pba)
     {
         return true; /* 坏块不记账；数据已不可信 */
     }
-    if (md_block_is_metadata(ftl->metadata_dir, ftl_gblock_plane(g), ftl_gblock_block(g)))
+    if (md_block_is_metadata(target->metadata_dir, ftl_gblock_plane(g), ftl_gblock_block(g)))
     {
         return false; /* journal 不应指向 L2P 日志块 */
     }
@@ -866,7 +877,7 @@ static BOOL pfr_materialize_pba(void *ctx, DWORD pba)
             ftl_block_clear_valid(b);
             ftl_block_set_temp(b, FTL_TEMP_HOT);
             ftl_block_set_sb(b, FTL_BLOCK_NO_SB);
-            return pfr_closed_sb_add(ftl, g, FTL_TEMP_HOT);
+            return pfr_closed_sb_add(target, g, FTL_TEMP_HOT);
 
         case FTL_BLOCK_STATE_FREE:
         case FTL_BLOCK_STATE_NONE:
@@ -876,7 +887,7 @@ static BOOL pfr_materialize_pba(void *ctx, DWORD pba)
             ftl_block_clear_valid(b);
             ftl_block_set_temp(b, FTL_TEMP_HOT);
             ftl_block_set_sb(b, FTL_BLOCK_NO_SB);
-            return pfr_closed_sb_add(ftl, g, FTL_TEMP_HOT);
+            return pfr_closed_sb_add(target, g, FTL_TEMP_HOT);
 
         default:
             return false;
@@ -900,7 +911,7 @@ static BOOL pfr_materialize_pba(void *ctx, DWORD pba)
  */
 static BOOL pfr_restore_blocks(ftl_ctx_s *ftl, pfr_block_table_s *tbl)
 {
-    alc_s *alloc = &ftl->alloc;
+    alc_s *alloc = ftl->alloc;
     WORD  *words = tbl->word;
 
     // 第 1 遍：先全量校验。任何非法 word 必须在**改动任何状态之前**拒绝——
@@ -1120,7 +1131,7 @@ BYTE pfr_test_scan_write_pointer(const ftl_ctx_s *ftl, BYTE plane, WORD block)
  */
 static void pfr_probe_blocks(ftl_ctx_s *ftl, pfr_block_table_s *tbl, pfr_stats_s *stats)
 {
-    alc_s *alloc = &ftl->alloc;
+    alc_s *alloc = ftl->alloc;
     WORD  *words = tbl->word;
 
     tbl->probed   = true;
@@ -1158,7 +1169,7 @@ static void pfr_probe_blocks(ftl_ctx_s *ftl, pfr_block_table_s *tbl, pfr_stats_s
 
             for (BYTE page = 0U; page < PAGES_PER_BLOCK; page++)
             {
-                DWORD pba = pba_make(ftl->topo.ch, ftl->topo.ce, ftl->topo.lun, block, plane, page, 0U);
+                DWORD pba = pba_make(ftl->die, block, plane, page, 0U);
 
                 if (ftl_page_is_blank(pba) == false)
                 {
@@ -1208,7 +1219,7 @@ static void pfr_probe_blocks(ftl_ctx_s *ftl, pfr_block_table_s *tbl, pfr_stats_s
         // ⚠ 残余风险：page 0 写失败、后续页写成功、且相关 journal 条目全部丢失时，
         // 本探测会漏判。窗口极窄（要求 GC 首页写失败 + 末页 journal 丢失），
         // 且被复用的块内容已无 L2P 引用；接受并在注释登记。
-        DWORD pba0 = pba_make(ftl->topo.ch, ftl->topo.ce, ftl->topo.lun, block, plane, 0U, 0U);
+        DWORD pba0 = pba_make(ftl->die, block, plane, 0U, 0U);
 
         if (ftl_page_is_blank(pba0))
         {
@@ -1222,7 +1233,7 @@ static void pfr_probe_blocks(ftl_ctx_s *ftl, pfr_block_table_s *tbl, pfr_stats_s
                     break;
                 }
 
-                DWORD pba = pba_make(ftl->topo.ch, ftl->topo.ce, ftl->topo.lun, block, plane, page, 0U);
+                DWORD pba = pba_make(ftl->die, block, plane, page, 0U);
 
                 if (ftl_page_is_blank(pba) == false)
                 {
@@ -1241,7 +1252,7 @@ static void pfr_probe_blocks(ftl_ctx_s *ftl, pfr_block_table_s *tbl, pfr_stats_s
         ftl_block_clear_valid(b);
         ftl_block_set_sb(b, FTL_BLOCK_NO_SB);
 
-        SSD_DISCARD(pfr_close_block(ftl, plane, block, PAGES_PER_BLOCK, FTL_TEMP_HOT, stats));
+        SSD_DISCARD(pfr_close_block(ftl, g, PAGES_PER_BLOCK, FTL_TEMP_HOT, stats));
         stats->anomalies++;
     }
 
@@ -1260,7 +1271,7 @@ static void pfr_probe_blocks(ftl_ctx_s *ftl, pfr_block_table_s *tbl, pfr_stats_s
  */
 static void pfr_rebuild_closed_sb_list(ftl_ctx_s *ftl, pfr_stats_s *stats)
 {
-    alc_s *alloc = &ftl->alloc;
+    alc_s *alloc = ftl->alloc;
 
     // Policy B：**逐 plane 独立扫描**——两 plane 的块不再同号。配对只在写入时由
     // allocator 创建，之后从不被查找（multi-plane 读的两个 PBA 各自从 L2P 查；
@@ -1317,7 +1328,7 @@ static void pfr_rebuild_closed_sb_list(ftl_ctx_s *ftl, pfr_stats_s *stats)
             // 部分写块是否曾是一对，强行恢复 Open SB 会让后续 multi-plane 写落到错误的
             // plane1 块。整块交 GC 迁移其有效页——安全性等价（块不会被当空白复用），
             // 代价是掉电后多一次 GC 搬移。
-            if (pfr_close_block(ftl, plane, block, np, FTL_TEMP_HOT, stats))
+            if (pfr_close_block(ftl, g, np, FTL_TEMP_HOT, stats))
             {
                 stats->closed++;
             }
@@ -1371,7 +1382,7 @@ static void pfr_ledger_finish(ftl_ctx_s *ftl, const jrn_page_ref_s *ring, DWORD 
     pfr_refill_spare_pools(ftl);
     jrn_resume(ftl->journal, ring, floor_seq);
     cp_timer_reset(ftl->cp_handle);
-    md_log_area_restore(ftl->metadata_dir, &ftl->alloc);
+    md_log_area_restore(ftl->metadata_dir, ftl->alloc);
 }
 
 /**
@@ -1380,18 +1391,17 @@ static void pfr_ledger_finish(ftl_ctx_s *ftl, const jrn_page_ref_s *ring, DWORD 
  * replay 只要进入本阶段就执行——即使块元数据恢复失败，回退的 full rebuild
  * 也要靠回放后的 L2P 反查 valid_count。返回 false 表示快照结果不可用。
  *
- * @param ftl         实例
- * @param scan        扫描结果
- * @param plan        SNAPSHOT 或 REPLAY
- * @param tbl         块表（restore/probe 会写 word，probe 置 probed）
- * @param stats       统计（只累加）
- * @param out         失败现场（供 fallback 日志）
- * @param out_entries 输出：journal 回放条数（SNAPSHOT 保持 0）
+ * @param ftl   实例
+ * @param scan  扫描结果（含恢复计划 scan->plan）
+ * @param tbl   块表（restore/probe 会写 word，probe 置 probed）
+ * @param stats 统计（只累加）
+ * @param out   失败现场 + 回放条数（供 fallback 日志）
  * @return true 快照可用；false 调用者回退 full metadata rebuild
  */
-static BOOL pfr_ledger_snapshot(ftl_ctx_s *ftl, const pfr_boot_scan_s *scan, pfr_plan_e plan, pfr_block_table_s *tbl, pfr_stats_s *stats, pfr_ledger_result_s *out, DWORD *out_entries)
+static BOOL pfr_ledger_snapshot(ftl_ctx_s *ftl, const pfr_boot_scan_s *scan, pfr_block_table_s *tbl, pfr_stats_s *stats, pfr_ledger_result_s *out)
 {
-    const cp_header_s *cp = scan->cp;
+    const cp_header_s *cp   = scan->cp;
+    const pfr_plan_e   plan = scan->plan;
 
     /* Journal 扫描读失败 ⇒ replay 的判定依据不可信（可能把损坏页当成“无更多
      * 条目”）。不能继续声称快照 restored，必须回退 full metadata rebuild
@@ -1404,9 +1414,13 @@ static BOOL pfr_ledger_snapshot(ftl_ctx_s *ftl, const pfr_boot_scan_s *scan, pfr
         return false;
     }
 
-    // ① 块元数据快照恢复（若已加载）。第 1 遍全量校验，非法 word 不改任何状态。
-    tbl->restored = (tbl->loaded != false) && pfr_restore_blocks(ftl, tbl);
-    out->ctx_ok   = tbl->restored;
+    // ① 块元数据快照恢复（若已加载）。prepare 阶段可能已恢复（load-all 早于
+    // journal replay-all）；未恢复时这里补做。第 1 遍全量校验，非法 word 不改状态。
+    if ((tbl->loaded != false) && (tbl->restored == false))
+    {
+        tbl->restored = pfr_restore_blocks(ftl, tbl);
+    }
+    out->ctx_ok = tbl->restored;
 
     if (plan == PFR_PLAN_REPLAY)
     {
@@ -1434,10 +1448,10 @@ static BOOL pfr_ledger_snapshot(ftl_ctx_s *ftl, const pfr_boot_scan_s *scan, pfr
         l2p_cmt_set_enabled(ftl->cache, false);
         const BOOL replay_ok = (jrn_replay(ftl->journal, ftl->cache, cp->journal_sequence, &entry_count, (tbl->restored != false) ? &block_ctx : NULL) == FTL_OK);
         l2p_cmt_set_enabled(ftl->cache, true);
-        *out_entries     = entry_count;
-        out->replay_ok   = replay_ok;
-        out->fail_pba    = block_ctx.fail_pba;
-        out->fail_reason = block_ctx.fail_reason;
+        out->journal_entries = entry_count;
+        out->replay_ok       = replay_ok;
+        out->fail_pba        = block_ctx.fail_pba;
+        out->fail_reason     = block_ctx.fail_reason;
 
         if (replay_ok == false)
         {
@@ -1462,7 +1476,7 @@ static BOOL pfr_ledger_snapshot(ftl_ctx_s *ftl, const pfr_boot_scan_s *scan, pfr
                 {
                     continue;
                 }
-                if ((live == 0U) || ftl_block_is_bad(&ftl->alloc.blocks[g]) || (ftl->alloc.blocks[g].valid_count != 0U))
+                if ((live == 0U) || ftl_block_is_bad(&ftl->alloc->blocks[g]) || (ftl->alloc->blocks[g].valid_count != 0U))
                 {
                     continue;
                 }
@@ -1476,9 +1490,9 @@ static BOOL pfr_ledger_snapshot(ftl_ctx_s *ftl, const pfr_boot_scan_s *scan, pfr
 
             if (bad_n != 0U)
             {
-                const bst_state_e st = ftl_block_state(&ftl->alloc.blocks[first_g]);
+                const bst_state_e st = ftl_block_state(&ftl->alloc->blocks[first_g]);
 
-                LOGE(LOG_TAG_BLK "count/dir mismatch: %hu block(s) referenced but valid_count=0; first g=%hu live=%hu st=%s bad=%hu\r\n", bad_n, first_g, first_liv, ftl_block_state_name(st), ftl->alloc.bad_count);
+                LOGE(LOG_TAG_BLK "count/dir mismatch: %hu block(s) referenced but valid_count=0; first g=%hu live=%hu st=%s bad=%hu\r\n", bad_n, first_g, first_liv, ftl_block_state_name(st), ftl->alloc->bad_count);
                 out->ctx_ok = false;
             }
         }
@@ -1486,7 +1500,7 @@ static BOOL pfr_ledger_snapshot(ftl_ctx_s *ftl, const pfr_boot_scan_s *scan, pfr
         // 回放期「减到 0 被跳过」的现场：非 0 才打一行。
         if (stats->sub_zero != 0U)
         {
-            const bst_state_e zst = (stats->sub_zero_g < FTL_BLOCK_TOTAL) ? ftl_block_state(&ftl->alloc.blocks[stats->sub_zero_g]) : FTL_BLOCK_STATE_NONE;
+            const bst_state_e zst = (stats->sub_zero_g < FTL_BLOCK_TOTAL) ? ftl_block_state(&ftl->alloc->blocks[stats->sub_zero_g]) : FTL_BLOCK_STATE_NONE;
 
             LOGW(LOG_TAG_BLK "replay: %lu sub-at-zero kept (not fatal); first g=%hu st=%s live=%hu\r\n", stats->sub_zero, stats->sub_zero_g, ftl_block_state_name(zst), (stats->sub_zero_g < FTL_BLOCK_TOTAL) ? md_live_count(ftl->metadata_dir, stats->sub_zero_g) : 0U);
         }
@@ -1574,11 +1588,11 @@ ftl_status_e pfr_media_format(ftl_ctx_s *ftl, BOOL verify)
     ftl_cache_seq_drop(ftl);
 
     // 旧 L2P flush 登记属于擦除前的介质状态，格式化后不得再提交。
-    ftl_sched_l2p_flush_reset(&ftl->sched);
+    ftl_sched_l2p_flush_reset(ftl->sched, ftl->die);
 
     // 两阶段擦除：BBT 先在擦用户块之前落盘；若这一步失败，用户数据与工厂标记
     // 都还完整，格式化不完成、可重试。
-    if (bbt_format_erase(&ftl->alloc) != FTL_OK)
+    if (bbt_format_erase(ftl->alloc) != FTL_OK)
     {
         LOGE(LOG_TAG_BBT "format: pre-erase BBT save failed — 未擦数据，可重试\r\n");
         return FTL_ERROR;
@@ -1594,7 +1608,7 @@ ftl_status_e pfr_media_format(ftl_ctx_s *ftl, BOOL verify)
 
         BYTE old_bad[BBT_BITMAP_SIZE];
 
-        pfr_format_reset_bad_map(&ftl->alloc, old_bad);
+        pfr_format_reset_bad_map(ftl->alloc, old_bad);
 
         if (pfr_format_verify_blocks(ftl) != FTL_OK)
         {
@@ -1608,7 +1622,7 @@ ftl_status_e pfr_media_format(ftl_ctx_s *ftl, BOOL verify)
 
         for (WORD g = 0U; g < FTL_BLOCK_TOTAL; g++)
         {
-            const BOOL now_bad = ftl_block_is_bad(&ftl->alloc.blocks[g]);
+            const BOOL now_bad = ftl_block_is_bad(&ftl->alloc->blocks[g]);
 
             if (bbt_is_bad(old_bad, g))
             {
@@ -1629,7 +1643,7 @@ ftl_status_e pfr_media_format(ftl_ctx_s *ftl, BOOL verify)
 
     // 用 verify 后的最终 BAD 集重建候选池（BBT/CP/Journal 可能从 shared spare 补块）。
     // 失败 ⇒ 元数据区已无足够好块，格式化必须失败（release 拒绝，判据 9）。
-    if (md_pool_build_all(&ftl->alloc) == false)
+    if (md_pool_build_all(ftl->alloc) == false)
     {
         LOGE(LOG_TAG_FTL "format: metadata candidate pool build failed\r\n");
         return FTL_ERROR;
@@ -1637,16 +1651,16 @@ ftl_status_e pfr_media_format(ftl_ctx_s *ftl, BOOL verify)
 
     // BBT 候选可能因 verify 新发现的 BAD 改变 ⇒ 强制 bbt_store 在新池上重新定位，
     // 把最终 BAD 图落到新的 BBT 候选块；否则下次开机扫旧候选可能读不到最新 record。
-    ftl->alloc.bbt.cursor_valid = false;
-    bbt_dirty_note(&ftl->alloc);
+    ftl->alloc->bbt.cursor_valid = false;
+    bbt_dirty_note(ftl->alloc);
 
-    if (bbt_store(&ftl->alloc) != FTL_OK)
+    if (bbt_store(ftl->alloc) != FTL_OK)
     {
         LOGE(LOG_TAG_FTL "format: BBT re-save on new candidate pool failed\r\n");
         return FTL_ERROR;
     }
 
-    md_init(ftl->metadata_dir, &ftl->alloc, &ftl->stats.total_writes);
+    md_init(ftl->metadata_dir, ftl->alloc, &ftl->dev->stats.total_writes);
 
     // 空 Directory 必须先落目录检查点，否则下次开机 CP 存在但 Directory 加载失败。
     if (pfr_format_write_initial_dir_ckpt(ftl) != FTL_OK)
@@ -1685,7 +1699,7 @@ ftl_status_e pfr_media_format(ftl_ctx_s *ftl, BOOL verify)
 
     // 提交点：initial CP 已可读 ⇒ 清 FORMAT_IN_PROGRESS 并落盘。此后掉电，
     // 下次开机按「干净格式化」启动。落盘失败则保持「格式化中」，重做。
-    if (pfr_format_finish_bbt(&ftl->alloc) == false)
+    if (pfr_format_finish_bbt(ftl->alloc) == false)
     {
         LOGE(LOG_TAG_BBT "format: 清 FORMAT_IN_PROGRESS 落盘失败 — 下次开机会重新格式化\r\n");
         return FTL_ERROR;
@@ -1696,7 +1710,7 @@ ftl_status_e pfr_media_format(ftl_ctx_s *ftl, BOOL verify)
     pfr_reset_blocks(ftl);
 
     // 格式化后 Directory 就是全新的「全部未映射」，之前的加载失败不再有意义。
-    ftl->flags.md_load_failed = false;
+    ftl->dev->flags.md_load_failed = false;
 
     return FTL_OK;
 }
@@ -1725,13 +1739,13 @@ static BOOL pfr_boot_scan(ftl_ctx_s *ftl, pfr_boot_scan_s *scan)
 
     if (cp_pool_find_latest(ftl->cp_handle, cp, &scan->cp_idx) != FTL_OK)
     {
-        ftl->flags.md_load_failed = false; /* 空 Directory 是预期状态 */
-        return true;                       /* has_cp = false */
+        ftl->dev->flags.md_load_failed = false; /* 空 Directory 是预期状态 */
+        return true;                            /* has_cp = false */
     }
     scan->has_cp = true;
 
     // ③ 运行期元数据日志丢失 ⇒ 快照不可信，强制全量重建；不加载块表/磨损表。
-    if (alc_bbt_is_rebuild_required(&ftl->alloc))
+    if (alc_bbt_is_rebuild_required(ftl->alloc))
     {
         LOGE(LOG_TAG_BOOT "rebuild required (metadata log lost) — force full metadata rebuild\r\n");
         scan->rebuild_required = true;
@@ -1741,7 +1755,7 @@ static BOOL pfr_boot_scan(ftl_ctx_s *ftl, pfr_boot_scan_s *scan)
     // ④ 有 CP 但 Directory 加载失败 ⇒ 空 Directory 会让旧 region 映射整体丢失
     // 。没有可用的重扫 L2P region 路径，唯一诚实的做法是拒绝
     // 启动并保留介质，由用户决定是否格式化。
-    if (ftl->flags.md_load_failed == true)
+    if (ftl->dev->flags.md_load_failed == true)
     {
         LOGE(LOG_TAG_META "Directory load failed but checkpoint seq=%lu exists — refuse to boot\r\n", cp->sequence);
         return false;
@@ -1799,7 +1813,7 @@ static pfr_plan_e pfr_boot_plan(const pfr_boot_scan_s *scan)
  */
 static void pfr_boot_carve_pools(ftl_ctx_s *ftl)
 {
-    alc_s *alloc = &ftl->alloc;
+    alc_s *alloc = ftl->alloc;
 
     ASSERT(alloc->free_count == 0U);
     for (BYTE p = 0U; p < PLANE_NUM; p++)
@@ -1862,7 +1876,7 @@ static void pfr_boot_carve_pools(ftl_ctx_s *ftl)
  */
 static void pfr_boot_apply_region_bitmap(ftl_ctx_s *ftl, const cp_header_s *cp, pfr_stats_s *stats)
 {
-    const BYTE die = topo_2_die(ftl->topo);
+    const BYTE die = ftl->die;
 
     // ① 失效本 owner 的 resident CLEAN 行中不在 CP bitmap 的 region。
     for (WORD i = 0U; i < L2P_CACHE_SIZE; i++)
@@ -1952,7 +1966,7 @@ void pfr_boot_print_bad_areas(const ftl_ctx_s *ftl)
         {
             const WORD g = ftl_gblock(plane, block);
 
-            if (ftl_block_is_bad(&ftl->alloc.blocks[g]) == false)
+            if (ftl_block_is_bad(&ftl->alloc->blocks[g]) == false)
             {
                 continue;
             }
@@ -2000,8 +2014,9 @@ void pfr_boot_print_bad_areas(const ftl_ctx_s *ftl)
  * @param scan   扫描结果
  * @param result 输出：启动结果
  */
-static void pfr_boot_execute(ftl_ctx_s *ftl, pfr_plan_e plan, const pfr_boot_scan_s *scan, pfr_boot_result_s *result)
+static void pfr_boot_execute(ftl_ctx_s *ftl, const pfr_boot_scan_s *scan, pfr_boot_result_s *result)
 {
+    const pfr_plan_e    plan = scan->plan;
     pfr_stats_s         stats;
     pfr_block_table_s   tbl;
     pfr_ledger_result_s led;
@@ -2012,14 +2027,14 @@ static void pfr_boot_execute(ftl_ctx_s *ftl, pfr_plan_e plan, const pfr_boot_sca
 
     tbl.word      = cp_block_words_get(ftl->cp_handle);
     tbl.loaded    = scan->blocks_loaded;
+    tbl.restored  = s_pfr_restored[ftl->die];
     led.replay_ok = true;
     led.ctx_ok    = false;
     led.fail_pba  = NAND_PBA_INVALID;
 
-    BOOL  snapshot_kept      = false;
-    BOOL  request_cp         = false;
-    BOOL  clear_md_load_fail = false;
-    DWORD journal_entries    = 0U;
+    BOOL snapshot_kept      = false;
+    BOOL request_cp         = false;
+    BOOL clear_md_load_fail = false;
 
     // 诊断：判型所依据的现场，一次开机一行（只读）。
     if (plan == PFR_PLAN_REPLAY)
@@ -2040,14 +2055,14 @@ static void pfr_boot_execute(ftl_ctx_s *ftl, pfr_plan_e plan, const pfr_boot_sca
     switch (plan)
     {
         case PFR_PLAN_FRESH:
-            l2p_owner_invalidate(ftl->cache, topo_2_die(ftl->topo));
+            l2p_owner_invalidate(ftl->cache, ftl->die);
             pfr_ledger_rebuild(ftl, false, &stats);
             pfr_boot_carve_pools(ftl);
             break;
 
         case PFR_PLAN_SNAPSHOT:
         case PFR_PLAN_REPLAY:
-            snapshot_kept = pfr_ledger_snapshot(ftl, scan, plan, &tbl, &stats, &led, &journal_entries);
+            snapshot_kept = pfr_ledger_snapshot(ftl, scan, &tbl, &stats, &led);
 
             if (snapshot_kept && (pfr_build_pools(ftl, &tbl) == false))
             {
@@ -2059,9 +2074,9 @@ static void pfr_boot_execute(ftl_ctx_s *ftl, pfr_plan_e plan, const pfr_boot_sca
                 LOGI(LOG_TAG_BLK "restore closed=%lu log=%lu free=%hu op=%hu spare=%hu anomalies=%lu valid_cw=%lu\r\n",
                      stats.closed,
                      stats.log_blocks,
-                     ftl->alloc.free_count,
-                     alc_pool_counts_sum(ftl->alloc.op_count, PLANE_NUM),
-                     alc_pool_counts_sum(ftl->alloc.spare_count, PLANE_NUM),
+                     ftl->alloc->free_count,
+                     alc_pool_counts_sum(ftl->alloc->op_count, PLANE_NUM),
+                     alc_pool_counts_sum(ftl->alloc->spare_count, PLANE_NUM),
                      stats.anomalies,
                      stats.valid_cw);
             }
@@ -2070,7 +2085,7 @@ static void pfr_boot_execute(ftl_ctx_s *ftl, pfr_plan_e plan, const pfr_boot_sca
                 if (plan == PFR_PLAN_REPLAY)
                 {
                     const WORD fg     = (led.fail_pba != NAND_PBA_INVALID) ? ftl_pba_gblock(led.fail_pba) : UINT16_MAX;
-                    const WORD vc_end = (fg < FTL_BLOCK_TOTAL) ? ftl->alloc.blocks[fg].valid_count : 0U;
+                    const WORD vc_end = (fg < FTL_BLOCK_TOTAL) ? ftl->alloc->blocks[fg].valid_count : 0U;
                     const WORD lv_end = (fg < FTL_BLOCK_TOTAL) ? md_live_count(ftl->metadata_dir, fg) : 0U;
 
                     LOGW(LOG_TAG_BLK "fallback to full metadata rebuild (power failure, blocks_valid=%d applied=%d ctx_ok=%d replay_ok=%d reason=%hhu pba=%08lX g=%hu vc_end=%hu live=%hu sub0=%lu/%hu/%hhu)\r\n",
@@ -2119,18 +2134,216 @@ static void pfr_boot_execute(ftl_ctx_s *ftl, pfr_plan_e plan, const pfr_boot_sca
     }
     if (clear_md_load_fail)
     {
-        ftl->flags.md_load_failed = false;
+        ftl->dev->flags.md_load_failed = false;
     }
 
     result->boot_type       = (plan == PFR_PLAN_FRESH) ? BOOT_FRESH_START : ((plan == PFR_PLAN_REPLAY) ? BOOT_POWER_FAILURE : BOOT_CLEAN_START);
     result->cp_sequence     = scan->has_cp ? scan->cp->sequence : 0U;
-    result->journal_entries = journal_entries;
+    result->journal_entries = led.journal_entries;
     result->blocks_restored = snapshot_kept;
 
     // 范围化恢复只在「快照保留」时成立；降级只丢映射，不影响 valid_count 增量。
     const BOOL degraded = (plan == PFR_PLAN_REPLAY) && (jrn_replay_degraded_entries() != 0U);
 
     result->scoped = snapshot_kept && (degraded || (stats.l2p_degraded_cw != 0U));
+}
+
+/**
+ * @brief 恢复第一阶段（扫描）：只扫 CP / Journal 并判型，不加载块表。
+ *
+ * @note 启动编排对全部 die 先调本函数，再调 pfr_boot_barrier_consensus，
+ *       最后逐 die 调 pfr_boot_prepare_load；这样共识回滚能在加载块表前完成。
+ */
+ftl_status_e pfr_boot_prepare_scan(ftl_ctx_s *ftl)
+{
+    ASSERT(ftl != NULL);
+
+    if (ftl->die >= FTL_DIE_MAX)
+    {
+        return FTL_ERROR;
+    }
+    if (pfr_boot_scan(ftl, &s_pfr_scan[ftl->die]) == false)
+    {
+        return FTL_ERROR;
+    }
+    s_pfr_scan[ftl->die].plan = pfr_boot_plan(&s_pfr_scan[ftl->die]);
+    s_pfr_restored[ftl->die]  = false;
+    s_pfr_prepared[ftl->die]  = true;
+    return FTL_OK;
+}
+
+/**
+ * @brief 恢复第一阶段（加载）：按扫描结果加载块元数据快照。
+ *
+ * @note 由启动编排对全部 die 先 load、再统一 replay；这样 data die 的 CP 块快照
+ *       先全部加载完，owner Journal 的跨 die valid_count 增量不会被覆盖。
+ */
+ftl_status_e pfr_boot_prepare_load(ftl_ctx_s *ftl)
+{
+    ASSERT(ftl != NULL);
+
+    if ((ftl->die >= FTL_DIE_MAX) || (s_pfr_prepared[ftl->die] == false))
+    {
+        return FTL_ERROR;
+    }
+
+    const pfr_boot_scan_s *scan = &s_pfr_scan[ftl->die];
+
+    if (((scan->plan == PFR_PLAN_SNAPSHOT) || (scan->plan == PFR_PLAN_REPLAY)) && (scan->blocks_loaded != false))
+    {
+        pfr_block_table_s tbl;
+
+        memset(&tbl, 0, sizeof(tbl));
+        tbl.word                 = cp_block_words_get(ftl->cp_handle);
+        tbl.loaded               = true;
+        s_pfr_restored[ftl->die] = pfr_restore_blocks(ftl, &tbl);
+    }
+    return FTL_OK;
+}
+
+/**
+ * @brief 恢复第一阶段（扫描 + 加载）：单实例路径的组合入口。
+ */
+ftl_status_e pfr_boot_prepare(ftl_ctx_s *ftl)
+{
+    if (pfr_boot_prepare_scan(ftl) != FTL_OK)
+    {
+        return FTL_ERROR;
+    }
+    return pfr_boot_prepare_load(ftl);
+}
+
+/**
+ * @brief 设备级 CP barrier 共识：全部 die 只认「所有 die 都写过」的最新 barrier。
+ *
+ * @return true = 共识成立且各 die 已回滚到共识记录；false = 无法达成（拒绝启动）
+ *
+ * @note 调用时机：全部 die 的 pfr_boot_prepare_scan 之后、pfr_boot_prepare_load 之前。
+ * @note 全局 CP 两阶段保证同一 epoch 所有 die 写同一 barrier；掉电发生在 commit
+ *       中途时，部分 die 的 Header 已落盘、部分没有。共识取「各 die 最新 barrier
+ *       的最小值」，跳过了某 epoch 的 die 再下探到它确实持有的最新记录。
+ * @note 回滚只改本次启动的恢复起点；不重写介质。后续新 epoch 从 consensus+1 起。
+ */
+BOOL pfr_boot_barrier_consensus(void)
+{
+    if (DIE_MAX == 0U)
+    {
+        return false;
+    }
+    for (BYTE die = 0U; die < DIE_MAX; die++)
+    {
+        if (s_pfr_prepared[die] == false)
+        {
+            return false;
+        }
+    }
+
+    // 候选 = 各 die 最新 barrier 的最小值；无 CP 的 die（本次刚格式化）按 0 计。
+    DWORD consensus = UINT32_MAX;
+
+    for (BYTE die = 0U; die < DIE_MAX; die++)
+    {
+        const pfr_boot_scan_s *scan = &s_pfr_scan[die];
+        const DWORD            b    = (scan->has_cp != false) ? scan->cp->barrier_wal : 0U;
+
+        if (b < consensus)
+        {
+            consensus = b;
+        }
+    }
+
+    // 修正：某 die 可能跳过了候选 barrier（epoch 中途中止），继续下探到它持有的
+    // 「≤ 候选的最新记录」，直到所有 die 都有该 barrier。
+    for (;;)
+    {
+        BOOL lowered = false;
+
+        for (BYTE die = 0U; die < DIE_MAX; die++)
+        {
+            const pfr_boot_scan_s *scan = &s_pfr_scan[die];
+
+            if (scan->has_cp == false)
+            {
+                if (consensus != 0U)
+                {
+                    consensus = 0U;
+                    lowered   = true;
+                }
+                continue;
+            }
+            if (scan->cp->barrier_wal <= consensus)
+            {
+                continue;
+            }
+
+            DWORD found = 0U;
+
+            if (cp_pool_find_barrier_le(ftl_ctx_get(die)->cp_handle, consensus, &s_pfr_probe_hdr, NULL, &found) == false)
+            {
+                return false;
+            }
+            if (found < consensus)
+            {
+                consensus = found;
+                lowered   = true;
+            }
+        }
+
+        if (lowered == false)
+        {
+            break;
+        }
+    }
+
+    // 应用到各 die：起点高于共识的 die 回滚到共识记录，并重判恢复计划。
+    for (BYTE die = 0U; die < DIE_MAX; die++)
+    {
+        pfr_boot_scan_s *scan = &s_pfr_scan[die];
+
+        if (scan->has_cp == false)
+        {
+            // 无 CP 的 die 只有 barrier 0 可对齐；与其它 die 的 CP 世代混合 ⇒ 拒绝启动。
+            if (consensus != 0U)
+            {
+                return false;
+            }
+            continue;
+        }
+        if (scan->cp->barrier_wal == consensus)
+        {
+            continue;
+        }
+
+        cp_handle_s *h     = ftl_ctx_get(die)->cp_handle;
+        DWORD        found = 0U;
+        WORD         idx   = 0U;
+
+        if (cp_pool_find_barrier_le(h, consensus, &s_pfr_probe_hdr, &idx, &found) == false)
+        {
+            return false;
+        }
+        if (found != consensus)
+        {
+            return false;
+        }
+
+        LOGW(LOG_TAG_BOOT "die=%hhu CP barrier %lu rolled back to %lu (idx=%hu)\r\n", die, scan->cp->barrier_wal, consensus, idx);
+
+        memcpy(h->hdr.hdr_buf, &s_pfr_probe_hdr, sizeof(s_pfr_probe_hdr));
+        scan->cp            = (const cp_header_s *)h->hdr.hdr_buf;
+        scan->cp_idx        = idx;
+        scan->blocks_loaded = cp_block_table_load(h, scan->cp, idx, cp_block_words_get(h));
+
+        SSD_DISCARD(cp_wear_table_load(h, scan->cp, idx));
+
+        scan->plan          = pfr_boot_plan(scan);
+        s_pfr_restored[die] = false;
+    }
+
+    // 下一 epoch 从共识之后继续；barrier 必须跨复位单调。
+    g_ftl_dev.cp_barrier = consensus;
+
+    return true;
 }
 
 /**
@@ -2142,15 +2355,27 @@ static void pfr_boot_execute(ftl_ctx_s *ftl, pfr_plan_e plan, const pfr_boot_sca
  */
 ftl_status_e pfr_boot_recovery(ftl_ctx_s *ftl, pfr_boot_result_s *result)
 {
-    pfr_boot_scan_s scan;
+    if (pfr_boot_prepare(ftl) != FTL_OK)
+    {
+        return FTL_ERROR;
+    }
+    return pfr_boot_replay(ftl, result);
+}
 
-    if (pfr_boot_scan(ftl, &scan) == false)
+/**
+ * @brief 恢复第二阶段：按 prepare 结果 replay Journal / 建池 / 收尾。
+ */
+ftl_status_e pfr_boot_replay(ftl_ctx_s *ftl, pfr_boot_result_s *result)
+{
+    ASSERT(ftl != NULL);
+
+    if ((ftl->die >= FTL_DIE_MAX) || (s_pfr_prepared[ftl->die] == false))
     {
         return FTL_ERROR;
     }
 
-    const pfr_plan_e plan = pfr_boot_plan(&scan);
-
-    pfr_boot_execute(ftl, plan, &scan, result);
+    pfr_boot_execute(ftl, &s_pfr_scan[ftl->die], result);
+    s_pfr_prepared[ftl->die] = false;
+    s_pfr_restored[ftl->die] = false;
     return FTL_OK;
 }

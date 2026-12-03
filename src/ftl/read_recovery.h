@@ -59,7 +59,7 @@
 /* ── Read Recovery 上下文（= 异步 job 状态机）──
  *
  * ECC 追踪数组在 bst_block_s.rr（Block State Table 单数据源）；本上下文承载
- * **整台恢复状态机**（per-instance 单 job，放 ftl->read_recovery_handle）。
+ * **整台恢复状态机**（per-die 后端 单 job，放 ftl->read_recovery_handle）。
  *
  * 为什么是「托管」而不是「当场恢复」：当场恢复要在完成服务函数里同步等待每一级命令
  * ⇒ 在完成泵里再开一个完成泵（嵌套泵），且整条 host 读流水线被一个坏页钉住。
@@ -148,6 +148,7 @@ typedef struct RR_HANDLE_S
     l2p_cache_s *cache;
     alc_s       *alloc;
     ftl_topo_s   topo;
+    BYTE         die; /* 紧凑 die 号（与 backend 同一归属） */
     BYTE        *page_scratch;
     pend_ctx_s  *pending;
 

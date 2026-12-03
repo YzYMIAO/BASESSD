@@ -122,13 +122,23 @@ static MunitResult test_address_roundtrip(const MunitParameter params[], void *d
     munit_assert_uint32(ftl_lba_cw(lba), ==, 1U);
     munit_assert_uint32(ftl_lba_plane(lba), ==, 1U);
 
-    const DWORD pba = pba_make(0U, 0U, 0U, 7U, 1U, 3U, 2U);
+    const BYTE  die = (DIE_MAX > 1U) ? 1U : 0U;
+    const DWORD pba = pba_make(die, 7U, 1U, 3U, 2U);
 
+    munit_assert_uint32(pba_to_die(pba), ==, die);
     munit_assert_uint32(pba_to_plane(pba), ==, 1U);
     munit_assert_uint32(pba_to_block(pba), ==, 7U);
     munit_assert_uint32(pba_to_page(pba), ==, 3U);
     munit_assert_uint32(pba_to_cw(pba), ==, 2U);
     munit_assert_uint32(ftl_gblock(1U, 7U), ==, BLOCKS_PER_PLANE + 7U);
+
+    // 写策略（page 条带）：第 i 个 pair 页分配到 die i % DIE_MAX；data die 以 L2P PBA 为准，
+    // 该 helper 只描述写策略 / 几何，不再是 LBA 与 die 的永久绑定。下一个全局 region 恒为 +1。
+    for (DWORD page = 0U; page < (DIE_MAX * 2U); page++)
+    {
+        munit_assert_uint32(lba_2_die(page * FTL_LBA_PER_PAIR), ==, (page % DIE_MAX));
+    }
+    munit_assert_uint32(lba_next_region_base(0U), ==, L2P_ENTRIES_PER_REGION);
 
     ftl_ut_trace_detail("addr: in lba=make(page_base=1236,cw=1) pba=make(plane=1,block=7,page=3,cw=2); out page_base=%lu cw=%hhu plane=%hhu pba.plane=%hhu pba.block=%hu pba.page=%hhu pba.cw=%hhu gblock(1,7)=%hu", ftl_lba_page_base(lba), ftl_lba_cw(lba), ftl_lba_plane(lba), pba_to_plane(pba), pba_to_block(pba), pba_to_page(pba), pba_to_cw(pba), ftl_gblock(1U, 7U));
     ftl_ut_trace_summary("addr: lba 0x%08lX -> page_base=%lu cw=%hhu plane=%hhu | pba 0x%08lX -> gblock=%hu", lba, ftl_lba_page_base(lba), ftl_lba_cw(lba), ftl_lba_plane(lba), pba, ftl_gblock(1U, 7U));
@@ -707,8 +717,8 @@ static MunitResult test_directory_commit(const MunitParameter params[], void *da
 
     munit_assert_uint32(md_entry_find(dir, METADATA_TYPE_L2P_REGION, 0U), ==, NAND_PBA_INVALID);
 
-    const DWORD p0 = pba_make(0U, 0U, 0U, L2P_LOG_BLOCK0, 0U, 0U, 0U);
-    const DWORD p1 = pba_make(0U, 0U, 0U, (L2P_LOG_BLOCK0 + 1U), 0U, 0U, 0U);
+    const DWORD p0 = pba_make(0U, L2P_LOG_BLOCK0, 0U, 0U, 0U);
+    const DWORD p1 = pba_make(0U, (L2P_LOG_BLOCK0 + 1U), 0U, 0U, 0U);
 
     md_commit_region(dir, 0U, MD_COMMIT_PRIMARY, p0, NAND_PBA_INVALID);
 
@@ -723,8 +733,8 @@ static MunitResult test_directory_commit(const MunitParameter params[], void *da
     munit_assert_uint32(md_live_count(dir, ftl_gblock(0U, (L2P_LOG_BLOCK0 + 1U))), ==, 1U);
 
     /* 主备同批：两份都计入 live，dirty 置位。 */
-    const DWORD p2 = pba_make(0U, 0U, 0U, (L2P_LOG_BLOCK0 + 2U), 0U, 0U, 0U);
-    const DWORD p3 = pba_make(0U, 0U, 0U, (L2P_LOG_BLOCK0 + 3U), 0U, 0U, 0U);
+    const DWORD p2 = pba_make(0U, (L2P_LOG_BLOCK0 + 2U), 0U, 0U, 0U);
+    const DWORD p3 = pba_make(0U, (L2P_LOG_BLOCK0 + 3U), 0U, 0U, 0U);
 
     md_commit_region(dir, 1U, MD_COMMIT_PAIR, p2, p3);
 
@@ -764,7 +774,7 @@ static MunitResult test_journal_append(const MunitParameter params[], void *data
 
     munit_assert_true(jrn_reserve(&journal, 1U));
 
-    const DWORD pba = pba_make(0U, 0U, 0U, 5U, 0U, 0U, 0U);
+    const DWORD pba = pba_make(0U, 5U, 0U, 0U, 0U);
 
     munit_assert_true(jrn_append(&journal, 42U, NAND_PBA_INVALID, pba));
     munit_assert_uint32(jrn_sequence_get(&journal), ==, 2U);
@@ -815,7 +825,7 @@ static MunitResult test_cp_encoders(const MunitParameter params[], void *data)
     munit_assert_true(alc_op_push(a, 0U, g_op));
     munit_assert_true(alc_spare_push(a, 0U, g_sp));
 
-    const DWORD pba = pba_make(0U, 0U, 0U, g_log_block, 0U, 0U, 0U);
+    const DWORD pba = pba_make(0U, g_log_block, 0U, 0U, 0U);
 
     md_commit_region(d, 2U, MD_COMMIT_PRIMARY, pba, NAND_PBA_INVALID);
 
@@ -1086,8 +1096,16 @@ static MunitResult test_cp_init_timer(const MunitParameter params[], void *data)
     ftl_ut_clock_install();
     ftl_ut_clock_set_ms(1000U);
 
+    cp_bind_s bind;
+
+    bind.die          = f->die;
+    bind.cache        = f->cache;
+    bind.journal      = f->journal;
+    bind.metadata_dir = d;
+    bind.alloc        = a;
+
     memset(&h, 0, sizeof(h));
-    cp_init(&h, f->cache, f->journal, d, a);
+    cp_init(&h, &bind);
 
     munit_assert_false(h.active);
     munit_assert_false(h.waiting);
@@ -1484,14 +1502,14 @@ static MunitResult test_host_idle(const MunitParameter params[], void *data)
 
     ftl_ut_trace_begin();
 
-    munit_assert_uint16(pend_slot_count(&ftl->pending), ==, 0U);
-    munit_assert_uint16(pend_group_count(&ftl->pending), ==, 0U);
+    munit_assert_uint16(pend_slot_count(ftl->dev->pending), ==, 0U);
+    munit_assert_uint16(pend_group_count(ftl->dev->pending), ==, 0U);
     munit_assert_uint16(ftl_op_req_count(), ==, 0U);
     munit_assert_true(wb_is_idle(ftl->wbuf));
-    munit_assert_uint32(ftl->sched.bg.task_count, ==, FTL_BG_JOB_NUM);
+    munit_assert_uint32(ftl->sched->bg.task_count, ==, FTL_BG_JOB_NUM);
 
-    ftl_ut_trace_detail("host idle: pending=%hu groups=%hu req=%hu wbuf_idle=%d bg_tasks=%hhu", pend_slot_count(&ftl->pending), pend_group_count(&ftl->pending), ftl_op_req_count(), wb_is_idle(ftl->wbuf), ftl->sched.bg.task_count);
-    ftl_ut_trace_summary("host: pending=%hu groups=%hu req=%hu wbuf_idle=%d bg_tasks=%hhu", pend_slot_count(&ftl->pending), pend_group_count(&ftl->pending), ftl_op_req_count(), wb_is_idle(ftl->wbuf), ftl->sched.bg.task_count);
+    ftl_ut_trace_detail("host idle: pending=%hu groups=%hu req=%hu wbuf_idle=%d bg_tasks=%hhu", pend_slot_count(ftl->dev->pending), pend_group_count(ftl->dev->pending), ftl_op_req_count(), wb_is_idle(ftl->wbuf), ftl->sched->bg.task_count);
+    ftl_ut_trace_summary("host: pending=%hu groups=%hu req=%hu wbuf_idle=%d bg_tasks=%hhu", pend_slot_count(ftl->dev->pending), pend_group_count(ftl->dev->pending), ftl_op_req_count(), wb_is_idle(ftl->wbuf), ftl->sched->bg.task_count);
 
     return MUNIT_OK;
 }
@@ -1868,30 +1886,30 @@ static MunitResult test_bg_level_select(const MunitParameter params[], void *dat
 
     for (WORD i = 0U; i < 8U; i++)
     {
-        slots[i] = pend_alloc(&f->pending, i);
+        slots[i] = pend_alloc(f->dev->pending, i);
         munit_assert_not_null(slots[i]);
     }
     munit_assert_int(ftl_sched_bg_level_select(f), ==, BG_LEVEL_NORMAL);
 
     for (WORD i = 8U; i < 17U; i++)
     {
-        slots[i] = pend_alloc(&f->pending, i);
+        slots[i] = pend_alloc(f->dev->pending, i);
         munit_assert_not_null(slots[i]);
     }
     munit_assert_int(ftl_sched_bg_level_select(f), ==, BG_LEVEL_BUSY);
 
     for (WORD i = 0U; i < 17U; i++)
     {
-        const WORD idx = (WORD)(slots[i] - f->pending.slots);
+        const WORD idx = (WORD)(slots[i] - f->dev->pending->slots);
 
-        pend_release_index(&f->pending, idx);
+        pend_release_index(f->dev->pending, idx);
     }
 
     munit_assert_int(ftl_sched_bg_level_select(f), ==, BG_LEVEL_IDLE);
 
-    f->pending.groups[0].used = 1;
+    f->dev->pending->groups[0].used = 1;
     munit_assert_int(ftl_sched_bg_level_select(f), ==, BG_LEVEL_BUSY);
-    f->pending.groups[0].used = 0;
+    f->dev->pending->groups[0].used = 0;
 
     ftl_ut_trace_detail("bg level: pending 0->idle; 8->normal; 17->busy; release->idle; group used->busy");
     ftl_ut_trace_summary("bg level: idle -> normal (pending 8) -> busy (17) -> idle -> busy (group used)");
@@ -2284,7 +2302,7 @@ static MunitResult test_wbuf_flush_binds_base(const MunitParameter params[], voi
 
     DWORD pba[PLANE_NUM];
     pba[0] = NAND_PBA_INVALID; /* 只覆盖 plane1：pba[0] 按约定不初始化 */
-    pba[1] = pba_make(0U, 0U, 0U, 5U, 1U, 2U, 0U);
+    pba[1] = pba_make(0U, 5U, 1U, 2U, 0U);
 
     fc_buf_id_t cw_buf[CW_TOTAL_MAX];
     for (BYTE n = 0U; n < CW_TOTAL_MAX; n++)
@@ -2299,18 +2317,26 @@ static MunitResult test_wbuf_flush_binds_base(const MunitParameter params[], voi
 
     fc_cmd_s *cmd = NULL;
 
-    munit_assert_int(ftl_async_write_pair_cmd_with_buffers(&cmd, pba, cw_buf, ftl_cw_plane_mask(1U), ftl_plane_write_op(1U), FTL_PAGE_CFG_DATA(0U)), ==, FTL_OK);
+    ftl_pair_write_s write;
+
+    write.out_cmd   = &cmd;
+    write.pba       = pba;
+    write.cw_bitmap = ftl_cw_plane_mask(1U);
+    write.operation = ftl_plane_write_op(1U);
+    write.cfg       = FTL_PAGE_CFG_DATA(0U);
+
+    munit_assert_int(ftl_async_write_pair_cmd_with_buffers(&write, cw_buf), ==, FTL_OK);
     munit_assert_not_null(cmd);
-    munit_assert_uint32(cmd->ch, ==, pba_to_ch(pba[1]));
-    munit_assert_uint32(cmd->ce, ==, pba_to_ce(pba[1]));
-    munit_assert_uint32(cmd->lun, ==, pba_to_lun(pba[1]));
+    munit_assert_uint32(cmd->ch, ==, die_2_ch(pba_to_die(pba[1])));
+    munit_assert_uint32(cmd->ce, ==, die_2_ce(pba_to_die(pba[1])));
+    munit_assert_uint32(cmd->lun, ==, die_2_lun(pba_to_die(pba[1])));
     munit_assert_uint32(cmd->paa, ==, pba_to_paa(pba[1]));
     munit_assert_uint32(cmd->config.multi_plane, ==, 0U);
     fc_command_release(cmd->cmd_id);
 
     /* 两 plane：基址取自 pba[0]，multi_plane 字段带真实 plane 数。 */
-    pba[0] = pba_make(0U, 0U, 0U, 6U, 0U, 1U, 0U);
-    pba[1] = pba_make(0U, 0U, 0U, 6U, 1U, 1U, 0U);
+    pba[0] = pba_make(0U, 6U, 0U, 1U, 0U);
+    pba[1] = pba_make(0U, 6U, 1U, 1U, 0U);
 
     for (BYTE n = 0U; n < CW_TOTAL_MAX; n++)
     {
@@ -2318,8 +2344,13 @@ static MunitResult test_wbuf_flush_binds_base(const MunitParameter params[], voi
         munit_assert_uint32(cw_buf[n], !=, FC_BUF_ID_INVALID);
     }
 
-    cmd = NULL;
-    munit_assert_int(ftl_async_write_pair_cmd_with_buffers(&cmd, pba, cw_buf, FTL_CACHE_FULL_CW, ftl_plane_write_op(PLANE_NUM), FTL_PAGE_CFG_DATA(0U)), ==, FTL_OK);
+    cmd             = NULL;
+    write.out_cmd   = &cmd;
+    write.cw_bitmap = FTL_CACHE_FULL_CW;
+    write.operation = ftl_plane_write_op(PLANE_NUM);
+    write.cfg       = FTL_PAGE_CFG_DATA(0U);
+
+    munit_assert_int(ftl_async_write_pair_cmd_with_buffers(&write, cw_buf), ==, FTL_OK);
     munit_assert_not_null(cmd);
     munit_assert_uint32(cmd->paa, ==, pba_to_paa(pba[0]));
     munit_assert_uint32(cmd->config.multi_plane, ==, PLANE_NUM);
@@ -2352,37 +2383,38 @@ static MunitResult test_host_submit_invalid_args(const MunitParameter params[], 
     BYTE         buf[FTL_IU_BYTES];
     ftl_io_req_s req;
 
-    const WORD slots0  = pend_slot_count(&ftl->pending);
-    const WORD groups0 = pend_group_count(&ftl->pending);
+    const WORD slots0  = pend_slot_count(ftl->dev->pending);
+    const WORD groups0 = pend_group_count(ftl->dev->pending);
 
     memset(buf, 0, sizeof(buf));
     memset(&req, 0, sizeof(req));
 
     req.buffer = buf;
     req.count  = 0U;
-    munit_assert_int(ftl_submit_write(ftl, &req), ==, FTL_ERROR);
-    munit_assert_int(ftl_submit_read(ftl, &req), ==, FTL_ERROR);
+    munit_assert_int(ftl_submit_write(&req), ==, FTL_ERROR);
+    munit_assert_int(ftl_submit_read(&req), ==, FTL_ERROR);
 
     req.count  = 1U;
     req.buffer = NULL;
-    munit_assert_int(ftl_submit_write(ftl, &req), ==, FTL_ERROR);
-    munit_assert_int(ftl_submit_read(ftl, &req), ==, FTL_ERROR);
+    munit_assert_int(ftl_submit_write(&req), ==, FTL_ERROR);
+    munit_assert_int(ftl_submit_read(&req), ==, FTL_ERROR);
 
     req.buffer = buf;
     req.lba    = FTL_LBA_MAX;
     req.count  = 1U;
-    munit_assert_int(ftl_submit_write(ftl, &req), ==, FTL_ERROR);
-    munit_assert_int(ftl_submit_read(ftl, &req), ==, FTL_ERROR);
+    munit_assert_int(ftl_submit_write(&req), ==, FTL_ERROR);
+    munit_assert_int(ftl_submit_read(&req), ==, FTL_ERROR);
 
-    munit_assert_int(ftl_submit_write(NULL, &req), ==, FTL_ERROR);
-    munit_assert_int(ftl_submit_read(NULL, &req), ==, FTL_ERROR);
+    /* 设备级入口：NULL request 是唯一可直接传入的非法形态。 */
+    munit_assert_int(ftl_submit_write(NULL), ==, FTL_ERROR);
+    munit_assert_int(ftl_submit_read(NULL), ==, FTL_ERROR);
 
     /* 非法参数必须在分配任何池资源之前拒绝。 */
-    munit_assert_uint16(pend_slot_count(&ftl->pending), ==, slots0);
-    munit_assert_uint16(pend_group_count(&ftl->pending), ==, groups0);
+    munit_assert_uint16(pend_slot_count(ftl->dev->pending), ==, slots0);
+    munit_assert_uint16(pend_group_count(ftl->dev->pending), ==, groups0);
     munit_assert_uint16(ftl_op_req_count(), ==, 0U);
 
-    ftl_ut_trace_detail("submit invalid: count=0, buffer=NULL, lba=FTL_LBA_MAX+1, ftl=NULL -> all ERROR; slots %hu->%hu groups %hu->%hu req=0", slots0, pend_slot_count(&ftl->pending), groups0, pend_group_count(&ftl->pending));
+    ftl_ut_trace_detail("submit invalid: count=0, buffer=NULL, lba=FTL_LBA_MAX+1, req=NULL -> all ERROR; slots %hu->%hu groups %hu->%hu req=0", slots0, pend_slot_count(ftl->dev->pending), groups0, pend_group_count(ftl->dev->pending));
     ftl_ut_trace_summary("host submit: invalid args rejected before resource allocation");
 
     return MUNIT_OK;
@@ -2399,7 +2431,7 @@ static MunitResult test_sched_flush_registry(const MunitParameter params[], void
     SSD_DISCARD(data);
 
     ftl_ctx_s   *f = ftl_ut_live();
-    ftl_sched_s *s = &f->sched;
+    ftl_sched_s *s = f->sched;
 
     munit_assert_uint32(s->flush_items, ==, 0U);
     munit_assert_true(ftl_sched_l2p_flush_request(s, 0U));
@@ -2407,11 +2439,11 @@ static MunitResult test_sched_flush_registry(const MunitParameter params[], void
     munit_assert_uint32(s->flush_items, ==, 1U);
     munit_assert_true(ftl_sched_l2p_flush_request(s, 1U));
     munit_assert_uint32(s->flush_items, ==, 2U);
-    munit_assert_true(ftl_sched_l2p_flush_is_pending(s));
+    munit_assert_true(ftl_sched_l2p_flush_is_pending(s, f->die));
 
-    ftl_sched_l2p_flush_reset(s);
+    ftl_sched_l2p_flush_reset(s, f->die);
     munit_assert_uint32(s->flush_items, ==, 0U);
-    munit_assert_false(ftl_sched_l2p_flush_is_pending(s));
+    munit_assert_false(ftl_sched_l2p_flush_is_pending(s, f->die));
     return MUNIT_OK;
 }
 
@@ -2427,7 +2459,7 @@ static MunitResult test_sched_load_credit(const MunitParameter params[], void *d
     SSD_DISCARD(data);
 
     ftl_ctx_s   *f = ftl_ut_live();
-    ftl_sched_s *s = &f->sched;
+    ftl_sched_s *s = f->sched;
 
     munit_assert_uint32(s->credit[FTL_WORK_CLASS_L2P_LOAD], ==, 0U);
     munit_assert_uint32(s->prefetch_items, ==, 0U);
@@ -2473,19 +2505,19 @@ static MunitResult test_sched_host_item(const MunitParameter params[], void *dat
     SSD_DISCARD(data);
 
     ftl_ctx_s   *f  = ftl_ut_live();
-    ftl_sched_s *s  = &f->sched;
+    ftl_sched_s *s  = f->sched;
     BYTE         gi = 0U;
 
     munit_assert_uint32(s->host_items, ==, 0U);
-    munit_assert_true(pend_group_alloc(&f->pending, &gi));
+    munit_assert_true(pend_group_alloc(f->dev->pending, &gi));
     munit_assert_true(ftl_sched_host_begin(s, (WORD)gi, true));
     munit_assert_true(ftl_sched_host_begin(s, (WORD)gi, true)); /* 同组幂等 */
     munit_assert_uint32(s->host_items, ==, 1U);
 
-    pend_group_release(&f->pending, (WORD)gi);
+    pend_group_release(f->dev->pending, (WORD)gi);
     ftl_sched_host_reap(f);
     munit_assert_uint32(s->host_items, ==, 0U);
-    munit_assert_uint32(pend_group_count(&f->pending), ==, 0U);
+    munit_assert_uint32(pend_group_count(f->dev->pending), ==, 0U);
     return MUNIT_OK;
 }
 
@@ -2500,15 +2532,17 @@ static MunitResult test_sched_bg_request(const MunitParameter params[], void *da
     SSD_DISCARD(data);
 
     ftl_ctx_s   *f = ftl_ut_live();
-    ftl_sched_s *s = &f->sched;
+    ftl_sched_s *s = f->sched;
 
     for (BYTE job = 0U; job < FTL_BG_JOB_NUM; job++)
     {
-        ftl_sched_bg_request(s, (ftl_bg_job_e)job);
-        munit_assert_int(s->items[job].state, ==, FTL_WORK_READY);
-        munit_assert_true(s->items[job].bg_job);
-        ftl_sched_bg_request(s, (ftl_bg_job_e)job); /* 幂等 */
-        munit_assert_int(s->items[job].state, ==, FTL_WORK_READY);
+        const WORD slot = (f->die * FTL_BG_JOB_NUM) + job;
+
+        ftl_sched_bg_request(s, f->die, (ftl_bg_job_e)job);
+        munit_assert_int(s->items[slot].state, ==, FTL_WORK_READY);
+        munit_assert_true(s->items[slot].bg_job);
+        ftl_sched_bg_request(s, f->die, (ftl_bg_job_e)job); /* 幂等 */
+        munit_assert_int(s->items[slot].state, ==, FTL_WORK_READY);
     }
 
     for (BYTE job = 0U; job < FTL_BG_JOB_NUM; job++)
@@ -2560,14 +2594,14 @@ static MunitResult test_policy_entry(const MunitParameter params[], void *data)
 
     ftl_ut_trace_begin();
 
-    const DWORD triggers = gc_trigger_mask(&ftl->alloc);
-    const BOOL  wl       = wl_trigger_is_due(&ftl->alloc, ftl->stats.total_writes);
+    const DWORD triggers = gc_trigger_mask(ftl->alloc);
+    const BOOL  wl       = wl_trigger_is_due(ftl->alloc, ftl->dev->stats.total_writes);
 
     munit_assert_uint32(triggers & ~(GC_TRIGGER_WATERMARK | GC_TRIGGER_EMERGENCY), ==, 0U);
     munit_assert_uint32(ftl->cache->inflight.load, ==, 0U);
 
-    ftl_ut_trace_detail("policy: free=%hu gc=0x%02lX wl=%d load_inflight=%hhu", ftl->alloc.free_count, triggers, wl, ftl->cache->inflight.load);
-    ftl_ut_trace_summary("policy: free=%hu gc=0x%02lX wl=%d", ftl->alloc.free_count, triggers, wl);
+    ftl_ut_trace_detail("policy: free=%hu gc=0x%02lX wl=%d load_inflight=%hhu", ftl->alloc->free_count, triggers, wl, ftl->cache->inflight.load);
+    ftl_ut_trace_summary("policy: free=%hu gc=0x%02lX wl=%d", ftl->alloc->free_count, triggers, wl);
 
     return MUNIT_OK;
 }
@@ -2983,7 +3017,7 @@ static MunitResult test_gc_decode_cw_lba(const MunitParameter params[], void *da
 
     munit_assert_not_null(cmd);
 
-    const DWORD pba  = pba_make(0U, 0U, 0U, 5U, 0U, 1U, 0U);
+    const DWORD pba  = pba_make(0U, 5U, 0U, 1U, 0U);
     const DWORD page = 4000U; /* CW_NUM 对齐 */
 
     cmd->paa = pba_to_paa(pba);
@@ -3293,7 +3327,7 @@ static MunitResult test_l2p_miss_unmapped_evict(const MunitParameter params[], v
     memcpy(s_l2p_bitmap_saved, c->region_dirty_bitmap, sizeof(s_l2p_bitmap_saved));
     c->cmt_enabled = 0;
 
-    s_fake_owner.die          = 0U;
+    s_fake_owner.die          = f->die;
     s_fake_owner.metadata_dir = ftl_ut_ram_md();
     s_fake_owner.alloc        = ftl_ut_ram_alloc();
     s_fake_owner.topo         = f->topo;
@@ -3366,7 +3400,7 @@ static MunitResult test_l2p_wal_gate(const MunitParameter params[], void *data)
     void          *old_ctx   = c->owner_ctx;
     const BOOL     saved_cmt = c->cmt_enabled;
 
-    s_fake_owner.die          = 0U;
+    s_fake_owner.die          = f->die;
     s_fake_owner.metadata_dir = ftl_ut_ram_md();
     s_fake_owner.alloc        = ftl_ut_ram_alloc();
     s_fake_owner.topo         = f->topo;
@@ -3550,9 +3584,9 @@ static MunitResult test_cache_write_lookup(const MunitParameter params[], void *
     ftl_ut_trace_begin();
 
     ftl_ctx_s         *f     = ftl_ut_live();
-    ftl_cache_write_s *write = &f->cache_stream.seq.write;
-    const DWORD        p0    = pba_make(0U, 0U, 0U, 8U, 0U, 0U, 0U);
-    const DWORD        p1    = pba_make(0U, 0U, 0U, 9U, 1U, 0U, 0U);
+    ftl_cache_write_s *write = &f->dev->cache_stream.seq.write;
+    const DWORD        p0    = pba_make(0U, 8U, 0U, 0U, 0U);
+    const DWORD        p1    = pba_make(0U, 9U, 1U, 0U, 0U);
     DWORD              pba   = NAND_PBA_INVALID;
 
     memcpy(&s_cache_write_saved, write, sizeof(s_cache_write_saved));
@@ -3560,8 +3594,8 @@ static MunitResult test_cache_write_lookup(const MunitParameter params[], void *
     write->count             = 1U;
     write->head              = 0U;
     write->page[0].lba       = 0U;
-    write->page[0].pba0      = p0;
-    write->page[0].pba1      = p1;
+    write->page[0].pba[0]    = p0;
+    write->page[0].pba[1]    = p1;
     write->page[0].cw_bitmap = FTL_CACHE_FULL_CW;
     write->page[0].state     = FTL_CACHE_PAGE_PROGRAMMED;
     write->page[0].proven    = 0;

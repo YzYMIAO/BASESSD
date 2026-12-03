@@ -46,6 +46,17 @@ static log_ratelimit_s s_cache_wb_fail_log; /* cache program 批次失败（5 s�
 // `.bss` 归属 ftl_cache_write.o，linker 的 KEEP 按对象名匹配。
 static BYTE s_cache_pad_page[FTL_LBA_PER_PAIR * FTL_IU_BYTES];
 
+/**
+ * @brief 页的 data die = 新 PBA 的 die（两 plane 的块可不同，die 相同）。
+ *
+ * @param pg cache 写页
+ * @return data die
+ */
+static BYTE ftl_cache_page_data_die(const ftl_cache_page_s *pg)
+{
+    return pba_to_die(ftl_pba_first_valid(pg->pba));
+}
+
 /* ── write ── */
 
 /**
@@ -57,7 +68,7 @@ static BYTE s_cache_pad_page[FTL_LBA_PER_PAIR * FTL_IU_BYTES];
  */
 static void ftl_cache_write_verdict_clear(ftl_ctx_s *ftl)
 {
-    ftl_cache_write_s *write = &ftl->cache_stream.seq.write;
+    ftl_cache_write_s *write = &ftl->dev->cache_stream.seq.write;
 
     for (BYTE i = 0U; i < FTL_CACHE_SEQ_RING; i++)
     {
@@ -69,26 +80,33 @@ static void ftl_cache_write_verdict_clear(ftl_ctx_s *ftl)
 /**
  * @brief 该页所属的 hot SB 若仍打开则关闭它。
  *
- * @param ftl  实例。
- * @param pba0 plane0 页 PBA。
- * @param pba1 plane1 页 PBA。
+ * @param alc 页所属 die 的 allocator。
+ * @param pba [plane] 页 PBA（未覆盖的 plane 为 NAND_PBA_INVALID）。
  *
  * @note 先查再关：失败页可能属于一个早已关闭/换掉的块，无条件 close 会误关无关块。
  */
-static void ftl_cache_write_close_sb_if_open(ftl_ctx_s *ftl, DWORD pba0, DWORD pba1)
+static void ftl_cache_write_close_sb_if_open(alc_s *alc, const DWORD pba[PLANE_NUM])
 {
-    const BOOL in_sb = ((alc_super_open_pba_state(&ftl->alloc, FTL_TEMP_HOT, pba0) != ALC_SUPER_PBA_NOT_OPEN) ||
-                        (alc_super_open_pba_state(&ftl->alloc, FTL_TEMP_HOT, pba1) != ALC_SUPER_PBA_NOT_OPEN));
+    BOOL in_sb = false;
+
+    for (BYTE plane = 0U; plane < PLANE_NUM; plane++)
+    {
+        if (alc_super_open_pba_state(alc, FTL_TEMP_HOT, pba[plane]) != ALC_SUPER_PBA_NOT_OPEN)
+        {
+            in_sb = true;
+            break;
+        }
+    }
 
     if (in_sb == true)
     {
-        SSD_DISCARD(alc_super_close(&ftl->alloc, FTL_TEMP_HOT));
+        SSD_DISCARD(alc_super_close(alc, FTL_TEMP_HOT));
     }
 }
 
 static void ftl_cache_write_verdict_store(ftl_ctx_s *ftl, DWORD lba, BOOL ok)
 {
-    ftl_cache_write_s   *write = &ftl->cache_stream.seq.write;
+    ftl_cache_write_s   *write = &ftl->dev->cache_stream.seq.write;
     ftl_cache_verdict_s *slot  = NULL;
 
     for (BYTE i = 0U; i < FTL_CACHE_SEQ_RING; i++)
@@ -129,7 +147,7 @@ static void ftl_cache_write_verdict_store(ftl_ctx_s *ftl, DWORD lba, BOOL ok)
 
 static BOOL ftl_cache_write_verdict_take(ftl_ctx_s *ftl, DWORD lba, BOOL *out_ok)
 {
-    ftl_cache_write_s *write = &ftl->cache_stream.seq.write;
+    ftl_cache_write_s *write = &ftl->dev->cache_stream.seq.write;
 
     for (BYTE i = 0U; i < FTL_CACHE_SEQ_RING; i++)
     {
@@ -154,7 +172,7 @@ static BOOL ftl_cache_write_verdict_take(ftl_ctx_s *ftl, DWORD lba, BOOL *out_ok
  */
 static void ftl_cache_write_ring_pop(ftl_ctx_s *ftl)
 {
-    ftl_cache_write_s *write = &ftl->cache_stream.seq.write;
+    ftl_cache_write_s *write = &ftl->dev->cache_stream.seq.write;
 
     if (write->count == 0U)
     {
@@ -174,7 +192,7 @@ static void ftl_cache_write_ring_pop(ftl_ctx_s *ftl)
  */
 static BOOL ftl_cache_write_has_unproven(const ftl_ctx_s *ftl)
 {
-    const ftl_cache_write_s *write = &ftl->cache_stream.seq.write;
+    const ftl_cache_write_s *write = &ftl->dev->cache_stream.seq.write;
 
     for (BYTE k = 0U; k < write->count; k++)
     {
@@ -203,7 +221,7 @@ static BOOL ftl_cache_write_has_unproven(const ftl_ctx_s *ftl)
  */
 static const ftl_cache_page_s *ftl_cache_write_find(const ftl_ctx_s *ftl, DWORD lba)
 {
-    const ftl_cache_write_s *write = &ftl->cache_stream.seq.write;
+    const ftl_cache_write_s *write = &ftl->dev->cache_stream.seq.write;
     const DWORD              flat  = ftl_cw_bit(ftl_lba_plane(lba), ftl_lba_cw(lba));
 
     // 同一条扫描规则（读到它的两处：读覆盖层 / 失败拦截）：从**最新**往回查，
@@ -244,8 +262,10 @@ static void ftl_cache_write_mark_failed(ftl_ctx_s *ftl, ftl_cache_page_s *pg, co
     pg->state  = FTL_CACHE_PAGE_FAILED;
     pg->proven = false;
 
-    ftl_cache_write_close_sb_if_open(ftl, pg->pba0, pg->pba1);
-    ftl->flags.deferred_error = true;
+    ftl_ctx_s *pf = ftl_ctx_get(ftl_cache_page_data_die(pg));
+
+    ftl_cache_write_close_sb_if_open(pf->alloc, pg->pba);
+    ftl->dev->flags.deferred_error = true;
 
     // region 降级**立即**置位（不等撤销）：FAILC 之后该页的 L2P 映射还在，读会指到
     // 编程失败的页；降级位让「撤销完成前」的读也报 IO_ERROR，而不是返回可疑页内容。
@@ -264,7 +284,7 @@ static void ftl_cache_write_mark_failed(ftl_ctx_s *ftl, ftl_cache_page_s *pg, co
  */
 static BOOL ftl_cache_write_ring_push(ftl_ctx_s *ftl, const ftl_cache_page_s *pg)
 {
-    ftl_cache_write_s *write = &ftl->cache_stream.seq.write;
+    ftl_cache_write_s *write = &ftl->dev->cache_stream.seq.write;
 
     if (write->count >= FTL_CACHE_SEQ_RING)
     {
@@ -296,7 +316,7 @@ static BOOL ftl_cache_write_ring_push(ftl_ctx_s *ftl, const ftl_cache_page_s *pg
 /* 按 LBA 落 FAIL_CACHE 结论；页未入表则暂存。返回 true = 失败结论。 */
 static BOOL ftl_cache_write_verdict_apply(ftl_ctx_s *ftl, DWORD lba, BOOL ok)
 {
-    ftl_cache_write_s *write = &ftl->cache_stream.seq.write;
+    ftl_cache_write_s *write = &ftl->dev->cache_stream.seq.write;
 
     for (BYTE k = write->count; k > 0U; k--)
     {
@@ -354,18 +374,23 @@ static ftl_status_e ftl_cache_write_invalidate_page(ftl_ctx_s *ftl, const ftl_ca
             continue;
         }
 
-        if (l2p_is_ready(ftl->cache, l) == false)
+        if (l2p_is_ready_owner(l) == false)
         {
             return FTL_AGAIN; /* 已起异步加载：下轮再来 */
         }
-        if (jrn_reserve(ftl->journal, 1U) == false)
+
+        /* L2P 的 WAL 落在 region owner 的 Journal（与写确认同一漏斗）。 */
+        const BYTE owner_die = l2p_region_owner_die(lba_to_global_region(l));
+        l2p_jrn_s *jrn       = ftl_ctx_get(owner_die)->journal;
+
+        if (jrn_reserve(jrn, 1U) == false)
         {
             return FTL_AGAIN; /* 已起异步刷页 */
         }
 
         DWORD old = NAND_PBA_INVALID;
 
-        const ftl_status_e rst = l2p_read(ftl->cache, l, &old);
+        const ftl_status_e rst = l2p_read_owner(l, &old);
 
         if (rst == FTL_AGAIN)
         {
@@ -380,17 +405,20 @@ static ftl_status_e ftl_cache_write_invalidate_page(ftl_ctx_s *ftl, const ftl_ca
             continue; /* 本来就未映射 */
         }
 
-        SSD_DISCARD(jrn_append(ftl->journal, l, old, NAND_PBA_INVALID));
+        // 旧 PBA 可以属于另一个 die：L2P 作废 + 有效计数减到旧 PBA 的 die 账本。
+        SSD_DISCARD(jrn_append(jrn, l, old, NAND_PBA_INVALID));
 
-        const ftl_status_e wst = l2p_write(ftl->cache, l, NAND_PBA_INVALID);
+        const ftl_status_e wst = l2p_write_owner(l, NAND_PBA_INVALID);
 
         ASSERT(wst == FTL_OK);
         SSD_DISCARD(wst);
 
         // 解除映射也要过守卫：count 已为 0 时运行期静默夹住，但 journal 已记账
         // ⇒ 下次开机回放 `pfr_valid_remove` 判下溢、整份块元数据快照作废。
+        const ftl_ctx_s *old_ftl = ftl_ctx_get(pba_to_die(old));
+
         ftl_dangling_check(ftl, l, old, FTL_GBLOCK_INVALID);
-        ftl_block_sub_valid_if_live(&ftl->alloc.blocks[ftl_pba_gblock(old)]);
+        ftl_block_sub_valid_if_live(&old_ftl->alloc->blocks[ftl_pba_gblock(old)]);
     }
 
     return FTL_OK;
@@ -408,7 +436,7 @@ static ftl_status_e ftl_cache_write_invalidate_page(ftl_ctx_s *ftl, const ftl_ca
  */
 static void ftl_cache_write_abort(ftl_ctx_s *ftl)
 {
-    ftl_cache_write_s *write = &ftl->cache_stream.seq.write;
+    ftl_cache_write_s *write = &ftl->dev->cache_stream.seq.write;
 
     for (BYTE k = 0U; k < write->count; k++)
     {
@@ -428,15 +456,15 @@ static void ftl_cache_write_abort(ftl_ctx_s *ftl)
     }
 
     ftl_cache_write_verdict_clear(ftl);
-    ftl->cache_stream.seq.kind            = FTL_CACHE_SEQ_NONE;
-    ftl->cache_stream.seq.gen             = (BYTE)(ftl->cache_stream.seq.gen + 1U); /* 迟到完成 ⇒ 代号不符 */
-    ftl->cache_stream.seq.active          = false;
-    ftl->cache_stream.seq.break_requested = false;
-    ftl->cache_stream.seq.idle_ms         = 0U;
-    ftl->cache_stream.seq.run_pairs       = 0U;
-    ftl->cache_stream.seq.closing         = false;
-    ftl->cache_stream.seq.close_requested = false;
-    ftl->cache_stream.seq.own_page0       = false;
+    ftl->dev->cache_stream.seq.kind            = FTL_CACHE_SEQ_NONE;
+    ftl->dev->cache_stream.seq.gen             = (BYTE)(ftl->dev->cache_stream.seq.gen + 1U); /* 迟到完成 ⇒ 代号不符 */
+    ftl->dev->cache_stream.seq.active          = false;
+    ftl->dev->cache_stream.seq.break_requested = false;
+    ftl->dev->cache_stream.seq.idle_ms         = 0U;
+    ftl->dev->cache_stream.seq.run_pairs       = 0U;
+    ftl->dev->cache_stream.seq.closing         = false;
+    ftl->dev->cache_stream.seq.close_requested = false;
+    ftl->dev->cache_stream.seq.own_page0       = false;
 }
 
 /**
@@ -461,7 +489,7 @@ BOOL ftl_cache_write_lookup(const ftl_ctx_s *ftl, DWORD lba, DWORD *out_pba)
     }
 
     const BYTE  plane    = ftl_lba_plane(lba);
-    const DWORD page_pba = (plane == 0U) ? pg->pba0 : pg->pba1;
+    const DWORD page_pba = pg->pba[plane];
 
     *out_pba = pba_with_cw(page_pba, ftl_lba_cw(lba));
     return true;
@@ -496,11 +524,30 @@ BOOL ftl_cache_write_lba_is_failed(const ftl_ctx_s *ftl, DWORD lba)
  */
 void ftl_cache_write_confirm_step(ftl_ctx_s *ftl)
 {
-    ftl_cache_write_s *write = &ftl->cache_stream.seq.write;
+    ftl_cache_write_s *write = &ftl->dev->cache_stream.seq.write;
+
+    if (write->count == 0U)
+    {
+        return;
+    }
+
+    // 页表是设备级的；确认事务里的 allocator / BST 属于**数据页所在 die**。
+    // 只在该 die 的 ftl_service 上推进，避免用错实例的块表。
+    const ftl_cache_page_s *head = &write->page[write->head];
+
+    if (ftl_cache_page_data_die(head) != ftl->die)
+    {
+        return;
+    }
 
     while (write->count > 0U)
     {
         ftl_cache_page_s *pg = &write->page[write->head];
+
+        if (ftl_cache_page_data_die(pg) != ftl->die)
+        {
+            return; /* 队头属于另一个 die：等它的 ftl_service 推进 */
+        }
 
         if (pg->state == FTL_CACHE_PAGE_FAILED)
         {
@@ -522,10 +569,10 @@ void ftl_cache_write_confirm_step(ftl_ctx_s *ftl)
             ftl_page_desc_s d;
 
             d.lba       = pg->lba;
-            d.new_pba   = pg->pba0;
-            d.new_pba1  = pg->pba1;
             d.cw_bitmap = pg->cw_bitmap;
             d.seq_page  = true;
+
+            ftl_pba_plane_copy(d.new_pba, pg->pba);
 
             if (ftl_confirm_write(ftl, &d, NULL) != FTL_OK)
             {
@@ -539,7 +586,7 @@ void ftl_cache_write_confirm_step(ftl_ctx_s *ftl)
             // 未来结论只可能来自后继命令的 FAILC 或 padding END；都没有时判失败并撤销，
             // 否则页表排不空（flush 只能无进展超时）。`write_inflight` 独立于 kind：序列已被
             // 释放（kind 清空）时，在飞成员的 FAILC 仍可能证明本页。
-            const ftl_cache_seq_s *seq             = &ftl->cache_stream.seq;
+            const ftl_cache_seq_s *seq             = &ftl->dev->cache_stream.seq;
             const BOOL             may_get_verdict = (seq->write_inflight != 0U) ||
                                          ((seq->kind == FTL_CACHE_SEQ_WRITE) &&
                                           ((seq->active == true) || (seq->closing == true) || (seq->close_requested == true)));
@@ -571,14 +618,14 @@ void ftl_cache_write_confirm_step(ftl_ctx_s *ftl)
  */
 void ftl_cache_write_member_finish(ftl_ctx_s *ftl, pend_req_s *pending, const fc_cmd_status_s *completion)
 {
-    const BYTE  idx      = (BYTE)(pending - ftl->pending.slots);
+    const BYTE  idx      = (BYTE)(pending - ftl->dev->pending->slots);
     const DWORD page_lba = pending->lba;
     const DWORD owners   = pending->owners;
 
     // 在飞成员数：flush 屏障与「开新序列」都等它归零（页在完成时才进页表，
     // 只看 write.count 会漏掉仍在编程的页）。所有出口都必须走到这里一次。
-    ASSERT(ftl->cache_stream.seq.write_inflight > 0U);
-    ftl->cache_stream.seq.write_inflight--;
+    ASSERT(ftl->dev->cache_stream.seq.write_inflight > 0U);
+    ftl->dev->cache_stream.seq.write_inflight--;
 
 #if defined(FC_NAND_TEST_ENABLE)
     // 测试镜像专属注入：在本条 cache program 命令的完成上伪造 FAIL_CACHE。
@@ -596,12 +643,12 @@ void ftl_cache_write_member_finish(ftl_ctx_s *ftl, pend_req_s *pending, const fc
 
     // 迟到完成：所属写序列已中止 / 已被新序列取代（代号不符）⇒ 本页不确认映射
     // （失败序列其后页一律不确认，否则 rebuild 的 page0 捷径会被击穿）。
-    if (pending->cache_gen != ftl->cache_stream.seq.gen)
+    if (pending->cache_gen != ftl->dev->cache_stream.seq.gen)
     {
         LOGW_RL(&s_cache_wb_fail_log, LOG_TAG_FTL "cache-write late completion lba=%lu gen=%hhu stale — drop page", page_lba, pending->cache_gen);
 
-        pend_release_index(&ftl->pending, idx);
-        pend_group_subop_finish_multi(&ftl->pending, owners, SSD_STATUS_IO_ERROR);
+        pend_release_index(ftl->dev->pending, idx);
+        pend_group_subop_finish_multi(ftl->dev->pending, owners, SSD_STATUS_IO_ERROR);
         return;
     }
 
@@ -631,40 +678,45 @@ void ftl_cache_write_member_finish(ftl_ctx_s *ftl, pend_req_s *pending, const fc
     {
         char stbuf[48];
         SSD_DISCARD(fc_cmd_status_str(status, stbuf, sizeof(stbuf)));
-        ftl->cache_stream.wb_aborts++;
+        ftl->dev->cache_stream.wb_aborts++;
 
         LOGE_RL(&s_cache_wb_fail_log, LOG_TAG_FTL "cache-write cmd failed lba=%lu st=%s", page_lba, stbuf);
 
-        ftl_cache_write_close_sb_if_open(ftl, pending->new_pba, pending->new_pba1);
-        ftl->flags.deferred_error = true;
+        const DWORD data_pba = ftl_pba_first_valid(pending->new_pba);
+        ftl_ctx_s  *pf       = ftl_ctx_get(pba_to_die(data_pba));
+
+        ftl_cache_write_close_sb_if_open(pf->alloc, pending->new_pba);
+        ftl->dev->flags.deferred_error = true;
 
         // 顺序：先中止序列，再结算组。组完成会回调 `on_complete`，回调可以重入
         // `ftl_submit_*`（`pend_group_maybe_finish` 的既有契约）；若结算在前，
         // 回调可能已经开出一条新序列，随后的 abort 会把**新序列**一起中止。
         ftl_cache_write_abort(ftl); /* 其余页：已回执的撤销、未证明的丢弃 */
 
-        pend_release_index(&ftl->pending, idx);
-        pend_group_subop_finish_multi(&ftl->pending, owners, SSD_STATUS_IO_ERROR);
+        pend_release_index(ftl->dev->pending, idx);
+        pend_group_subop_finish_multi(ftl->dev->pending, owners, SSD_STATUS_IO_ERROR);
         return;
     }
 
     // 3) 本页已编程 ⇒ 入表 + **早回执**。
     //    page0 屏障记账（cache 路径自己打开的块）：成功编程即记，与确认解耦。
-    if (pba_to_page(pending->new_pba) == 0U)
+    for (BYTE plane = 0U; plane < PLANE_NUM; plane++)
     {
-        alc_super_open_note_page_programmed(&ftl->alloc, FTL_TEMP_HOT, pending->new_pba);
-        alc_super_open_note_page_programmed(&ftl->alloc, FTL_TEMP_HOT, pending->new_pba1);
+        if (pba_to_page(pending->new_pba[plane]) == 0U)
+        {
+            alc_super_open_note_page_programmed(ftl->alloc, FTL_TEMP_HOT, pending->new_pba[plane]);
+        }
     }
 
     {
         ftl_cache_page_s pg;
 
         pg.lba       = page_lba;
-        pg.pba0      = pending->new_pba;
-        pg.pba1      = pending->new_pba1;
         pg.cw_bitmap = pending->cw_bitmap;
         pg.state     = FTL_CACHE_PAGE_PROGRAMMED;
         pg.proven    = is_end; /* END 的 FAIL 位就是它自己的结论，不会有后继命令 */
+
+        ftl_pba_plane_copy(pg.pba, pending->new_pba);
 
         const BOOL wr_ring_pushed = ftl_cache_write_ring_push(ftl, &pg);
 
@@ -676,8 +728,8 @@ void ftl_cache_write_member_finish(ftl_ctx_s *ftl, pend_req_s *pending, const fc
             LOGE_RL(&s_cache_wb_fail_log, LOG_TAG_FTL "cache-write page table full lba=%lu — abort sequence", page_lba);
             ASSERT_MSG(wr_ring_pushed, "cache-write page table full lba=%lu", page_lba);
             ftl_cache_write_abort(ftl);
-            pend_release_index(&ftl->pending, idx);
-            pend_group_subop_finish_multi(&ftl->pending, owners, SSD_STATUS_IO_ERROR);
+            pend_release_index(ftl->dev->pending, idx);
+            pend_group_subop_finish_multi(ftl->dev->pending, owners, SSD_STATUS_IO_ERROR);
             return;
         }
     }
@@ -685,8 +737,8 @@ void ftl_cache_write_member_finish(ftl_ctx_s *ftl, pend_req_s *pending, const fc
 #if SSD_STATS_PERSIST_ENABLE
     ftl_op_lifetime_note_host_io(ftl, pending, true);
 #endif
-    pend_release_index(&ftl->pending, idx);
-    pend_group_subop_finish_multi(&ftl->pending, owners, SSD_STATUS_OK);
+    pend_release_index(ftl->dev->pending, idx);
+    pend_group_subop_finish_multi(ftl->dev->pending, owners, SSD_STATUS_OK);
 }
 
 /**
@@ -720,7 +772,7 @@ void ftl_cache_write_init(void)
  */
 static SSD_CODE_FAST ftl_status_e ftl_cache_pad_submit(ftl_ctx_s *ftl)
 {
-    ftl_cache_seq_s *seq = &ftl->cache_stream.seq;
+    ftl_cache_seq_s *seq = &ftl->dev->cache_stream.seq;
 
     if ((seq->active != true) || (seq->kind != FTL_CACHE_SEQ_WRITE) || (seq->closing == true))
     {
@@ -729,7 +781,7 @@ static SSD_CODE_FAST ftl_status_e ftl_cache_pad_submit(ftl_ctx_s *ftl)
 
     DWORD pba[PLANE_NUM];
 
-    if (alc_super_open_alloc_pair(&ftl->alloc, ALC_SUPER_ALLOC_HOT, pba) != FTL_OK)
+    if (alc_super_open_alloc_pair(ftl->alloc, ALC_SUPER_ALLOC_HOT, pba) != FTL_OK)
     {
         mig_gc_request_urgent(ftl->mig_handle);
 
@@ -741,12 +793,21 @@ static SSD_CODE_FAST ftl_status_e ftl_cache_pad_submit(ftl_ctx_s *ftl)
         return FTL_ERROR;
     }
 
-    fc_cmd_s          *cmd = NULL;
-    const ftl_status_e st  = ftl_async_write_pair_cmd(&cmd, pba, s_cache_pad_page, FTL_CACHE_FULL_CW, OP_TWO_PLANE_PROGRAM_CACHE_END, FTL_PAGE_CFG_DATA_ANY());
+    fc_cmd_s *cmd = NULL;
+
+    ftl_pair_write_s write;
+
+    write.out_cmd   = &cmd;
+    write.pba       = pba;
+    write.cw_bitmap = FTL_CACHE_FULL_CW;
+    write.operation = OP_TWO_PLANE_PROGRAM_CACHE_END;
+    write.cfg       = FTL_PAGE_CFG_DATA_ANY();
+
+    const ftl_status_e st = ftl_async_write_pair_cmd(&write, s_cache_pad_page);
 
     if (st != FTL_OK)
     {
-        alc_super_open_rewind_pair(&ftl->alloc, FTL_TEMP_HOT);
+        alc_super_open_rewind_pair(ftl->alloc, FTL_TEMP_HOT);
         return st;
     }
 
@@ -761,18 +822,19 @@ static SSD_CODE_FAST ftl_status_e ftl_cache_pad_submit(ftl_ctx_s *ftl)
     if (sub_st != FTL_OK)
     {
         fc_command_release(cmd->cmd_id);
-        alc_super_open_rewind_pair(&ftl->alloc, FTL_TEMP_HOT);
+        alc_super_open_rewind_pair(ftl->alloc, FTL_TEMP_HOT);
         return sub_st;
     }
 
-    // 记账用**真实**两 plane 地址：Policy B 下它们可能是不同的物理块，不能用
+    // 记账用**真实**逐 plane 地址：Policy B 下它们可能是不同的物理块，不能用
     // pba_with_plane() 从 plane0 推导（否则 plane1 的 page0 屏障会漏记，见回调）。
-    seq->pad_pba[0] = pba[0];
-    seq->pad_pba[1] = pba[1];
+    ftl_pba_plane_copy(seq->pad_pba, pba);
 
     // pad 的 FAIL_CACHE 指向序列最后一页（提交时确定，按 LBA 绑定）。
+    const DWORD step = (seq->lba_step != 0U) ? seq->lba_step : FTL_LBA_PER_PAIR;
+
     seq->pad_verdict_valid = (seq->write.count != 0U);
-    seq->pad_verdict_lba   = (seq->next_lba >= FTL_LBA_PER_PAIR) ? (seq->next_lba - FTL_LBA_PER_PAIR) : 0U;
+    seq->pad_verdict_lba   = (seq->next_lba >= step) ? (seq->next_lba - step) : 0U;
 
     seq->closing         = true;
     seq->close_requested = false;
@@ -788,14 +850,14 @@ static SSD_CODE_FAST ftl_status_e ftl_cache_pad_submit(ftl_ctx_s *ftl)
  *
  * @param ftl        实例
  * @param completion FC 完成状态
- * @param ctx        恒 NULL（序列状态在 ftl->cache_stream.seq）
+ * @param ctx        恒 NULL（序列状态在 ftl->dev->cache_stream.seq）
  */
 void SSD_CODE_FAST ftl_cache_pad_op_callback(ftl_ctx_s *ftl, const fc_cmd_status_s *completion, void *ctx)
 {
-    // ctx 恒 NULL（见 ftl_op.h 契约）；序列状态在 ftl->cache_stream.seq。
+    // ctx 恒 NULL（见 ftl_op.h 契约）；序列状态在 ftl->dev->cache_stream.seq。
     SSD_DISCARD(ctx);
 
-    ftl_cache_seq_s *seq = &ftl->cache_stream.seq;
+    ftl_cache_seq_s *seq = &ftl->dev->cache_stream.seq;
 
     // 本服务函数拥有命令，下面**任何**退出路径都必须释放（H1）。必须先取再判：
     // 序列已死时的早退若直接 return，会把 command / desc 链 / buffer 一起漏掉
@@ -822,20 +884,20 @@ void SSD_CODE_FAST ftl_cache_pad_op_callback(ftl_ctx_s *ftl, const fc_cmd_status
     // 失败（含上一页 FAILC）⇒ 关 hot SB：与 cache 成员失败同口径，绝不继续写可疑块。
     if ((cmd != NULL) && (fc_cmd_status_is_success(completion->status) == true))
     {
-        if (pba_to_page(seq->pad_pba[0]) == 0U)
+        // ⚠ 逐 plane 用 submit 时记下的**真实**地址：Policy B 下两 plane 的块可能
+        // 不同，用 pba_with_plane(pad_pba[0], 1) 推导会把 plane1 的 page0 屏障
+        // 漏记（实测：`p0=01` ⇒ wbuf 永久 AGAIN）。
+        for (BYTE plane = 0U; plane < PLANE_NUM; plane++)
         {
-            // ⚠ 逐 plane 用 submit 时记下的**真实**地址：Policy B 下两 plane 的块可能
-            // 不同，用 pba_with_plane(pad_pba[0], 1) 推导会把 plane1 的 page0 屏障
-            // 漏记（实测：`p0=01` ⇒ wbuf 永久 AGAIN）。
-            for (BYTE p = 0U; p < PLANE_NUM; p++)
+            if (pba_to_page(seq->pad_pba[plane]) == 0U)
             {
-                alc_super_open_note_page_programmed(&ftl->alloc, FTL_TEMP_HOT, seq->pad_pba[p]);
+                alc_super_open_note_page_programmed(ftl->alloc, FTL_TEMP_HOT, seq->pad_pba[plane]);
             }
         }
     }
     else
     {
-        SSD_DISCARD(alc_super_close(&ftl->alloc, FTL_TEMP_HOT));
+        SSD_DISCARD(alc_super_close(ftl->alloc, FTL_TEMP_HOT));
     }
 
     // pad 的 FAIL_CACHE 落给序列最后一页（提交时已绑定 LBA）；超时按失败处理。
@@ -872,7 +934,7 @@ void SSD_CODE_FAST ftl_cache_pad_op_callback(ftl_ctx_s *ftl, const fc_cmd_status
         seq->draining        = false;
         seq->idle_ms         = 0U;
 
-        ftl->cache_stream.wb_pad_closes++;
+        ftl->dev->cache_stream.wb_pad_closes++;
     }
 
     // 本服务函数拥有命令。
@@ -897,8 +959,8 @@ void SSD_CODE_FAST ftl_cache_seq_release(ftl_ctx_s *ftl)
     // 判据必须含 `write_inflight`：页在完成时才入表（早回执），组级失败可能正好落在窗口
     // 命令全在飞、页表为空时。此时干净清除（不升 gen）会让迟到完成把未证明页推进死
     // 序列；abort 升 gen 后迟到完成被丢弃、并按 IO_ERROR 结算组。
-    if ((ftl->cache_stream.seq.kind == FTL_CACHE_SEQ_WRITE) &&
-        ((ftl->cache_stream.seq.write_inflight != 0U) || (ftl_cache_write_has_unproven(ftl) == true)))
+    if ((ftl->dev->cache_stream.seq.kind == FTL_CACHE_SEQ_WRITE) &&
+        ((ftl->dev->cache_stream.seq.write_inflight != 0U) || (ftl_cache_write_has_unproven(ftl) == true)))
     {
         ftl_cache_write_abort(ftl); /* 未证明/在飞页：按失败结算 + 升 gen + 关 SB + 清状态 */
         return;
@@ -909,20 +971,20 @@ void SSD_CODE_FAST ftl_cache_seq_release(ftl_ctx_s *ftl)
     // 判据只数**序列自己拥有**的读子操作：读失败托管给 RR 的那一项已脱钩
     // （PENDING_OP_READ_RECOVERY），不占设备读管线。把它算成在飞会让 draining
     // 永远关着门，而 RR 的恢复读又被同一道门挡住 ⇒ 组永不完成，形成死锁。
-    const WORD gi        = ftl->cache_stream.seq.owner_gi;
-    const BOOL in_flight = (ftl->cache_stream.seq.kind == FTL_CACHE_SEQ_READ) && (gi < FTL_GROUP_MAX) && (ftl->pending.groups[gi].used == true) &&
-                           (pend_group_has_op(&ftl->pending, gi, PENDING_OP_READ) == true);
+    const WORD gi        = ftl->dev->cache_stream.seq.owner_gi;
+    const BOOL in_flight = (ftl->dev->cache_stream.seq.kind == FTL_CACHE_SEQ_READ) && (gi < FTL_GROUP_MAX) && (ftl->dev->pending->groups[gi].used == true) &&
+                           (pend_group_has_op(ftl->dev->pending, gi, PENDING_OP_READ) == true);
 
-    ftl->cache_stream.seq.kind     = FTL_CACHE_SEQ_NONE;
-    ftl->cache_stream.seq.active   = false;
-    ftl->cache_stream.seq.draining = in_flight;
+    ftl->dev->cache_stream.seq.kind     = FTL_CACHE_SEQ_NONE;
+    ftl->dev->cache_stream.seq.active   = false;
+    ftl->dev->cache_stream.seq.draining = in_flight;
     ftl_cache_write_verdict_clear(ftl);
-    ftl->cache_stream.seq.break_requested = false;
-    ftl->cache_stream.seq.idle_ms         = 0U;
-    ftl->cache_stream.seq.run_pairs       = 0U;
-    ftl->cache_stream.seq.closing         = false;
-    ftl->cache_stream.seq.close_requested = false;
-    ftl->cache_stream.seq.own_page0       = false;
+    ftl->dev->cache_stream.seq.break_requested = false;
+    ftl->dev->cache_stream.seq.idle_ms         = 0U;
+    ftl->dev->cache_stream.seq.run_pairs       = 0U;
+    ftl->dev->cache_stream.seq.closing         = false;
+    ftl->dev->cache_stream.seq.close_requested = false;
+    ftl->dev->cache_stream.seq.own_page0       = false;
 }
 
 /**
@@ -933,14 +995,14 @@ void SSD_CODE_FAST ftl_cache_seq_release(ftl_ctx_s *ftl)
  */
 void SSD_CODE_FAST ftl_cache_seq_yield(ftl_ctx_s *ftl)
 {
-    if (ftl->cache_stream.seq.active == false)
+    if (ftl->dev->cache_stream.seq.active == false)
     {
         return;
     }
 
-    if (ftl->cache_stream.seq.kind == FTL_CACHE_SEQ_WRITE)
+    if (ftl->dev->cache_stream.seq.kind == FTL_CACHE_SEQ_WRITE)
     {
-        ftl->cache_stream.seq.close_requested = true;
+        ftl->dev->cache_stream.seq.close_requested = true;
     }
     else
     {
@@ -955,7 +1017,7 @@ void SSD_CODE_FAST ftl_cache_seq_yield(ftl_ctx_s *ftl)
  */
 void SSD_CODE_FAST ftl_cache_seq_close(ftl_ctx_s *ftl, WORD gi)
 {
-    if ((ftl->cache_stream.seq.active == true) && (ftl->cache_stream.seq.owner_gi == gi))
+    if ((ftl->dev->cache_stream.seq.active == true) && (ftl->dev->cache_stream.seq.owner_gi == gi))
     {
         ftl_cache_seq_release(ftl);
     }
@@ -963,23 +1025,23 @@ void SSD_CODE_FAST ftl_cache_seq_close(ftl_ctx_s *ftl, WORD gi)
 
 void SSD_CODE_FAST ftl_cache_seq_drop(ftl_ctx_s *ftl)
 {
-    if ((ftl->cache_stream.seq.kind == FTL_CACHE_SEQ_WRITE) &&
-        ((ftl->cache_stream.seq.write_inflight != 0U) || (ftl_cache_write_has_unproven(ftl) == true)))
+    if ((ftl->dev->cache_stream.seq.kind == FTL_CACHE_SEQ_WRITE) &&
+        ((ftl->dev->cache_stream.seq.write_inflight != 0U) || (ftl_cache_write_has_unproven(ftl) == true)))
     {
         ftl_cache_write_abort(ftl); /* 未证明/在飞页按失败结算（升 gen 丢弃迟到完成），下面再清门控 */
     }
 
-    ftl->cache_stream.seq.kind            = FTL_CACHE_SEQ_NONE;
-    ftl->cache_stream.seq.active          = false;
-    ftl->cache_stream.seq.draining        = false;
-    ftl->cache_stream.seq.owner_submit    = false;
-    ftl->cache_stream.seq.break_requested = false;
-    ftl->cache_stream.seq.close_requested = false;
-    ftl->cache_stream.seq.closing         = false;
-    ftl->cache_stream.seq.own_page0       = false;
-    ftl->cache_stream.seq.idle_ms         = 0U;
-    ftl->cache_stream.seq.yield_pending   = false;
-    ftl->cache_stream.seq.yield_ms        = 0U;
+    ftl->dev->cache_stream.seq.kind            = FTL_CACHE_SEQ_NONE;
+    ftl->dev->cache_stream.seq.active          = false;
+    ftl->dev->cache_stream.seq.draining        = false;
+    ftl->dev->cache_stream.seq.owner_submit    = false;
+    ftl->dev->cache_stream.seq.break_requested = false;
+    ftl->dev->cache_stream.seq.close_requested = false;
+    ftl->dev->cache_stream.seq.closing         = false;
+    ftl->dev->cache_stream.seq.own_page0       = false;
+    ftl->dev->cache_stream.seq.idle_ms         = 0U;
+    ftl->dev->cache_stream.seq.yield_pending   = false;
+    ftl->dev->cache_stream.seq.yield_ms        = 0U;
     ftl_cache_write_verdict_clear(ftl);
 }
 
@@ -993,7 +1055,7 @@ void SSD_CODE_FAST ftl_cache_seq_drop(ftl_ctx_s *ftl)
  */
 SSD_CODE_FAST void ftl_cache_seq_close_step(ftl_ctx_s *ftl)
 {
-    ftl_cache_seq_s *seq = &ftl->cache_stream.seq;
+    ftl_cache_seq_s *seq = &ftl->dev->cache_stream.seq;
 
     if ((seq->active != true) || (seq->owner_submit == true) || (seq->closing == true))
     {
@@ -1002,6 +1064,10 @@ SSD_CODE_FAST void ftl_cache_seq_close_step(ftl_ctx_s *ftl)
     if ((seq->close_requested == false) && (seq->break_requested == false))
     {
         return;
+    }
+    if (seq->die != ftl->die)
+    {
+        return; /* padding END 必须落在序列数据所在 die 的分配器 / 命令队列 */
     }
 
     if (seq->kind == FTL_CACHE_SEQ_READ)

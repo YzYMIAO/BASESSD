@@ -196,7 +196,7 @@ BYTE *test_cw_scratch(BYTE idx);
  * FTL 闭包）。 */
 static inline DWORD pba_from_addr(const nand_addr_s *addr)
 {
-    return pba_make(addr->ch, addr->ce, addr->lun, addr->block, addr->plane, addr->page, addr->cw);
+    return pba_make(chcelun_2_die(addr->ch, addr->ce, addr->lun), addr->block, addr->plane, addr->page, addr->cw);
 }
 
 /**

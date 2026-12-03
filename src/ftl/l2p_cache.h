@@ -49,7 +49,7 @@
 
 #define L2P_FLUSH_MAX_BUSY (1U)
 
-/* L2P 后台写回节拍：timer 任务每 N ms 置 ftl->l2p_flush_due，sched 后台策略消费。
+/* L2P 后台写回节拍：timer 任务每 N ms 置 ftl->dev->l2p_flush_due，sched 后台策略消费。
  * 只 gate「要不要踢一次」，具体条数仍由上面的 max_kick 与 token bucket 限。 */
 #define L2P_FLUSH_INTERVAL_MS (10U)
 
@@ -82,12 +82,13 @@
 
 #define L2P_GLOBAL_REGIONS (L2P_REGIONS_PER_INSTANCE * DIE_MAX)
 
-#define L2P_GLOBAL_LBA_MAX_AT_MAX ((QWORD)L2P_GLOBAL_REGIONS_MAX * L2P_ENTRIES_PER_REGION)
+#define L2P_GLOBAL_LBA_MAX_AT_MAX_QWORD ((QWORD)L2P_GLOBAL_REGIONS_MAX * L2P_ENTRIES_PER_REGION)
+#define L2P_GLOBAL_LBA_MAX_AT_MAX       ((DWORD)L2P_GLOBAL_LBA_MAX_AT_MAX_QWORD)
 
 /* 主机范围必须落在共享 cache 的键空间内（C9：同一语义只允许一套上限）。 */
 _Static_assert(FTL_LBA_MAX_AT_MAX <= L2P_GLOBAL_LBA_MAX_AT_MAX, "FTL_LBA_MAX 超出共享 cache 的全局 LBA 上限");
 
-#define L2P_GLOBAL_LBA_MAX ((QWORD)L2P_GLOBAL_REGIONS * L2P_ENTRIES_PER_REGION)
+#define L2P_GLOBAL_LBA_MAX ((DWORD)((QWORD)L2P_GLOBAL_REGIONS * L2P_ENTRIES_PER_REGION))
 
 #define L2P_DIRTY_BITMAP_WORDS (L2P_GLOBAL_REGIONS_MAX / 32U)
 
@@ -393,7 +394,7 @@ typedef struct L2P_LINE_INFORMATION_S
 
 _Static_assert((L2P_GLOBAL_REGIONS_MAX % 32U) == 0U, "全局 region 位图必须按 32 bit 对齐");
 
-_Static_assert(L2P_GLOBAL_LBA_MAX_AT_MAX <= (QWORD)UINT32_MAX, "全局 LBA 超出 DWORD 位宽");
+_Static_assert(L2P_GLOBAL_LBA_MAX_AT_MAX_QWORD <= (QWORD)UINT32_MAX, "全局 LBA 超出 DWORD 位宽");
 
 _Static_assert(L2P_LOCAL_DIRTY_WORDS == 64U, "on-media Checkpoint 位图固定 64 word");
 
@@ -441,18 +442,17 @@ static inline WORD lba_to_entry(DWORD lba)
 }
 
 /**
- * @brief 同一实例 LBA 流的下一个 L2P region 基址（顺序流跨 region 预加载用）。
+ * @brief 主机 LBA 流的下一个 L2P region 基址（顺序流跨 region 预加载用）。
  *
  * @param lba 当前 LBA
  * @return 下一个 region 的起始 LBA；没有下一个（超出 L2P 键空间）⇒ FTL_LBA_INVALID
  *
- * @note DIE_MAX=1 时就是 `(region + 1) × 512 LBA`；DIE_MAX>1 时按 `DIE_MAX` 步进
- *       （该实例自己的下一个 region）。调用方仍需用 `lba_routes_to()` 校验归属
- *       （DIE_MAX>1 时可能落在别的实例上），并按主机容量决定是否值得预加载。
+ * @note 单 FTL 下 L2P 是全局键空间，主机顺序流按 `region + 1` 前进；region
+ *       owner 只决定 Journal / CP 落点，不改变预取顺序。
  */
 static inline DWORD lba_next_region_base(DWORD lba)
 {
-    const DWORD next = lba_to_global_region(lba) + DIE_MAX;
+    const DWORD next = lba_to_global_region(lba) + 1U;
 
     if (next >= L2P_GLOBAL_REGIONS)
     {
@@ -502,18 +502,31 @@ static inline DWORD l2p_local_to_global_region(DWORD local_region, BYTE die)
 }
 
 /**
- * @brief region 是否属于 die 这个实例。
+ * @brief L2P region 的 metadata owner die（目录/映射页落盘位置）。
+ *
+ * @note 这是 **metadata owner**，不是 PBA 的 data die。一个 region 的数据 PBA
+ *       可以分布在多个 die；C11：同值不等于同一坐标。
  *
  * @param global_region 全局 region
- * @param die           全局实例编号
- * @return true = 属于该实例
- *         false = 属于其他实例
+ * @return owner die（region % DIE_MAX）
  */
-static inline BOOL l2p_region_owned_by(DWORD global_region, BYTE die)
+static inline BYTE l2p_region_owner_die(DWORD global_region)
 {
     ASSERT(DIE_MAX != 0U);
 
-    const BOOL owned = (global_region % DIE_MAX) == die;
+    return (global_region % DIE_MAX);
+}
+
+/**
+ * @brief region 的 metadata 是否属于 die。
+ *
+ * @param global_region 全局 region
+ * @param die           metadata owner die
+ * @return true = 属于该 metadata owner
+ */
+static inline BOOL l2p_region_owned_by(DWORD global_region, BYTE die)
+{
+    const BOOL owned = (l2p_region_owner_die(global_region) == die);
 
     return owned;
 }
@@ -627,11 +640,27 @@ DWORD l2p_line_progress(l2p_cache_s *cache, DWORD lba);
 /** @brief 取 region 当前行状态（不更新 hint / 命中统计；未驻留 = L2P_CACHE_INVALID）。 */
 l2p_cache_state_e l2p_region_state_get(const l2p_cache_s *cache, DWORD region);
 
-/** @brief 登记某个 die 的 owner 端口（boot 时由 ftl_instance_init 调用，按值拷贝）。 */
+/** @brief 登记某个 die 的 owner 端口（boot 时由 ftl_ctx_init 调用，按值拷贝）。 */
 void l2p_owner_register(BYTE die, const l2p_owner_s *owner);
 
 /** @brief 取 (ch,ce) 对应的共享 cache（定义在 l2p_cache.c）；不存在 / 无 present LUN ⇒ NULL。 */
-l2p_cache_s *l2p_cache_workspace_get(ftl_topo_s topo);
+l2p_cache_s *l2p_cache_workspace_get(BYTE die);
+
+/**
+ * @brief 取 LBA 所属 region 的 owner cache（全局 region → owner die）。
+ *
+ * @param lba 全局 LBA
+ * @return owner cache；LBA 越界返回 NULL
+ */
+l2p_cache_s *l2p_cache_owner(DWORD lba);
+
+/* 以下 owner 访问器把「L2P 归属 = region owner」收在单一漏斗：data die 可以任意。 */
+ftl_status_e l2p_read_owner(DWORD lba, DWORD *out);
+ftl_status_e l2p_write_owner(DWORD lba, DWORD pba);
+BOOL         l2p_is_ready_owner(DWORD lba);
+ftl_status_e l2p_entries_read_owner(DWORD lba, DWORD mask, DWORD out[]);
+ftl_status_e l2p_entries_write_owner(DWORD lba, DWORD mask, const DWORD pba[]);
+BOOL         l2p_entries_is_ready_owner(DWORD lba, DWORD mask);
 
 /**
  * @brief 开机恢复（F4）专用：把一个 region 页同步预载进 cache。

@@ -471,7 +471,7 @@ static BOOL spd_fc_pair_is_good(const ftl_ctx_s *ftl, WORD block)
     }
     for (BYTE plane = 0U; plane < PLANE_NUM; plane++)
     {
-        if (ftl_block_is_bad(&ftl->alloc.blocks[ftl_gblock(plane, block)]))
+        if (ftl_block_is_bad(&ftl->alloc->blocks[ftl_gblock(plane, block)]))
         {
             return false;
         }
@@ -481,7 +481,7 @@ static BOOL spd_fc_pair_is_good(const ftl_ctx_s *ftl, WORD block)
 
 static WORD spd_fc_pick_blocks(WORD *out)
 {
-    const ftl_ctx_s *ftl = g_ctrl.ftl[0];
+    const ftl_ctx_s *ftl = ftl_ctx_get(0);
     WORD             n   = 0U;
 
     /* 先按用户要求从 50% 处往上；不够再回扫 98..（避开固定元数据 0..41）。 */
@@ -556,11 +556,11 @@ static BOOL s_fc_speed_suspend_saved;
 
 static void *spd_fc_speed_setup(const MunitParameter params[], void *data)
 {
-    ftl_ctx_s *ftl = g_ctrl.ftl[0];
+    ftl_ctx_s *ftl = ftl_ctx_get(0);
 
     if (ftl != NULL)
     {
-        s_fc_speed_suspend_saved = ftl->flags.bg_suspend;
+        s_fc_speed_suspend_saved = ftl->dev->flags.bg_suspend;
 #    if defined(UT_FTL_ENABLE)
         /* 必须在 test_setup() 的 fc_init() 之前排空：fc_init 会清空 FC 池/CQ，
          * 在飞 FTL job 的命令一旦被清掉就再也等不到完成。 */
@@ -572,18 +572,18 @@ static void *spd_fc_speed_setup(const MunitParameter params[], void *data)
 
     if (ftl != NULL)
     {
-        ftl->flags.bg_suspend = true;
+        ftl->dev->flags.bg_suspend = true;
     }
     return fixture;
 }
 
 static void spd_fc_speed_teardown(void *fixture)
 {
-    ftl_ctx_s *ftl = g_ctrl.ftl[0];
+    ftl_ctx_s *ftl = ftl_ctx_get(0);
 
     if (ftl != NULL)
     {
-        ftl->flags.bg_suspend = s_fc_speed_suspend_saved;
+        ftl->dev->flags.bg_suspend = s_fc_speed_suspend_saved;
     }
     test_tear_down(fixture);
 }
@@ -807,7 +807,7 @@ static void spd_ftl_note_data_error(BOOL write, DWORD chunk, const spd_ftl_req_s
     /* 诊断：当场问一次 L2P——映射丢了（INVALID）还是映射在但页内容为 0。
      * 只在失败路径上执行；`l2p_read` 可能触发一次加载，属可接受的代价。 */
     {
-        ftl_ctx_s *ftl = g_ctrl.ftl[0];
+        ftl_ctx_s *ftl = ftl_ctx_get(0);
 
         if ((ftl != NULL) && (ftl->cache != NULL))
         {
@@ -846,7 +846,7 @@ static spd_ftl_req_s *spd_ftl_slot_alloc(DWORD chunk)
     return NULL;
 }
 
-static ftl_status_e spd_ftl_submit(ftl_ctx_s *ftl, spd_ftl_req_s *slot, DWORD lba, DWORD count, BOOL write)
+static ftl_status_e spd_ftl_submit(spd_ftl_req_s *slot, DWORD lba, DWORD count, BOOL write)
 {
     ftl_io_req_s req;
 
@@ -860,7 +860,7 @@ static ftl_status_e spd_ftl_submit(ftl_ctx_s *ftl, spd_ftl_req_s *slot, DWORD lb
     req.complete_flag = &slot->done;
     req.status_out    = &slot->status;
 
-    const ftl_status_e status = write ? ftl_submit_write(ftl, &req) : ftl_submit_read(ftl, &req);
+    const ftl_status_e status = write ? ftl_submit_write(&req) : ftl_submit_read(&req);
 
     if (status != FTL_OK)
     {
@@ -872,14 +872,14 @@ static ftl_status_e spd_ftl_submit(ftl_ctx_s *ftl, spd_ftl_req_s *slot, DWORD lb
 static void spd_ftl_cache_get(const ftl_ctx_s *ftl, spd_ftl_cache_s *out)
 {
     memset(out, 0, sizeof(*out));
-    out->wb_batches   = ftl->cache_stream.wb_batches;
-    out->wb_pages     = ftl->cache_stream.wb_pages;
-    out->wb_declines  = ftl->cache_stream.wb_declines;
-    out->wb_aborts    = ftl->cache_stream.wb_aborts;
-    out->rd_batches   = ftl->cache_stream.read_batches;
-    out->rd_pairs     = ftl->cache_stream.read_pairs;
-    out->rd_declines  = ftl->cache_stream.read_declines;
-    out->rd_fallbacks = ftl->cache_stream.read_fallbacks;
+    out->wb_batches   = ftl->dev->cache_stream.wb_batches;
+    out->wb_pages     = ftl->dev->cache_stream.wb_pages;
+    out->wb_declines  = ftl->dev->cache_stream.wb_declines;
+    out->wb_aborts    = ftl->dev->cache_stream.wb_aborts;
+    out->rd_batches   = ftl->dev->cache_stream.read_batches;
+    out->rd_pairs     = ftl->dev->cache_stream.read_pairs;
+    out->rd_declines  = ftl->dev->cache_stream.read_declines;
+    out->rd_fallbacks = ftl->dev->cache_stream.read_fallbacks;
 }
 
 static void spd_ftl_cache_diff(const spd_ftl_cache_s *a, const spd_ftl_cache_s *b, spd_ftl_cache_s *out)
@@ -897,7 +897,7 @@ static void spd_ftl_cache_diff(const spd_ftl_cache_s *a, const spd_ftl_cache_s *
 /* 失败时的 FTL 现场：pending 组 / cache 序列 / wbuf。只在超时路径调用。 */
 static void spd_ftl_dump(const ftl_ctx_s *ftl, const char *why)
 {
-    const ftl_cache_seq_s *seq = &ftl->cache_stream.seq;
+    const ftl_cache_seq_s *seq = &ftl->dev->cache_stream.seq;
 
     ftl_ut_trace_summary("SPEED dump %s: seq kind=%d act=%d drain=%d brk=%d close=%d closing=%d own=%hu next=%lu wr=%hhu/%hhu head=%hhu verdict_next=%hhu wb(open=%d base=%lu occ=0x%02hhX owners=0x%08lX) pend(s/g)=%hu/%hu",
                          why,
@@ -917,8 +917,8 @@ static void spd_ftl_dump(const ftl_ctx_s *ftl, const char *why)
                          ftl->wbuf->base,
                          ftl->wbuf->occupied,
                          ftl->wbuf->owners,
-                         pend_slot_count(&ftl->pending),
-                         pend_group_count(&ftl->pending));
+                         pend_slot_count(ftl->dev->pending),
+                         pend_group_count(ftl->dev->pending));
 
     fc_resource_stats_s rs;
 
@@ -936,7 +936,7 @@ static void spd_ftl_dump(const ftl_ctx_s *ftl, const char *why)
 
     for (BYTE gi = 0U; gi < FTL_GROUP_MAX; gi++)
     {
-        const pend_group_s *g = &ftl->pending.groups[gi];
+        const pend_group_s *g = &ftl->dev->pending->groups[gi];
 
         if (g->used == false)
         {
@@ -957,9 +957,7 @@ static void spd_ftl_dump(const ftl_ctx_s *ftl, const char *why)
 /* 与生产主循环一致：timer 补 credit，推进 CP/MIG；单请求 wait 与 phase 共用。 */
 static void spd_ftl_service(ftl_ctx_s *ftl)
 {
-    timer_scheduler_poll();
-    ftl_service_pump();
-    ftl_service(ftl);
+    ftl_ut_pump();
 
     if (ftl->cp_handle->active != 0U)
     {
@@ -1003,7 +1001,7 @@ static BOOL spd_ftl_phase(ftl_ctx_s *ftl, BOOL write, DWORD chunk, BYTE depth, D
                 spd_ftl_fill(lba, slot->buf, chunk);
             }
 
-            const ftl_status_e st = spd_ftl_submit(ftl, slot, lba, chunk, write);
+            const ftl_status_e st = spd_ftl_submit(slot, lba, chunk, write);
 
             if (st == FTL_AGAIN)
             {
@@ -1088,9 +1086,7 @@ static BOOL spd_ftl_wait_idle(ftl_ctx_s *ftl)
     {
         fc_resource_stats_s stats;
 
-        timer_scheduler_poll();
-        ftl_service_pump();
-        ftl_service(ftl);
+        ftl_ut_pump();
 
         if (ftl->cp_handle->active != 0U)
         {
@@ -1106,7 +1102,7 @@ static BOOL spd_ftl_wait_idle(ftl_ctx_s *ftl)
         memset(&stats, 0, sizeof(stats));
         fc_resource_stats_get(&stats);
 
-        if ((stats.sq_used == 0U) && (stats.hsq_used == 0U) && (stats.cq_used == 0U) && (stats.command_used == 0U) && (stats.descriptor_used == 0U) && (stats.buffer_used == 0U) && (ftl_op_req_count() == 0U) && (pend_slot_count(&ftl->pending) == 0U) && (pend_group_count(&ftl->pending) == 0U) && (!ftl->mig_handle->job.active) && (!ftl->mig_handle->job.waiting) && (!ftl->cp_handle->active) && (!ftl->cp_handle->waiting) && md_handle_is_idle(ftl->metadata_dir) && jrn_is_idle(ftl->journal) && wb_is_idle(ftl->wbuf) && (ftl->cache->inflight.load == 0U) && (ftl->cache->inflight.flush == 0U))
+        if ((stats.sq_used == 0U) && (stats.hsq_used == 0U) && (stats.cq_used == 0U) && (stats.command_used == 0U) && (stats.descriptor_used == 0U) && (stats.buffer_used == 0U) && (ftl_op_req_count() == 0U) && (pend_slot_count(ftl->dev->pending) == 0U) && (pend_group_count(ftl->dev->pending) == 0U) && (!ftl->mig_handle->job.active) && (!ftl->mig_handle->job.waiting) && (!ftl->cp_handle->active) && (!ftl->cp_handle->waiting) && md_handle_is_idle(ftl->metadata_dir) && jrn_is_idle(ftl->journal) && wb_is_idle(ftl->wbuf) && (ftl->cache->inflight.load == 0U) && (ftl->cache->inflight.flush == 0U))
         {
             return true;
         }
@@ -1138,16 +1134,16 @@ static BOOL spd_ftl_wait_idle(ftl_ctx_s *ftl)
                                  dbg.hsq_head_op,
                                  ftl_op_req_count());
             ftl_ut_trace_summary("SPEED idle state: free=%hu bad=%hu closed=%hu bg=%d seq=%hhu/%hhu cache=%hhu/%hhu pend(s/g)=%hu/%hu cp=%d/%d mig=%d/%d jrn=%lu/%hhu/%d/%d pend_j=%d",
-                                 ftl->alloc.free_count,
-                                 ftl->alloc.bad_count,
-                                 ftl->alloc.closed_sb_count,
-                                 ftl->flags.bg_suspend,
-                                 ftl->cache_stream.seq.write.count,
-                                 ftl->cache_stream.seq.write_inflight,
+                                 ftl->alloc->free_count,
+                                 ftl->alloc->bad_count,
+                                 ftl->alloc->closed_sb_count,
+                                 ftl->dev->flags.bg_suspend,
+                                 ftl->dev->cache_stream.seq.write.count,
+                                 ftl->dev->cache_stream.seq.write_inflight,
                                  ftl->cache->inflight.load,
                                  ftl->cache->inflight.flush,
-                                 pend_slot_count(&ftl->pending),
-                                 pend_group_count(&ftl->pending),
+                                 pend_slot_count(ftl->dev->pending),
+                                 pend_group_count(ftl->dev->pending),
                                  ftl->cp_handle->active,
                                  ftl->cp_handle->waiting,
                                  ftl->mig_handle->job.active,
@@ -1173,10 +1169,10 @@ static void *spd_ftl_setup(const MunitParameter params[], void *data)
     ftl_ctx_s *ftl           = ftl_ut_live();
     /* 计时前先排空前序套件留下的在飞 job；`ftl_ut_quiesce` 会把 bg_suspend
      * 置 1，测完这一档要恢复常规后台语义（否则测的就不是正常 host 路径）。 */
-    const BOOL saved_suspend = ftl->flags.bg_suspend;
+    const BOOL saved_suspend = ftl->dev->flags.bg_suspend;
 
     ftl_ut_quiesce(ftl);
-    ftl->flags.bg_suspend = saved_suspend;
+    ftl->dev->flags.bg_suspend = saved_suspend;
 
     /* 每一档 chunk 都从**新格式化**的介质开始。只 format 首档时，后两档在
      * 上一档刚写过的同一 LBA 区间上覆写，写阶段的 invalid/GC 债务取决于前序
@@ -1207,9 +1203,7 @@ static BOOL spd_ftl_l2p_ready_read(ftl_ctx_s *ftl, DWORD lba, DWORD *out_pba)
             return st == FTL_OK;
         }
 
-        timer_scheduler_poll();
-        ftl_service_pump();
-        ftl_service(ftl);
+        ftl_ut_pump();
 
         if (++guard > 200000U)
         {
@@ -1246,7 +1240,7 @@ static void spd_ftl_diag_window(ftl_ctx_s *ftl, DWORD base)
         {
             plane_bad++;
         }
-        if ((pba_to_ch(pba[k]) != ftl->topo.ch) || (pba_to_ce(pba[k]) != ftl->topo.ce) || (pba_to_lun(pba[k]) != ftl->topo.lun))
+        if ((pba_to_die(pba[k]) != ftl->die))
         {
             topo_bad++;
         }
@@ -1316,9 +1310,9 @@ static MunitResult test_ftl_speed_host(const MunitParameter params[], void *data
         s_ftl_formatted = true;
         ftl             = ftl_ut_live();
         ftl_ut_trace_summary("SPEED ftl: media formatted free=%hu bad=%hu closed=%hu",
-                             ftl->alloc.free_count,
-                             ftl->alloc.bad_count,
-                             ftl->alloc.closed_sb_count);
+                             ftl->alloc->free_count,
+                             ftl->alloc->bad_count,
+                             ftl->alloc->closed_sb_count);
     }
     else
     {

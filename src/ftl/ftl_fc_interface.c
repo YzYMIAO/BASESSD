@@ -72,9 +72,11 @@ ftl_status_e pba_to_cmd(fc_cmd_s *cmd, DWORD pba)
      * 校验」在遍历路径（同步页原语 / GC / 元数据扫描 / Checkpoint）上仍是假命题。 */
     ASSERT(pba_is_valid(pba));
 
-    cmd->ch  = pba_to_ch(pba);
-    cmd->ce  = pba_to_ce(pba);
-    cmd->lun = pba_to_lun(pba);
+    const BYTE die = pba_to_die(pba);
+
+    cmd->ch  = die_2_ch(die);
+    cmd->ce  = die_2_ce(die);
+    cmd->lun = die_2_lun(die);
     /* PBA 在 FTL 侧就地转 PAA——FC 层只见 PAA，调用点不在 FC 内部。
      * ⚠ 必须在建链之前转（下面 fc_command_plane_span_cw_bitmap 读 cmd->paa）。 */
     cmd->paa = pba_to_paa(pba);
@@ -639,9 +641,11 @@ static ftl_status_e ftl_cmd_pair_bind_base(fc_cmd_s *cmd, const DWORD pba[PLANE_
     // cmd->paa 的 plane 位定单 plane 命令的段，给错了段就错。
     const DWORD base_pba = pba[first_plane];
 
-    cmd->ch  = pba_to_ch(base_pba);
-    cmd->ce  = pba_to_ce(base_pba);
-    cmd->lun = pba_to_lun(base_pba);
+    const BYTE die = pba_to_die(base_pba);
+
+    cmd->ch  = die_2_ch(die);
+    cmd->ce  = die_2_ce(die);
+    cmd->lun = die_2_lun(die);
     cmd->paa = pba_to_paa(base_pba); /* PBA→PAA 在 FTL 侧一次转出 */
     return FTL_OK;
 }
@@ -845,9 +849,11 @@ ftl_status_e ftl_async_write_page_cw(fc_cmd_s **out_cmd, DWORD pba, const BYTE *
 
     // 边界不变量同 pba_to_cmd：进 FC 的 ch/ce/lun 被当 suspended[][][] 下标直接用。
     ASSERT(pba_is_valid(pba));
-    cmd->ch  = pba_to_ch(pba);
-    cmd->ce  = pba_to_ce(pba);
-    cmd->lun = pba_to_lun(pba);
+    const BYTE die = pba_to_die(pba);
+
+    cmd->ch  = die_2_ch(die);
+    cmd->ce  = die_2_ce(die);
+    cmd->lun = die_2_lun(die);
     cmd->paa = pba_to_paa(pba);
 
     {
@@ -912,7 +918,7 @@ static ftl_status_e ftl_cmd_pair_write_prepare(fc_cmd_s *cmd, const DWORD pba[PL
         }
         else
         {
-            const BOOL same_die = (pba_to_ch(pba[p]) == pba_to_ch(first_pba)) && (pba_to_ce(pba[p]) == pba_to_ce(first_pba)) && (pba_to_lun(pba[p]) == pba_to_lun(first_pba));
+            const BOOL same_die = (pba_to_die(pba[p]) == pba_to_die(first_pba));
 
             // 一条命令只能落在一个 die；跨实例 PBA 会被归属到其中一个 die，另一个
             // plane 的地址属于别的实例 ⇒ release 下也拒绝。
@@ -999,23 +1005,25 @@ static ftl_status_e ftl_cmd_build_pair_chain_with_buffers(fc_cmd_s *cmd, const D
  * @note pair_buf 布局 = plane0 的 PAGE_MAIN_SIZE 字节 + plane1 的 PAGE_MAIN_SIZE
  *       字节；两个 pba 必须同 ch/ce/lun；多 plane 链须覆盖每个 plane。
  */
-ftl_status_e ftl_async_write_pair_cmd(fc_cmd_s **out_cmd, const DWORD pba[PLANE_NUM], const BYTE *pair_buf, DWORD cw_bitmap, BYTE operation, const ftl_page_cfg_s *cfg)
+ftl_status_e ftl_async_write_pair_cmd(const ftl_pair_write_s *write, const BYTE *pair_buf)
 {
-    fc_cmd_s *cmd = ftl_cmd_prepare_alloc(operation, cfg);
+    ASSERT(write != NULL);
+
+    fc_cmd_s *cmd = ftl_cmd_prepare_alloc(write->operation, write->cfg);
 
     if (cmd == NULL)
     {
         return FTL_AGAIN;
     }
 
-    if (ftl_cmd_pair_write_prepare(cmd, pba, cw_bitmap, operation) != FTL_OK)
+    if (ftl_cmd_pair_write_prepare(cmd, write->pba, write->cw_bitmap, write->operation) != FTL_OK)
     {
         fc_command_release(cmd->cmd_id);
         return FTL_ERROR;
     }
 
     {
-        const ftl_status_e st = ftl_cmd_build_ppa_pair_cw(cmd, pba, cw_bitmap);
+        const ftl_status_e st = ftl_cmd_build_ppa_pair_cw(cmd, write->pba, write->cw_bitmap);
 
         if (st != FTL_OK)
         {
@@ -1024,13 +1032,13 @@ ftl_status_e ftl_async_write_pair_cmd(fc_cmd_s **out_cmd, const DWORD pba[PLANE_
         }
     }
 
-    if (ftl_cmd_write_data_cw(cmd, pair_buf, cw_bitmap, true) != FTL_OK)
+    if (ftl_cmd_write_data_cw(cmd, pair_buf, write->cw_bitmap, true) != FTL_OK)
     {
         fc_command_release(cmd->cmd_id);
         return FTL_ERROR;
     }
 
-    *out_cmd = cmd;
+    *write->out_cmd = cmd;
     return FTL_OK;
 }
 
@@ -1051,9 +1059,11 @@ ftl_status_e ftl_async_write_pair_cmd(fc_cmd_s **out_cmd, const DWORD pba[PLANE_
  * @note 失败时调用 keep-buffers 回滚 desc 与命令槽，**buffer 保留**：调用者仍持有
  *       全部 cw_buf ID，可重试或显式释放。
  */
-ftl_status_e ftl_async_write_pair_cmd_with_buffers(fc_cmd_s **out_cmd, const DWORD pba[PLANE_NUM], const fc_buf_id_t cw_buf[], DWORD cw_bitmap, BYTE operation, const ftl_page_cfg_s *cfg)
+ftl_status_e ftl_async_write_pair_cmd_with_buffers(const ftl_pair_write_s *write, const fc_buf_id_t cw_buf[])
 {
-    fc_cmd_s *cmd = ftl_cmd_prepare_alloc(operation, cfg);
+    ASSERT(write != NULL);
+
+    fc_cmd_s *cmd = ftl_cmd_prepare_alloc(write->operation, write->cfg);
 
     if (cmd == NULL)
     {
@@ -1062,13 +1072,13 @@ ftl_status_e ftl_async_write_pair_cmd_with_buffers(fc_cmd_s **out_cmd, const DWO
 
     cmd->config.buf_own = FC_BUF_OWN_UPPER_ALLOC_FC_FREE;
 
-    if (ftl_cmd_pair_write_prepare(cmd, pba, cw_bitmap, operation) != FTL_OK)
+    if (ftl_cmd_pair_write_prepare(cmd, write->pba, write->cw_bitmap, write->operation) != FTL_OK)
     {
         fc_command_release_keep_buffers(cmd->cmd_id);
         return FTL_ERROR;
     }
 
-    const ftl_status_e st = ftl_cmd_build_pair_chain_with_buffers(cmd, pba, cw_bitmap, cw_buf);
+    const ftl_status_e st = ftl_cmd_build_pair_chain_with_buffers(cmd, write->pba, write->cw_bitmap, cw_buf);
 
     if (st != FTL_OK)
     {
@@ -1076,7 +1086,7 @@ ftl_status_e ftl_async_write_pair_cmd_with_buffers(fc_cmd_s **out_cmd, const DWO
         return st;
     }
 
-    *out_cmd = cmd;
+    *write->out_cmd = cmd;
     return FTL_OK;
 }
 
@@ -1229,15 +1239,15 @@ ftl_status_e ftl_async_read_page_leased(fc_cmd_s **out_cmd, ftl_cmd_lease_s *lea
  * 不绑 PBA（特性寄存器是 die 级）；ch/ce/lun 必须填，ftl_op_drain 靠它归属。
  *
  * @param out_cmd      输出：建好的命令
- * @param ch           目标 ch
- * @param ce           目标 ce
- * @param lun          目标 lun
+ * @param topo         目标 (ch, ce, lun)
  * @param feature_addr 特性地址
  * @param mode         写入值
  * @return FTL_OK；FTL_AGAIN 池空
  */
-ftl_status_e ftl_async_set_features(fc_cmd_s **out_cmd, BYTE ch, BYTE ce, BYTE lun, BYTE feature_addr, BYTE mode)
+ftl_status_e ftl_async_set_features(fc_cmd_s **out_cmd, const ftl_topo_s *topo, BYTE feature_addr, BYTE mode)
 {
+    ASSERT(topo != NULL);
+
     // 维护类命令走后台额度：本原语不得占用 L2P demand 加载的 CRIT 预留。
     fc_cmd_s *cmd = ftl_cmd_alloc_class(FC_CMD_CLASS_BG);
     if (cmd == NULL)
@@ -1245,9 +1255,9 @@ ftl_status_e ftl_async_set_features(fc_cmd_s **out_cmd, BYTE ch, BYTE ce, BYTE l
         return FTL_AGAIN; /* 命令池空 = 瞬态背压 */
     }
 
-    cmd->ch                 = ch;
-    cmd->ce                 = ce;
-    cmd->lun                = lun;
+    cmd->ch                 = topo->ch;
+    cmd->ce                 = topo->ce;
+    cmd->lun                = topo->lun;
     cmd->config.operation   = OP_SET_FEATURES;
     cmd->config.crc         = FC_CRC_DISABLE;
     cmd->config.random      = FC_RANDOM_DISABLE;

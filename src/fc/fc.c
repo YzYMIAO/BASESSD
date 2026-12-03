@@ -157,6 +157,14 @@ static const stats_hist_name_s s_stats_fc_read_hist_names[] = {
 STATS_CHECK_HIST_FIELD(fc_read_stats_s, decode_us);
 #endif /* SSD_STATS_ENABLE */
 
+/* 一轮填充的共享状态：HSQ / SQ 共用 suspended/served 表，dispatched 汇总本轮是否提交过命令。 */
+typedef struct FC_POLL_ROUND_S
+{
+    BOOL suspended[CH_NUM][CE_NUM][LUN_NUM]; /* 本趟 room 不足而挂起的 LUN */
+    BOOL served[CH_NUM][CE_NUM][LUN_NUM];    /* 本趟已派发过命令的 LUN */
+    BOOL dispatched;                         /* 本轮是否提交过命令 */
+} fc_poll_round_s;
+
 /* ══════════════════════════════════════════════════════════
  * 静态资源：队列存储 / 返回暂存 / 控制器单例
  *
@@ -1258,9 +1266,7 @@ static BYTE fc_poll_chain_length(const fc_ctl_s *controller, const fc_sub_queue_
  * @param controller FC 控制器
  * @param queue      待扫描队列（HSQ 或 SQ）
  * @param owner      本队列的链归属标签（SQ/HSQ）；链锁准入用：某 LUN 上有未结束的链时，只放行链所在队列
- * @param suspended  本轮已挂起 LUN 表（HSQ/SQ 共享，见 fc_poll_fill）
- * @param served     本轮已派发过命令的 LUN 表（HSQ/SQ 共享）：每 LUN 每轮只派发一条
- * @param dispatched 本轮是否提交过命令（出参）
+ * @param round      本趟共享状态（suspended / served / dispatched，见 fc_poll_fill）
  *
  * @return FC_STATUS_OK；FC_STATUS_IO_ERROR（提交失败，剩余命令留在队列）
  *
@@ -1278,7 +1284,7 @@ static BYTE fc_poll_chain_length(const fc_ctl_s *controller, const fc_sub_queue_
  * 链成员连续且逐个回推，链头永远排在成员之前，链序不破。
  * - 提交失败即中止本轮，剩余命令仍在队列里（未被取出），下轮重试。
  */
-static fc_status_e fc_poll_fill_queue(fc_ctl_s *controller, fc_sub_queue_s *queue, fc_chain_owner_e owner, BOOL suspended[CH_NUM][CE_NUM][LUN_NUM], BOOL served[CH_NUM][CE_NUM][LUN_NUM], BOOL *dispatched)
+static fc_status_e fc_poll_fill_queue(fc_ctl_s *controller, fc_sub_queue_s *queue, fc_chain_owner_e owner, fc_poll_round_s *round)
 {
     WORD total;
     WORD k;
@@ -1301,12 +1307,12 @@ static fc_status_e fc_poll_fill_queue(fc_ctl_s *controller, fc_sub_queue_s *queu
         ch  = cmd->ch;
         ce  = cmd->ce;
         lun = cmd->lun;
-        // 寻址字段越界是编程错误：值由 FTL 从 PBA 经 pba_to_ch/ce/lun 灌入，
+        // 寻址字段越界是编程错误：值由 FTL 从 PBA 经 pba_to_die 与 die_2_* 灌入，
         // PBA 已过 pba_is_valid() 校验。此处必须断言而非防御——suspended[] 按
         // [ch][ce][lun] 直接索引，放行即栈越界写；且越界命令会因
         // fc_nand_dispatch_lun_free()==0 被永久回推（静默活锁），比当场停机更难定位。
         ASSERT((ch < CH_NUM) && (ce < CE_NUM) && (lun < LUN_NUM));
-        if ((suspended[ch][ce][lun] == true) || (served[ch][ce][lun] == true))
+        if ((round->suspended[ch][ce][lun] == true) || (round->served[ch][ce][lun] == true))
         {
             SSD_DISCARD(fc_queue_submission_push(queue, id));
             continue;
@@ -1338,7 +1344,7 @@ static fc_status_e fc_poll_fill_queue(fc_ctl_s *controller, fc_sub_queue_s *queu
             {
                 controller->scheduler.chain_owner[ch][ce][lun] = owner;
             }
-            suspended[ch][ce][lun] = true;
+            round->suspended[ch][ce][lun] = true;
             SSD_DISCARD(fc_queue_submission_push(queue, id));
             continue;
         }
@@ -1356,7 +1362,7 @@ static fc_status_e fc_poll_fill_queue(fc_ctl_s *controller, fc_sub_queue_s *queu
         if (fc_nand_dispatch_lun_free(ch, ce, lun) < need)
         {
             // 剩余槽放不下整条链：本轮挂起该 LUN，链头回推（成员后续轮次一并回推）
-            suspended[ch][ce][lun] = true;
+            round->suspended[ch][ce][lun] = true;
             SSD_DISCARD(fc_queue_submission_push(queue, id));
             continue;
         }
@@ -1373,8 +1379,8 @@ static fc_status_e fc_poll_fill_queue(fc_ctl_s *controller, fc_sub_queue_s *queu
         // 链锁更新：看本条命令自己的 chain 位——MORE ⇒ 这条链还没完，该 LUN 的
         // 填充权继续归本队列；END ⇒ 链在此收尾，解锁，另一条队列可以喂这个 LUN。
         controller->scheduler.chain_owner[ch][ce][lun] = (cmd->config.chain == FC_CHAIN_MORE) ? owner : FC_CHAIN_OWNER_NONE;
-        served[ch][ce][lun]                            = true;
-        *dispatched                                    = true;
+        round->served[ch][ce][lun]                     = true;
+        round->dispatched                              = true;
     }
 
     return FC_STATUS_OK;
@@ -1401,27 +1407,24 @@ static fc_status_e fc_poll_fill_queue(fc_ctl_s *controller, fc_sub_queue_s *queu
  */
 static fc_status_e fc_poll_fill(fc_ctl_s *controller)
 {
-    fc_sched_s *scheduler = &controller->scheduler;
-    BOOL        suspended[CH_NUM][CE_NUM][LUN_NUM];
-    BOOL        served[CH_NUM][CE_NUM][LUN_NUM];
-    BOOL        dispatched = false;
+    fc_sched_s     *scheduler = &controller->scheduler;
+    fc_poll_round_s round;
 
-    memset(suspended, 0, sizeof(suspended));
-    memset(served, 0, sizeof(served));
+    memset(&round, 0, sizeof(round));
     STATS_INC(s_stats_fc_fill.rounds);
 
     /* ── HSQ 优先：先扫 HSQ，再扫 SQ；同一套扫描逻辑，共享 suspended / served 表 ──
      * served 让每个 LUN 每轮只派发一条：链的下一员要等下一轮再编码。 */
-    if (fc_poll_fill_queue(controller, scheduler->hsq, FC_CHAIN_OWNER_HSQ, suspended, served, &dispatched) != FC_STATUS_OK)
+    if (fc_poll_fill_queue(controller, scheduler->hsq, FC_CHAIN_OWNER_HSQ, &round) != FC_STATUS_OK)
     {
         return FC_STATUS_IO_ERROR;
     }
-    if (fc_poll_fill_queue(controller, scheduler->sq, FC_CHAIN_OWNER_SQ, suspended, served, &dispatched) != FC_STATUS_OK)
+    if (fc_poll_fill_queue(controller, scheduler->sq, FC_CHAIN_OWNER_SQ, &round) != FC_STATUS_OK)
     {
         return FC_STATUS_IO_ERROR;
     }
 
-    if (dispatched == true)
+    if (round.dispatched == true)
     {
         STATS_INC(s_stats_fc_fill.dispatched);
         return FC_STATUS_OK;

@@ -85,8 +85,8 @@ static MunitResult test_media_live(const MunitParameter params[], void *data)
     ftl_ut_trace_begin();
     ftl_ut_assert_clean(ftl);
 
-    ftl_ut_trace_detail("media live: free=%hu op0=%hu spare0=%hu bad=%hu", ftl->alloc.free_count, ftl->alloc.op_count[0], ftl->alloc.spare_count[0], ftl->alloc.bad_count);
-    ftl_ut_trace_summary("media: live clean free=%hu op0=%hu spare0=%hu bad=%hu", ftl->alloc.free_count, ftl->alloc.op_count[0], ftl->alloc.spare_count[0], ftl->alloc.bad_count);
+    ftl_ut_trace_detail("media live: free=%hu op0=%hu spare0=%hu bad=%hu", ftl->alloc->free_count, ftl->alloc->op_count[0], ftl->alloc->spare_count[0], ftl->alloc->bad_count);
+    ftl_ut_trace_summary("media: live clean free=%hu op0=%hu spare0=%hu bad=%hu", ftl->alloc->free_count, ftl->alloc->op_count[0], ftl->alloc->spare_count[0], ftl->alloc->bad_count);
 
     return MUNIT_OK;
 }
@@ -111,11 +111,11 @@ static void media_teardown(void *fixture)
      * `fc_init`（它用静态 inited 只初始化一次），于是它提交的第一条命令会先收到
      * 别人的完成（`command_id` 不匹配）。quiesce 会把 bg_suspend 置 1，这里恢复原值。 */
     ftl_ctx_s *ftl   = ftl_ut_live();
-    const BOOL saved = ftl->flags.bg_suspend;
+    const BOOL saved = ftl->dev->flags.bg_suspend;
 
     ftl_ut_quiesce(ftl);
     ftl_ut_assert_clean(ftl);
-    ftl->flags.bg_suspend = saved;
+    ftl->dev->flags.bg_suspend = saved;
 }
 
 static void media_prepare(ftl_ctx_s *ftl)
@@ -199,8 +199,8 @@ static MunitResult test_format_and_roundtrip(const MunitParameter params[], void
     munit_assert_true(ftl_ut_host_read(ftl_ut_lba_base(), count, s_media_buf));
     media_assert_wr(ftl_ut_lba_base(), count);
 
-    ftl_ut_trace_detail("roundtrip: lba=%lu count=%lu bytes=%lu; write->flush->read byte-equal; free=%hu op0=%hu", ftl_ut_lba_base(), count, count * FTL_IU_BYTES, ftl->alloc.free_count, ftl->alloc.op_count[0]);
-    ftl_ut_trace_summary("media: roundtrip lba=%lu count=%lu (%lu B) byte-equal free=%hu", ftl_ut_lba_base(), count, count * FTL_IU_BYTES, ftl->alloc.free_count);
+    ftl_ut_trace_detail("roundtrip: lba=%lu count=%lu bytes=%lu; write->flush->read byte-equal; free=%hu op0=%hu", ftl_ut_lba_base(), count, count * FTL_IU_BYTES, ftl->alloc->free_count, ftl->alloc->op_count[0]);
+    ftl_ut_trace_summary("media: roundtrip lba=%lu count=%lu (%lu B) byte-equal free=%hu", ftl_ut_lba_base(), count, count * FTL_IU_BYTES, ftl->alloc->free_count);
 
     return MUNIT_OK;
 }
@@ -232,8 +232,8 @@ static MunitResult test_cross_region_roundtrip(const MunitParameter params[], vo
     munit_assert_true(ftl_ut_host_read(lba, count, s_media_buf));
     media_assert_wr(lba, count);
 
-    ftl_ut_trace_detail("cross-region: lba=%lu..%lu count=%lu bytes=%lu spans region boundary; byte-equal free=%hu", lba, lba + count - 1U, count, count * FTL_IU_BYTES, ftl->alloc.free_count);
-    ftl_ut_trace_summary("media: cross-region lba=%lu count=%lu byte-equal free=%hu", lba, count, ftl->alloc.free_count);
+    ftl_ut_trace_detail("cross-region: lba=%lu..%lu count=%lu bytes=%lu spans region boundary; byte-equal free=%hu", lba, lba + count - 1U, count, count * FTL_IU_BYTES, ftl->alloc->free_count);
+    ftl_ut_trace_summary("media: cross-region lba=%lu count=%lu byte-equal free=%hu", lba, count, ftl->alloc->free_count);
 
     return MUNIT_OK;
 }
@@ -340,7 +340,7 @@ static MunitResult test_flush_reboot_readback(const MunitParameter params[], voi
 
     const DWORD lba   = ftl_ut_lba_base() + 16U;
     const DWORD count = 8U;
-    const WORD  free0 = ftl_ut_live()->alloc.free_count;
+    const WORD  free0 = ftl_ut_live()->alloc->free_count;
 
     media_fill_wr(lba, count);
 
@@ -352,8 +352,8 @@ static MunitResult test_flush_reboot_readback(const MunitParameter params[], voi
     munit_assert_true(ftl_ut_host_read(lba, count, s_media_buf));
     media_assert_wr(lba, count);
 
-    ftl_ut_trace_detail("flush+reboot: lba=%lu count=%lu bytes=%lu; free %hu->%hu; byte-equal after simulated reboot", lba, count, count * FTL_IU_BYTES, free0, ftl_ut_live()->alloc.free_count);
-    ftl_ut_trace_summary("media: flush+reboot lba=%lu count=%lu free %hu->%hu byte-equal", lba, count, free0, ftl_ut_live()->alloc.free_count);
+    ftl_ut_trace_detail("flush+reboot: lba=%lu count=%lu bytes=%lu; free %hu->%hu; byte-equal after simulated reboot", lba, count, count * FTL_IU_BYTES, free0, ftl_ut_live()->alloc->free_count);
+    ftl_ut_trace_summary("media: flush+reboot lba=%lu count=%lu free %hu->%hu byte-equal", lba, count, free0, ftl_ut_live()->alloc->free_count);
 
     return MUNIT_OK;
 }
@@ -403,9 +403,7 @@ static MunitResult test_trim_no_resurrection(const MunitParameter params[], void
         {
             /* 生产主循环每轮都跑 timer_scheduler_poll：sched bg 的 credit 与
              * CP 触发任务都在 timer 表里；只泵 ftl_service 时预算任务永远不跑。 */
-            timer_scheduler_poll();
-            ftl_service_pump();
-            ftl_service(f);
+            ftl_ut_pump();
         }
         munit_assert_uint32(f->cp_handle->cp_state.sequence, >, cp0);
         munit_assert_int(f->cp_handle->phase, ==, CP_IDLE);
@@ -573,9 +571,7 @@ static MunitResult test_journal_barrier_cp_progress(const MunitParameter params[
     {
         /* 同 test_trim_no_resurrection：CP 触发是 sched bg 的预算任务，
          * 必须先让 timer 表补 credit。 */
-        timer_scheduler_poll();
-        ftl_service_pump();
-        ftl_service(ftl);
+        ftl_ut_pump();
     }
 
     munit_assert_uint32(ftl->cp_handle->cp_state.sequence, >, cp0);
@@ -629,7 +625,7 @@ static MunitResult test_gc_progress(const MunitParameter params[], void *data)
     /* 从空白介质开始，保证 closed 列表里的 victim 就是刚写满的 SB。 */
     ftl_ut_media_format();
     ftl = ftl_ut_live();
-    munit_assert_uint32(ftl->alloc.closed_sb_count, ==, 0U);
+    munit_assert_uint32(ftl->alloc->closed_sb_count, ==, 0U);
 
     for (DWORD page = 0U; page < pages; page++)
     {
@@ -645,16 +641,16 @@ static MunitResult test_gc_progress(const MunitParameter params[], void *data)
     munit_assert_true(ftl_ut_trim(base + (sb_lbas / 2U), trim_lbas));
     munit_assert_true(ftl_ut_flush());
 
-    if (ftl->alloc.hot_sb.is_open)
+    if (ftl->alloc->hot_sb.is_open)
     {
-        SSD_DISCARD(alc_super_close(&ftl->alloc, FTL_TEMP_HOT));
+        SSD_DISCARD(alc_super_close(ftl->alloc, FTL_TEMP_HOT));
     }
-    if (ftl->alloc.cold_sb.is_open)
+    if (ftl->alloc->cold_sb.is_open)
     {
-        SSD_DISCARD(alc_super_close(&ftl->alloc, FTL_TEMP_COLD));
+        SSD_DISCARD(alc_super_close(ftl->alloc, FTL_TEMP_COLD));
     }
 
-    munit_assert_uint32(ftl->alloc.closed_sb_count, >, 0U);
+    munit_assert_uint32(ftl->alloc->closed_sb_count, >, 0U);
 
     const DWORD moved0 = ftl->mig_handle->state.counters.moved;
     const DWORD rec0   = ftl->mig_handle->state.counters.reclaimed;
@@ -665,7 +661,7 @@ static MunitResult test_gc_progress(const MunitParameter params[], void *data)
     gc_select_out_s sel;
 
     memset(&sel, 0, sizeof(sel));
-    const gc_select_e pick = gc_select_victim(&ftl->alloc, GC_BENEFIT_OFF, &sel);
+    const gc_select_e pick = gc_select_victim(ftl->alloc, GC_BENEFIT_OFF, &sel);
 
     munit_assert_int(pick, ==, GC_SELECT_OK);
     munit_assert_not_null(sel.victim);
@@ -674,12 +670,12 @@ static MunitResult test_gc_progress(const MunitParameter params[], void *data)
      * 所以循环里要重复 request，直到选中有效 victim 并真正搬移。 */
     BOOL has_valid_victim = 0;
 
-    for (WORD i = 0U; i < ftl->alloc.closed_sb_count; i++)
+    for (WORD i = 0U; i < ftl->alloc->closed_sb_count; i++)
     {
         alc_super_stats_s st;
 
         memset(&st, 0, sizeof(st));
-        alc_super_get_stats(&ftl->alloc, alc_super_closed_get_at(&ftl->alloc, i), &st);
+        alc_super_get_stats(ftl->alloc, alc_super_closed_get_at(ftl->alloc, i), &st);
         if (st.valid_cw != 0U)
         {
             has_valid_victim = 1;
@@ -694,14 +690,15 @@ static MunitResult test_gc_progress(const MunitParameter params[], void *data)
          * moved 不变），下一轮才会选到有有效数据的 SB。直接推进 mig 以排除
          * sched bg 档位/credit 对用例的干扰。 */
         mig_gc_request_urgent(ftl->mig_handle);
-        timer_scheduler_poll();
         mig_handle(ftl->mig_handle, BG_LEVEL_IDLE);
-        ftl_service_pump();
-        ftl_service(ftl);
+        ftl_ut_pump();
     }
 
     /* victim 有有效 CW ⇒ 必须真正搬移；只回收全无效块不满足本用例判据。 */
     munit_assert_uint32(ftl->mig_handle->state.counters.moved, >, moved0);
+
+    /* 后台搬移还在往 cold SB 写页时读回会跨越搬移中间态；先等引擎空闲。 */
+    munit_assert_true(ftl_ut_wait_mig_idle(FTL_UT_IO_TIMEOUT_MS * 3U));
 
     media_fill_wr(base, per_write);
     memset(s_media_buf, 0, sizeof(s_media_buf));
@@ -715,6 +712,7 @@ static MunitResult test_gc_progress(const MunitParameter params[], void *data)
 
     /* GC 搬移通过 CMT 更新 L2P；flush 让 dirty CMT 落定，teardown 才能断言归零。 */
     munit_assert_true(ftl_ut_flush());
+    munit_assert_true(ftl_ut_settle_io(FTL_UT_IO_TIMEOUT_MS));
 
     ftl_ut_trace_detail("gc: lba=%lu..%lu; moved %lu->%lu reclaimed %lu->%lu; head/tail read byte-equal", base, base + (sb_lbas - 1U), moved0, ftl->mig_handle->state.counters.moved, rec0, ftl->mig_handle->state.counters.reclaimed);
     ftl_ut_trace_summary("media: urgent GC moved %lu->%lu CW reclaimed %lu->%lu", moved0, ftl->mig_handle->state.counters.moved, rec0, ftl->mig_handle->state.counters.reclaimed);
@@ -752,7 +750,14 @@ static MunitResult test_wl_progress(const MunitParameter params[], void *data)
     }
     munit_assert_true(ftl_ut_flush());
 
-    alc_s *a = &ftl->alloc;
+    /* host FLUSH 是 best-effort；随后要直接关闭 SB / 改擦除计数 / 覆盖
+     * total_writes，必须先把写确认与后台搬移都等到静止态，否则：
+     *   · 未落盘的映射会在后面才进 CMT（账本/有效计数与判据不同步）；
+     *   · 后台 GC/WL 仍在往 cold SB 写页，会和本用例的 SB 操作互相踩。 */
+    munit_assert_true(ftl_ut_settle_io(FTL_UT_IO_TIMEOUT_MS));
+    munit_assert_true(ftl_ut_wait_mig_idle(FTL_UT_IO_TIMEOUT_MS * 3U));
+
+    alc_s *a = ftl->alloc;
 
     if (a->hot_sb.is_open)
     {
@@ -786,7 +791,7 @@ static MunitResult test_wl_progress(const MunitParameter params[], void *data)
         }
     }
 
-    ftl->stats.total_writes = WL_MIN_WRITES;
+    ftl->dev->stats.total_writes = WL_MIN_WRITES;
 
     mig_handle_s *m      = ftl->mig_handle;
     const DWORD   moved0 = m->state.counters.moved;
@@ -795,7 +800,7 @@ static MunitResult test_wl_progress(const MunitParameter params[], void *data)
     /* WL 由 timer 表的 `mig_wl_eval_task` 驱动（主循环的 timer_scheduler_poll 在
      * `test` 命令期间被阻塞）⇒ 本用例手动 poll。`host_quiet` 要求本次求值看到的
      * total_writes 与上次相同。 */
-    m->state.wl_last_writes = ftl->stats.total_writes;
+    m->state.wl_last_writes = ftl->dev->stats.total_writes;
 
     while (((m->job.active == 0) || (m->job.kind != MIG_KIND_WL)) && ((platform_now_ms() - t0) < (FTL_UT_IO_TIMEOUT_MS * 3U)))
     {
@@ -815,6 +820,9 @@ static MunitResult test_wl_progress(const MunitParameter params[], void *data)
 
     munit_assert_uint32(m->state.counters.moved, >, moved0);
 
+    /* 等 WL job 完全结束再读回：读回校验的是搬移终态。 */
+    munit_assert_true(ftl_ut_wait_mig_idle(FTL_UT_IO_TIMEOUT_MS * 3U));
+
     /* WL 迁移后数据仍可读（按源坐标校验）。 */
     const DWORD check_lba = base;
 
@@ -825,6 +833,7 @@ static MunitResult test_wl_progress(const MunitParameter params[], void *data)
 
     /* WL 搬移同样通过 CMT 更新 L2P；flush 后再交给 teardown。 */
     munit_assert_true(ftl_ut_flush());
+    munit_assert_true(ftl_ut_settle_io(FTL_UT_IO_TIMEOUT_MS));
 
     ftl_ut_trace_detail("wl: writes=%u sb=%lu pages x %lu LBA; erase used=100 free=400; moved %lu->%lu; lba=%lu read byte-equal", WL_MIN_WRITES, pages, per_write, moved0, m->state.counters.moved, check_lba);
     ftl_ut_trace_summary("media: WL moved %lu->%lu CW (delta %lu)", moved0, m->state.counters.moved, m->state.counters.moved - moved0);
@@ -875,7 +884,7 @@ static void media_erase_bbt_pool(alc_s *a)
 
     for (WORD i = 0U; i < ring->block_count; i++)
     {
-        const DWORD pba = pba_make(topo.ch, topo.ce, topo.lun, ring->blocks[i], 0U, 0U, 0U);
+        const DWORD pba = pba_make(topo_2_die(topo), ring->blocks[i], 0U, 0U, 0U);
 
         munit_assert_int(ftl_sync_erase_block_multi_plane(pba), ==, FTL_OK);
     }
@@ -898,7 +907,7 @@ static MunitResult test_bbt_persist(const MunitParameter params[], void *data)
     media_prepare(ftl_ut_live());
 
     ftl_ctx_s *ftl = ftl_ut_live();
-    alc_s     *a   = &ftl->alloc;
+    alc_s     *a   = ftl->alloc;
 
     /* format 会刻意保留旧 BBT record；多圈 ring 会让 locate 选到旧 record
      * ，与本用例要测的“save→load 持久化”无关 ⇒ 先清池。 */
@@ -933,12 +942,12 @@ static MunitResult test_bbt_persist(const MunitParameter params[], void *data)
 
     /* ② 走生产启动路径重新加载 BBT（模拟重启后 bbt_init），坏块必须还在。 */
     ftl_ut_reboot_from_media();
-    bbt_init(&ftl_ut_live()->alloc);
+    bbt_init(ftl_ut_live()->alloc);
 
-    munit_assert_true(ftl_block_is_bad(&ftl_ut_live()->alloc.blocks[g]));
+    munit_assert_true(ftl_block_is_bad(&ftl_ut_live()->alloc->blocks[g]));
 
-    ftl_ut_trace_detail("bbt persist: marked g=%hu; saved seq=%lu; reloaded bad_count=%hu is_bad=%d", g, saved_seq, ftl_ut_live()->alloc.bad_count, ftl_block_is_bad(&ftl_ut_live()->alloc.blocks[g]));
-    ftl_ut_trace_summary("media: BBT persisted g=%hu seq=%lu bad_count=%hu", g, saved_seq, ftl_ut_live()->alloc.bad_count);
+    ftl_ut_trace_detail("bbt persist: marked g=%hu; saved seq=%lu; reloaded bad_count=%hu is_bad=%d", g, saved_seq, ftl_ut_live()->alloc->bad_count, ftl_block_is_bad(&ftl_ut_live()->alloc->blocks[g]));
+    ftl_ut_trace_summary("media: BBT persisted g=%hu seq=%lu bad_count=%hu", g, saved_seq, ftl_ut_live()->alloc->bad_count);
 
     return MUNIT_OK;
 }
@@ -961,7 +970,7 @@ static MunitResult test_format_in_progress_resume(const MunitParameter params[],
     media_prepare(ftl_ut_live());
 
     ftl_ctx_s       *ftl     = ftl_ut_live();
-    alc_s           *a       = &ftl->alloc;
+    alc_s           *a       = ftl->alloc;
     const ftl_topo_s topo    = alc_topo(a);
     DWORD            version = 0U;
 
@@ -980,7 +989,7 @@ static MunitResult test_format_in_progress_resume(const MunitParameter params[],
     for (WORD block = 0U; block < CHECKPOINT_POOL_BLOCKS; block++)
     {
         const WORD  pb  = (CHECKPOINT_BLOCK0 + block);
-        const DWORD pba = pba_make(topo.ch, topo.ce, topo.lun, pb, 0U, 0U, 0U);
+        const DWORD pba = pba_make(topo_2_die(topo), pb, 0U, 0U, 0U);
 
         munit_assert_int(ftl_sync_erase_block_multi_plane(pba), ==, FTL_OK);
     }
@@ -997,14 +1006,14 @@ static MunitResult test_format_in_progress_resume(const MunitParameter params[],
     ftl_ut_reboot_from_media();
 
     ftl = ftl_ut_live();
-    munit_assert_true(alc_bbt_is_format_in_progress(&ftl->alloc));
+    munit_assert_true(alc_bbt_is_format_in_progress(ftl->alloc));
     munit_assert_int(cp_media_status_probe(ftl->cp_handle, &version), ==, CP_MEDIA_NO_RECORD);
 
     /* ⑤ 恢复介质：完整格式化的提交点会写 initial CP 并清标志。 */
     ftl_ut_media_format();
 
     ftl = ftl_ut_live();
-    munit_assert_false(alc_bbt_is_format_in_progress(&ftl->alloc));
+    munit_assert_false(alc_bbt_is_format_in_progress(ftl->alloc));
     munit_assert_int(cp_media_status_probe(ftl->cp_handle, &version), ==, CP_MEDIA_CURRENT);
 
     ftl_ut_trace_detail("format-in-progress: flag set + CP pool erased -> probe=NO_RECORD need_format=1; reboot flag=1 probe=NO_RECORD; after format flag=0 probe=CURRENT version=%lu", version);
@@ -1029,7 +1038,7 @@ static MunitResult test_cp_corrupt_refuse_format(const MunitParameter params[], 
     media_prepare(ftl_ut_live());
 
     ftl_ctx_s       *ftl     = ftl_ut_live();
-    alc_s           *a       = &ftl->alloc;
+    alc_s           *a       = ftl->alloc;
     const ftl_topo_s topo    = alc_topo(a);
     DWORD            version = 0U;
 
@@ -1037,7 +1046,7 @@ static MunitResult test_cp_corrupt_refuse_format(const MunitParameter params[], 
     for (WORD block = 0U; block < CHECKPOINT_POOL_BLOCKS; block++)
     {
         const WORD  pb  = (CHECKPOINT_BLOCK0 + block);
-        const DWORD pba = pba_make(topo.ch, topo.ce, topo.lun, pb, 0U, 0U, 0U);
+        const DWORD pba = pba_make(topo_2_die(topo), pb, 0U, 0U, 0U);
 
         munit_assert_int(ftl_sync_erase_block_multi_plane(pba), ==, FTL_OK);
     }
@@ -1125,9 +1134,9 @@ static MunitResult test_cache_failc_abort(const MunitParameter params[], void *d
     /* 让本用例从**新开的 SB** 起步：room=64 ⇒ 窗口固定 4 页（END 只落在 page7），
      * 「命令 K ⇒ page K-1」的页号映射才是确定的（块尾 1~2 页窗口会让 END 提前、
      * 把已确认前缀改变）。 */
-    if (ftl->alloc.hot_sb.is_open)
+    if (ftl->alloc->hot_sb.is_open)
     {
-        SSD_DISCARD(alc_super_close(&ftl->alloc, FTL_TEMP_HOT));
+        SSD_DISCARD(alc_super_close(ftl->alloc, FTL_TEMP_HOT));
     }
 
     /* ① 旧内容：作为「未确认页应回滚到旧映射」的判据（不假设介质是空的）。 */
@@ -1146,11 +1155,11 @@ static MunitResult test_cache_failc_abort(const MunitParameter params[], void *d
 
     fi_cache_fail_arm(arm_lba);
 
-    const DWORD aborts0 = ftl->cache_stream.wb_aborts;
+    const DWORD aborts0 = ftl->dev->cache_stream.wb_aborts;
 
     munit_assert_false(ftl_ut_host_write(lba, count, s_io_buf)); /* 组必须报错 */
 
-    const DWORD aborts = ftl->cache_stream.wb_aborts - aborts0;
+    const DWORD aborts = ftl->dev->cache_stream.wb_aborts - aborts0;
 
     /* 只有被注入的那一条命令能触发中止：多一条说明有迟到的完成又走了失败路径。 */
     munit_assert_uint32(aborts, ==, 1U);
@@ -1284,9 +1293,7 @@ static MunitResult test_journal_write_fail_wal_stall(const MunitParameter params
     {
         /* CP / Journal 刷页都是 timer 表驱动的预算任务：只泵 ftl_service 时
          * credit 耗尽后它们不再运行，注入的失败页永远不会被写到。 */
-        timer_scheduler_poll();
-        ftl_service_pump();
-        ftl_service(ftl);
+        ftl_ut_pump();
 
         if (jrn_has_write_failure(ftl->journal))
         {
@@ -1311,9 +1318,7 @@ static MunitResult test_journal_write_fail_wal_stall(const MunitParameter params
     while (jrn_has_write_failure(ftl->journal) && ((platform_now_ms() - t1) < FTL_UT_IO_TIMEOUT_MS))
     {
         /* CP 收尾同样依赖 sched 后台策略 / timer 表推进。 */
-        timer_scheduler_poll();
-        ftl_service_pump();
-        ftl_service(ftl);
+        ftl_ut_pump();
     }
     munit_assert_false(jrn_has_write_failure(ftl->journal));
 
@@ -1347,7 +1352,7 @@ static MunitResult test_bbt_ring_reload(const MunitParameter params[], void *dat
     media_prepare(ftl_ut_live());
 
     ftl_ctx_s *ftl = ftl_ut_live();
-    alc_s     *a   = &ftl->alloc;
+    alc_s     *a   = ftl->alloc;
 
     media_erase_bbt_pool(a);
 
@@ -1387,10 +1392,10 @@ static MunitResult test_bbt_ring_reload(const MunitParameter params[], void *dat
     munit_assert_uint32(seq2, >, seq1);
 
     ftl_ut_reboot_from_media();
-    bbt_init(&ftl_ut_live()->alloc);
+    bbt_init(ftl_ut_live()->alloc);
 
-    munit_assert_true(ftl_block_is_bad(&ftl_ut_live()->alloc.blocks[g1]));
-    munit_assert_true(ftl_block_is_bad(&ftl_ut_live()->alloc.blocks[g2]));
+    munit_assert_true(ftl_block_is_bad(&ftl_ut_live()->alloc->blocks[g1]));
+    munit_assert_true(ftl_block_is_bad(&ftl_ut_live()->alloc->blocks[g2]));
 
     ftl_ut_trace_detail("bbt ring: g1=%hu g2=%hu; seq %lu -> %lu; after reboot both still BAD (latest record)", g1, g2, seq1, seq2);
     ftl_ut_trace_summary("media: BBT ring reload picks latest record (g%hu, g%hu BAD)", g1, g2);
@@ -1495,13 +1500,18 @@ static MunitResult test_boot_restore_reconcile(const MunitParameter params[], vo
     munit_assert_true(ftl_ut_host_write(lba, count, s_media_buf));
     munit_assert_true(ftl_ut_flush());
 
-    const WORD ledger0 = media_ledger_total(&ftl->alloc);
+    /* 账本快照必须是静止态：既不能有未落盘的写确认，也不能有后台搬移在
+     * Closed/Open/Free 之间挪块，否则重启（quiesce 会排空搬移）后合计漂移。 */
+    munit_assert_true(ftl_ut_settle_io(FTL_UT_IO_TIMEOUT_MS));
+    munit_assert_true(ftl_ut_wait_mig_idle(FTL_UT_IO_TIMEOUT_MS * 3U));
+
+    const WORD ledger0 = media_ledger_total(ftl->alloc);
 
     ftl_ut_reboot_from_media();
 
     ftl = ftl_ut_live();
 
-    const WORD ledger1 = media_ledger_total(&ftl->alloc);
+    const WORD ledger1 = media_ledger_total(ftl->alloc);
 
     munit_assert_uint32(ledger1, ==, ledger0);
 
@@ -1509,7 +1519,7 @@ static MunitResult test_boot_restore_reconcile(const MunitParameter params[], vo
     munit_assert_true(ftl_ut_host_read(lba, count, s_media_buf));
     media_assert_wr(lba, count);
 
-    ftl_ut_trace_detail("boot reconcile: ledger %hu -> %hu; free=%hu op=%hu spare=%hu closed=%hu bad=%hu; read byte-equal", ledger0, ledger1, ftl->alloc.free_count, alc_pool_counts_sum(ftl->alloc.op_count, PLANE_NUM), alc_pool_counts_sum(ftl->alloc.spare_count, PLANE_NUM), ftl->alloc.closed_sb_count, ftl->alloc.bad_count);
+    ftl_ut_trace_detail("boot reconcile: ledger %hu -> %hu; free=%hu op=%hu spare=%hu closed=%hu bad=%hu; read byte-equal", ledger0, ledger1, ftl->alloc->free_count, alc_pool_counts_sum(ftl->alloc->op_count, PLANE_NUM), alc_pool_counts_sum(ftl->alloc->spare_count, PLANE_NUM), ftl->alloc->closed_sb_count, ftl->alloc->bad_count);
     ftl_ut_trace_summary("media: boot restore ledger %hu -> %hu (conserved)", ledger0, ledger1);
 
     return MUNIT_OK;
@@ -1555,7 +1565,7 @@ static MunitResult test_cache_seq_cross_block(const MunitParameter params[], voi
         munit_assert_true(ftl_ut_host_read(lba + (r * chunk), chunk, s_io_buf));
     }
 
-    const DWORD pairs0 = ftl->cache_stream.read_pairs;
+    const DWORD pairs0 = ftl->dev->cache_stream.read_pairs;
 
     for (DWORD r = 0U; r < (total / chunk); r++)
     {
@@ -1567,7 +1577,7 @@ static MunitResult test_cache_seq_cross_block(const MunitParameter params[], voi
         media_assert_failc(chunk, 7U, at);
     }
 
-    const DWORD pairs = ftl->cache_stream.read_pairs - pairs0;
+    const DWORD pairs = ftl->dev->cache_stream.read_pairs - pairs0;
 
     /* 1024 LBA = 128 pair；允许首尾窗口各少一对（START 只在流头、末窗口必 END）。 */
     munit_assert_uint32(pairs, >=, (total / FTL_LBA_PER_PAIR) - 8U);
@@ -1606,7 +1616,7 @@ static MunitResult test_cache_early_ack_read_visible(const MunitParameter params
     media_fill_failc(count, 9U, 0U);
     munit_assert_true(ftl_ut_host_write(lba, count, s_io_buf));
 
-    const BYTE pending = ftl->cache_stream.seq.write.count;
+    const BYTE pending = ftl->dev->cache_stream.seq.write.count;
 
     /* 早回执后页表还有未 pop 的页（可能是 PROGRAMMED 走读覆盖层，也可能已
      * CONFIRMED 等后继 FAILC 结论而走 L2P）。两条路径都必须读到新数据；本用例
@@ -1618,7 +1628,7 @@ static MunitResult test_cache_early_ack_read_visible(const MunitParameter params
     media_assert_failc(count, 9U, 0U);
 
     munit_assert_true(ftl_ut_flush());
-    munit_assert_uint32(ftl->cache_stream.seq.write.count, ==, 0U);
+    munit_assert_uint32(ftl->dev->cache_stream.seq.write.count, ==, 0U);
 
     ftl_ut_reboot_from_media();
 
@@ -1664,12 +1674,12 @@ static MunitResult test_cache_early_ack_flush_barrier(const MunitParameter param
     media_fill_failc(count, 10U, 0U);
     munit_assert_true(ftl_ut_host_write(lba, count, s_io_buf));
 
-    const BYTE pending = ftl->cache_stream.seq.write.count;
+    const BYTE pending = ftl->dev->cache_stream.seq.write.count;
 
     munit_assert_uint32(pending, >, 0U);
     munit_assert_true(ftl_ut_flush());
-    munit_assert_uint32(ftl->cache_stream.seq.write.count, ==, 0U);
-    munit_assert_uint32(ftl->cache_stream.seq.write_inflight, ==, 0U);
+    munit_assert_uint32(ftl->dev->cache_stream.seq.write.count, ==, 0U);
+    munit_assert_uint32(ftl->dev->cache_stream.seq.write_inflight, ==, 0U);
 
     DWORD new_pba = NAND_PBA_INVALID;
 
@@ -1735,7 +1745,7 @@ static MunitResult test_cache_failc_undo_read_error(const MunitParameter params[
     media_fill_failc(16U, 13U, 0U);
     munit_assert_true(ftl_ut_host_write(lba, 16U, s_io_buf));
     munit_assert_true(ftl_ut_flush());
-    munit_assert_uint32(ftl->cache_stream.seq.write.count, ==, 0U);
+    munit_assert_uint32(ftl->dev->cache_stream.seq.write.count, ==, 0U);
 
     memset(s_io_buf, 0, sizeof(s_io_buf));
     munit_assert_true(ftl_ut_host_read(lba, 16U, s_io_buf));

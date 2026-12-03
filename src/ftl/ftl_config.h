@@ -27,8 +27,8 @@
  *   MEDIA_CW_USER_SIZE  512 B   每 CW 用户数据区（media_layout.h；= CW_SIZE − 2×8B 头尾）
  *
  * ── 容量公式（怎么算出来）──
- *   CW 总数    = FTL_BLOCK_TOTAL × PAGES_PER_BLOCK × CW_NUM        （每实例）
- *   region 数  = CW 总数 ÷ 每 region 条目数                        （每实例）
+ *   CW 总数    = FTL_BLOCK_TOTAL × PAGES_PER_BLOCK × CW_NUM        （每 die 后端）
+ *   region 数  = CW 总数 ÷ 每 region 条目数                        （每 die 后端）
  *   条目总数   = region 数 × 每 region 条目数 × DIE_MAX       （= FTL_IU_TOTAL）
  *   映射容量   = 条目总数 × 每 CW 用户字节
  *   主机容量   = 数据块数 × 每块 CW 数 × 每 CW 用户字节
@@ -244,39 +244,33 @@ static inline BOOL ftl_lba_is_pair_aligned(DWORD lba)
  * 某宽度为 0 时对应位域不占用 PBA 编码空间。
  * ══════════════════════════════════════════════════════════════════ */
 
-/* PBA 拓扑位宽：按硬件配置的最大值预留 */
-#define PBA_CE_WIDTH (2U) /* CE 位宽，支持最多 4 CE */
-#define PBA_CH_WIDTH (2U) /* CH 位宽，支持最多 4 CH */
+/* PBA 拓扑位宽：die 是唯一软件坐标，位宽覆盖 CH/CE/LUN 的全部组合。
+ * CH/CE 宽度是配置上限；LUN 宽度来自器件。die 字段不增加 PBA 总位宽。 */
+#define PBA_CE_WIDTH  (2U) /* CE 位宽，支持最多 4 CE */
+#define PBA_CH_WIDTH  (2U) /* CH 位宽，支持最多 4 CH */
+#define PBA_DIE_WIDTH (PBA_CH_WIDTH + PBA_CE_WIDTH + LUN_ADDR_WIDTH)
 
 /* PBA 移位（低位优先）。⚠ plane 在 page **之下**，与 PAA 相反。
  * ⚠ plane 的移位就是 PLANE_CW_SHIFT（= CW_WIDTH），与 LBA 的低 3 位同源
  *   —— 该宏在 nand_config.h，因为 FC 侧铸 desc->meta 也要用它。 */
 #define PBA_CW_SHIFT    (0U)
-#define PBA_PAGE_SHIFT  (PLANE_CW_SHIFT + PLANE_ADDR_WIDTH)  /* = 3 */
-#define PBA_BLOCK_SHIFT (PBA_PAGE_SHIFT + PAGE_ADDR_WIDTH)   /* = 9 */
-#define PBA_LUN_SHIFT   (PBA_BLOCK_SHIFT + BLOCK_ADDR_WIDTH) /* = 20 */
-#define PBA_CE_SHIFT    (PBA_LUN_SHIFT + LUN_ADDR_WIDTH)
-#define PBA_CH_SHIFT    (PBA_CE_SHIFT + PBA_CE_WIDTH)
+#define PBA_DIE_SHIFT   (PLANE_CW_SHIFT + PLANE_ADDR_WIDTH) /* = 3 */
+#define PBA_PAGE_SHIFT  (PBA_DIE_SHIFT + PBA_DIE_WIDTH)     /* = 7 */
+#define PBA_BLOCK_SHIFT (PBA_PAGE_SHIFT + PAGE_ADDR_WIDTH)  /* = 13 */
 
-/* PBA 字段掩码（已移位；FIELD_GET / FIELD_PREP 的唯一掩码来源）。
- * *_FIELD 与 SSD_FIELD_MASK 的宽度掩码不是同一坐标：前者可直接做字段抽取/拼装，
- * 后者只用于值截断。LUN 宽度为 0 时字段掩码为 0（FIELD_* 对 0 掩码安全）。 */
+/* PBA 字段掩码（已移位；FIELD_GET / FIELD_PREP 的唯一掩码来源）。 */
 #define PBA_CW_FIELD    GENMASK(PBA_CW_SHIFT + CW_WIDTH - 1U, PBA_CW_SHIFT)
 #define PBA_PLANE_FIELD GENMASK(PLANE_CW_SHIFT + PLANE_ADDR_WIDTH - 1U, PLANE_CW_SHIFT)
 #define PBA_PAGE_FIELD  GENMASK(PBA_PAGE_SHIFT + PAGE_ADDR_WIDTH - 1U, PBA_PAGE_SHIFT)
 #define PBA_BLOCK_FIELD GENMASK(PBA_BLOCK_SHIFT + BLOCK_ADDR_WIDTH - 1U, PBA_BLOCK_SHIFT)
-#define PBA_LUN_FIELD   ((LUN_ADDR_WIDTH) == 0U ? 0UL : GENMASK(PBA_LUN_SHIFT + LUN_ADDR_WIDTH - 1U, PBA_LUN_SHIFT))
-#define PBA_CE_FIELD    GENMASK(PBA_CE_SHIFT + PBA_CE_WIDTH - 1U, PBA_CE_SHIFT)
-#define PBA_CH_FIELD    GENMASK(PBA_CH_SHIFT + PBA_CH_WIDTH - 1U, PBA_CH_SHIFT)
+#define PBA_DIE_FIELD   GENMASK(PBA_DIE_SHIFT + PBA_DIE_WIDTH - 1U, PBA_DIE_SHIFT)
 
 /* 表示链等价证明：已移位字段掩码 == 宽度掩码左移。 */
 _Static_assert(PBA_CW_FIELD == (SSD_FIELD_MASK(CW_WIDTH) << PBA_CW_SHIFT), "PBA_CW_FIELD 与宽度掩码不同源");
 _Static_assert(PBA_PLANE_FIELD == (SSD_FIELD_MASK(PLANE_ADDR_WIDTH) << PLANE_CW_SHIFT), "PBA_PLANE_FIELD 与宽度掩码不同源");
 _Static_assert(PBA_PAGE_FIELD == (SSD_FIELD_MASK(PAGE_ADDR_WIDTH) << PBA_PAGE_SHIFT), "PBA_PAGE_FIELD 与宽度掩码不同源");
 _Static_assert(PBA_BLOCK_FIELD == (SSD_FIELD_MASK(BLOCK_ADDR_WIDTH) << PBA_BLOCK_SHIFT), "PBA_BLOCK_FIELD 与宽度掩码不同源");
-_Static_assert(PBA_LUN_FIELD == (SSD_FIELD_MASK(LUN_ADDR_WIDTH) << PBA_LUN_SHIFT), "PBA_LUN_FIELD 与宽度掩码不同源");
-_Static_assert(PBA_CE_FIELD == (SSD_FIELD_MASK(PBA_CE_WIDTH) << PBA_CE_SHIFT), "PBA_CE_FIELD 与宽度掩码不同源");
-_Static_assert(PBA_CH_FIELD == (SSD_FIELD_MASK(PBA_CH_WIDTH) << PBA_CH_SHIFT), "PBA_CH_FIELD 与宽度掩码不同源");
+_Static_assert(PBA_DIE_FIELD == (SSD_FIELD_MASK(PBA_DIE_WIDTH) << PBA_DIE_SHIFT), "PBA_DIE_FIELD 与宽度掩码不同源");
 
 /* PBA 与 LBA 的 CW 低位必须同源：`pba_make` / `pba_to_cw` 按 PBA_CW_SHIFT 打包，
  * 而 `ftl_lba_cw` / `ftl_cw_bit` 假设 cw 在 LBA 的低 CW_WIDTH 位（bit 0 起）。
@@ -291,36 +285,14 @@ _Static_assert(PBA_CW_SHIFT == CW_WIDTH_SHIFT, "PBA 与 LBA 的 CW 低位必须�
  * 返回类型 = 字段的**自然宽度**：窄化在 getter 内完成一次，调用点不再逐个强转。 */
 
 /**
- * @brief PBA → CH 号（字段自然宽度）
+ * @brief PBA → 紧凑 die 号（FTL 唯一软件坐标）
  *
  * @param pba 系统物理地址
- * @return CH 号（0..CH_NUM-1）
+ * @return die 号（0..DIE_MAX-1）
  */
-static inline BYTE pba_to_ch(DWORD pba)
+static inline BYTE pba_to_die(DWORD pba)
 {
-    return FIELD_GET(PBA_CH_FIELD, pba);
-}
-
-/**
- * @brief PBA → CE 号（字段自然宽度）
- *
- * @param pba 系统物理地址
- * @return CE 号（0..CE_NUM-1）
- */
-static inline BYTE pba_to_ce(DWORD pba)
-{
-    return FIELD_GET(PBA_CE_FIELD, pba);
-}
-
-/**
- * @brief PBA → LUN 号（字段自然宽度）
- *
- * @param pba 系统物理地址
- * @return LUN 号（0..LUN_NUM-1；LUN_ADDR_WIDTH == 0 时恒 0）
- */
-static inline BYTE pba_to_lun(DWORD pba)
-{
-    return FIELD_GET(PBA_LUN_FIELD, pba);
+    return FIELD_GET(PBA_DIE_FIELD, pba);
 }
 
 /**
@@ -377,57 +349,45 @@ static inline BYTE pba_to_cw(DWORD pba)
  *   PBA_*_SHIFT 一致。换编译器 / 大端即失效 ⇒ 由 pba_fields_layout_matches()
  *   在 ftl_init 里开机自检一次，不一致即断言，绝不静默算错地址。
  * ⚠ 只作**内存内视图**，不落介质 —— 介质一律写 DWORD 的裸 4 字节。
- * ⚠ LUN_ADDR_WIDTH == 0 时**不能**声明 `lun : 0`（C11 6.7.2.1p4 禁止零宽位域），
- *   故用 #if 隐去；此时 CE 恰好落在 LUN 本应在的位上（PBA_CE_SHIFT == PBA_LUN_SHIFT）。
  */
 typedef struct NAND_PBA_FIELDS_S
 {
     DWORD cw : CW_WIDTH;
     DWORD plane : PLANE_ADDR_WIDTH;
+    DWORD die : PBA_DIE_WIDTH;
     DWORD page : PAGE_ADDR_WIDTH;
     DWORD block : BLOCK_ADDR_WIDTH;
-#if (LUN_ADDR_WIDTH > 0U)
-    DWORD lun : LUN_ADDR_WIDTH;
-#endif
-    DWORD ce : PBA_CE_WIDTH;
-    DWORD ch : PBA_CH_WIDTH;
 } nand_pba_fields_s;
 
 _Static_assert(sizeof(nand_pba_fields_s) == sizeof(DWORD), "PBA 字段视图必须与 DWORD 同为 4 字节");
 
 /* PBA 实际占用的低位位数 —— 屏蔽位域结构体尾部的填充位 */
-#define PBA_USED_BITS (PBA_CH_SHIFT + PBA_CH_WIDTH)
+#define PBA_USED_BITS (PBA_BLOCK_SHIFT + BLOCK_ADDR_WIDTH)
 #define PBA_USED_MASK SSD_FIELD_MASK(PBA_USED_BITS)
 
 /* 维度必须装得进 PBA 位宽；PBA 本身必须装进 32 位（NAND_PBA_INVALID 才有空余）。 */
-_Static_assert(CH_NUM <= (1U << PBA_CH_WIDTH), "CH_NUM 超出 PBA_CH_WIDTH");
-_Static_assert(CE_NUM <= (1U << PBA_CE_WIDTH), "CE_NUM 超出 PBA_CE_WIDTH");
+_Static_assert(FTL_DIE_MAX <= (1U << PBA_DIE_WIDTH), "FTL_DIE_MAX 超出 PBA_DIE_WIDTH");
 _Static_assert(PBA_USED_BITS <= 32U, "PBA 编码超出 32 位");
 
 /**
  * @brief 具名构造：按 PBA 的字段序填一个 PBA 字（cw 缺省 0 = 页基址）。
  * **按 PBA_*_SHIFT 宏打包**，不依赖位域布局（尾部位恒 0，无填充位垃圾）。
- * 这是 FTL 层「手搭地址」的唯一入口——位域结构体不能在 LUN_ADDR_WIDTH == 0 时
- * 声明 lun 成员，故把那一处 #if 收敛在本函数里（PBA_LUN_FIELD 为 0 ⇒ lun 自然被忽略）。
+ * 这是 FTL 层「手搭地址」的唯一入口；调用者只提供 die，不再拼 ch/ce/lun。
  *
- * @param ch 通道号
- * @param ce 片选号
- * @param lun LUN 号（LUN_ADDR_WIDTH == 0 时被掩码忽略）
+ * @param die 紧凑 die 号（软件唯一坐标）
  * @param block plane 内块号
  * @param plane plane 号
  * @param page 块内页号
  * @param cw 页内 CW 号
  * @return 打包后的 PBA 字
  */
-static inline DWORD pba_make(DWORD ch, DWORD ce, DWORD lun, DWORD block, DWORD plane, DWORD page, DWORD cw)
+static inline DWORD pba_make(DWORD die, DWORD block, DWORD plane, DWORD page, DWORD cw)
 {
     DWORD pba = FIELD_PREP(PBA_CW_FIELD, cw);
     pba |= FIELD_PREP(PBA_PLANE_FIELD, plane);
     pba |= FIELD_PREP(PBA_PAGE_FIELD, page);
     pba |= FIELD_PREP(PBA_BLOCK_FIELD, block);
-    pba |= FIELD_PREP(PBA_LUN_FIELD, lun);
-    pba |= FIELD_PREP(PBA_CE_FIELD, ce);
-    pba |= FIELD_PREP(PBA_CH_FIELD, ch);
+    pba |= FIELD_PREP(PBA_DIE_FIELD, die);
 
     return pba;
 }
@@ -440,11 +400,7 @@ static inline DWORD pba_make(DWORD ch, DWORD ce, DWORD lun, DWORD block, DWORD p
  */
 static inline DWORD pba_pack(nand_pba_fields_s f)
 {
-#if (LUN_ADDR_WIDTH > 0U)
-    return pba_make(f.ch, f.ce, f.lun, f.block, f.plane, f.page, f.cw);
-#else
-    return pba_make(f.ch, f.ce, 0U, f.block, f.plane, f.page, f.cw);
-#endif
+    return pba_make(f.die, f.block, f.plane, f.page, f.cw);
 }
 
 /**
@@ -461,11 +417,7 @@ static inline nand_pba_fields_s pba_fields(DWORD pba)
     f.plane = pba_to_plane(pba);
     f.page  = pba_to_page(pba);
     f.block = pba_to_block(pba);
-    f.ce    = pba_to_ce(pba);
-    f.ch    = pba_to_ch(pba);
-#if (LUN_ADDR_WIDTH > 0U)
-    f.lun = pba_to_lun(pba);
-#endif
+    f.die   = pba_to_die(pba);
 
     return f;
 }
@@ -506,16 +458,8 @@ static inline BOOL pba_fields_layout_matches(void)
     v.f.block = 1U;
     ok        = (ok & ((v.u & PBA_USED_MASK) == (1U << PBA_BLOCK_SHIFT)));
     v.u       = 0U;
-    v.f.ce    = 1U;
-    ok        = (ok & ((v.u & PBA_USED_MASK) == (1U << PBA_CE_SHIFT)));
-    v.u       = 0U;
-    v.f.ch    = 1U;
-    ok        = (ok & ((v.u & PBA_USED_MASK) == (1U << PBA_CH_SHIFT)));
-#if (LUN_ADDR_WIDTH > 0U)
-    v.u     = 0U;
-    v.f.lun = 1U;
-    ok      = (ok & ((v.u & PBA_USED_MASK) == (1U << PBA_LUN_SHIFT)));
-#endif
+    v.f.die   = 1U;
+    ok        = (ok & ((v.u & PBA_USED_MASK) == (1U << PBA_DIE_SHIFT)));
 
     /* 值语义往返（走宏，与位域布局无关）：pba_pack(pba_fields(p)) == p。
      * 用 PBA_USED_MASK 而不是固定 0x00FFFFFF：LUN 位宽变化后仍覆盖全部字段。 */
@@ -528,15 +472,16 @@ static inline BOOL pba_fields_layout_matches(void)
  * @brief 从 PBA 提取芯片内地址（PAA）。两套位序不同 ⇒ **真正的字段重排**，不是掩码截取。
  *
  * @param pba 系统物理地址
- * @return 芯片内地址（ch/ce 置 0，由调用者在 PAA→PBA 侧补回）
+ * @return 芯片内地址（ch/ce/lun 由 die 展开；PAA→PBA 侧用 chcelun_2_die 还原）
  */
 static inline DWORD pba_to_paa(DWORD pba)
 {
     nand_addr_s addr;
+    const BYTE  die = pba_to_die(pba);
 
-    addr.ch    = 0U;
-    addr.ce    = 0U;
-    addr.lun   = pba_to_lun(pba);
+    addr.ch    = die_2_ch(die);
+    addr.ce    = die_2_ce(die);
+    addr.lun   = die_2_lun(die);
     addr.block = pba_to_block(pba);
     addr.plane = pba_to_plane(pba);
     addr.page  = pba_to_page(pba);
@@ -557,7 +502,13 @@ static inline DWORD pba_to_paa(DWORD pba)
  */
 static inline DWORD paa_to_pba(DWORD ch, DWORD ce, DWORD paa)
 {
-    return pba_make(ch, ce, paa_to_lun(paa), paa_to_block(paa), paa_to_plane(paa), paa_to_page(paa), paa_to_cw(paa));
+    const BYTE die = chcelun_2_die(ch, ce, paa_to_lun(paa));
+
+    if (die == FTL_DIE_INVALID)
+    {
+        return NAND_PBA_INVALID;
+    }
+    return pba_make(die, paa_to_block(paa), paa_to_plane(paa), paa_to_page(paa), paa_to_cw(paa));
 }
 
 /**
@@ -571,6 +522,57 @@ static inline DWORD pba_page(DWORD pba)
     const DWORD page = pba & ~PBA_CW_FIELD;
 
     return page;
+}
+
+/* ── 逐 plane PBA 数组（[PLANE_NUM]）──
+ * 页对的 plane 维度只在这里展开；调用点不写 [0]/[1] 字面量（H39）。 */
+
+/**
+ * @brief 复制逐 plane PBA 数组。
+ *
+ * @param dst 目标（[PLANE_NUM]）
+ * @param src 源（[PLANE_NUM]）
+ */
+static inline void ftl_pba_plane_copy(DWORD dst[PLANE_NUM], const DWORD src[PLANE_NUM])
+{
+    for (BYTE plane = 0U; plane < PLANE_NUM; plane++)
+    {
+        dst[plane] = src[plane];
+    }
+}
+
+/**
+ * @brief 把逐 plane PBA 数组置为 NAND_PBA_INVALID。
+ *
+ * @param pba PBA 数组（[PLANE_NUM]）
+ */
+static inline void ftl_pba_plane_invalidate(DWORD pba[PLANE_NUM])
+{
+    for (BYTE plane = 0U; plane < PLANE_NUM; plane++)
+    {
+        pba[plane] = NAND_PBA_INVALID;
+    }
+}
+
+/**
+ * @brief 取第一个有效 plane 的 PBA（按 plane 顺序）。
+ *
+ * @param pba PBA 数组（[PLANE_NUM]）
+ * @return 第一个有效 PBA；全部未覆盖返回 NAND_PBA_INVALID
+ *
+ * @note 同一页对的各 plane 属于同一 die ⇒ 取第一个有效项即可确定数据 die / 页地址。
+ */
+static inline DWORD ftl_pba_first_valid(const DWORD pba[PLANE_NUM])
+{
+    for (BYTE plane = 0U; plane < PLANE_NUM; plane++)
+    {
+        if (pba[plane] != NAND_PBA_INVALID)
+        {
+            return pba[plane];
+        }
+    }
+
+    return NAND_PBA_INVALID;
 }
 
 /**
@@ -632,53 +634,6 @@ static inline DWORD pba_with_block(DWORD pba, DWORD block)
 }
 
 /**
- * @brief 替换 PBA 的 LUN 字段。
- *
- * @param pba 物理地址。
- * @param lun 目标 LUN 号。
- *
- * @return 替换后的 PBA。
- */
-static inline DWORD pba_with_lun(DWORD pba, DWORD lun)
-{
-    const DWORD updated = (pba & ~PBA_LUN_FIELD) | FIELD_PREP(PBA_LUN_FIELD, lun);
-
-    return updated;
-}
-
-/**
- * @brief 替换 PBA 的 CH 字段。
- *
- * @param pba 物理地址。
- * @param ch  目标通道号。
- *
- * @return 替换后的 PBA。
- */
-static inline DWORD pba_with_ch(DWORD pba, DWORD ch)
-{
-    const DWORD updated = (pba & ~PBA_CH_FIELD) | FIELD_PREP(PBA_CH_FIELD, ch);
-
-    return updated;
-}
-
-/**
- * @brief 替换 PBA 的 CE 字段。
- *
- * @param pba 物理地址。
- * @param ce  目标片选号。
- *
- * @return 替换后的 PBA。
- */
-static inline DWORD pba_with_ce(DWORD pba, DWORD ce)
-{
-    const DWORD updated = (pba & ~PBA_CE_FIELD) | FIELD_PREP(PBA_CE_FIELD, ce);
-
-    return updated;
-}
-
-/* ── 比较与校验 ── */
-
-/**
  * @brief 是否同 Page（无视 CW）
  *
  * @param a PBA
@@ -703,11 +658,9 @@ static inline BOOL pba_is_valid(DWORD pba)
     const BOOL page_ok  = (pba_to_page(pba) < PAGES_PER_BLOCK);
     const BOOL plane_ok = (pba_to_plane(pba) < PLANE_NUM);
     const BOOL block_ok = (pba_to_block(pba) < BLOCKS_PER_PLANE);
-    const BOOL lun_ok   = (pba_to_lun(pba) < LUN_NUM);
+    const BOOL die_ok   = (pba_to_die(pba) < DIE_MAX);
     const BOOL cw_ok    = (pba_to_cw(pba) < CW_NUM);
-    const BOOL ch_ok    = (pba_to_ch(pba) < CH_NUM);
-    const BOOL ce_ok    = (pba_to_ce(pba) < CE_NUM);
-    const BOOL valid    = page_ok && plane_ok && block_ok && lun_ok && cw_ok && ch_ok && ce_ok;
+    const BOOL valid    = page_ok && plane_ok && block_ok && die_ok && cw_ok;
 
     return valid;
 }

@@ -129,7 +129,7 @@ typedef enum JOURNAL_TRUNCATE_STEP_E
 /*
  * jrn_handle_s — 本模块的**执行状态**（FSM / 写游标 / 持久性失败观测）
  *
- * 归属：`l2p_jrn_s.handle`（per-instance）。共享账本（L2P cache / BST /
+ * 归属：`l2p_jrn_s.handle`（per-die 后端）。共享账本（L2P cache / BST /
  * allocator）不在这里；需要它们时走 `l2p_jrn_s` 里的端口。
  *
  * 主流程**不读**本结构的 phase / 游标 / 失败位：只走查询接口
@@ -196,6 +196,7 @@ typedef struct JOURNAL_HANDLE_S
 typedef struct L2P_JOURNAL_S
 {
     ftl_topo_s topo; /* 目标 NAND 芯片 */
+    BYTE       die;  /* 紧凑 die 号（与 backend 同一归属） */
 
     /* 坏块查询/标坏只走 allocator 的 owner API（持续擦除失败 → 标坏）。
      * journal 不直接读写 allocator 的 BST/BBT 内部字段。 */
@@ -264,7 +265,7 @@ typedef struct JOURNAL_REPLAY_CONTEXT_S
     (void *ctx, DWORD pba);
     void (*valid_add)(void *ctx, DWORD pba, BOOL *ok);
     void (*valid_sub)(void *ctx, DWORD pba, BOOL *ok);
-    void *ctx; /* 调用者自持（PFR 传 &g_ftl[...]） */
+    void *ctx; /* 调用者自持（PFR 传 &g_ftl_ctx[...]） */
     BOOL  ok;
     BYTE  fail_reason; /* jrn_replay_fail_e：**首次**失败的原因（后续不覆盖）*/
     DWORD fail_pba;    /* 首次失败时正在记账的 PBA（NAND_PBA_INVALID = 无）*/

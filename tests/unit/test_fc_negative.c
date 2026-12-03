@@ -196,11 +196,19 @@ static MunitResult test_iface_release_guards(const MunitParameter params[], void
     cfg.ldpc   = FC_ECC_MODE_NORMAL;
     cfg.lba    = FTL_LBA_UNKNOWN;
 
-    pba[0] = pba_make(0U, 0U, 0U, 0U, 0U, 0U, 0U);
-    pba[1] = pba_make(0U, 0U, 0U, 0U, 1U, 0U, 0U);
+    pba[0] = pba_make(0U, 0U, 0U, 0U, 0U);
+    pba[1] = pba_make(0U, 0U, 1U, 0U, 0U);
+
+    ftl_pair_write_s write;
+
+    write.out_cmd   = &out;
+    write.pba       = pba;
+    write.cw_bitmap = ftl_cw_plane_mask(0U);
+    write.operation = OP_TWO_PLANE_PROGRAM_CACHE;
+    write.cfg       = &cfg;
 
     /* 单 plane cache-op：opcode 按两 plane 定尺，位图只覆盖 plane0 ⇒ 拒绝。 */
-    munit_assert_int(ftl_async_write_pair_cmd(&out, pba, pair_buf, ftl_cw_plane_mask(0U), OP_TWO_PLANE_PROGRAM_CACHE, &cfg), ==, FTL_ERROR);
+    munit_assert_int(ftl_async_write_pair_cmd(&write, pair_buf), ==, FTL_ERROR);
     munit_assert_ptr_null(out);
 
     return MUNIT_OK;
@@ -297,7 +305,7 @@ static MunitResult test_cw_write_plane1_only(const MunitParameter params[], void
     DWORD pba[PLANE_NUM];
 
     memset(pba, 0, sizeof(pba));
-    pba[1] = pba_make(0U, 0U, 0U, 0U, 1U, 0U, 0U);
+    pba[1] = pba_make(0U, 0U, 1U, 0U, 0U);
 
     cmd->config.operation   = OP_NORMAL_PROGRAM_PAGE;
     cmd->config.multi_plane = 0U;

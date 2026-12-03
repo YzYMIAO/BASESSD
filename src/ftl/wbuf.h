@@ -107,6 +107,7 @@ typedef struct WB_HANDLE_S
     DWORD alloc_fail_ms;
 
     /* 窄上下文：只持有实际使用的 owner 指针，不持有 ftl_context / 端口结构体。 */
+    BYTE                     die; /* 紧凑 die 号（与 backend 同一归属） */
     alc_s                   *alloc;
     pend_ctx_s              *pending;
     struct MIGRATE_HANDLE_S *migrate;
@@ -155,6 +156,16 @@ wb_handle_s *wb_workspace_get(BYTE die);
 
 /** @brief 该 LBA 是否在缓冲里（当前打开窗口内且槽位有效）。 */
 BOOL wb_has_lba(const wb_handle_s *h, DWORD lba);
+
+/**
+ * @brief 任一 die 的写缓冲是否持有该 LBA（未编程）。
+ *
+ * @param lba 全局 LBA
+ * @return true = 某个 die 的 wbuf 里还有该 LBA
+ *
+ * @note route 2 下读路径的 data die 可能不是写策略 die；wbuf 检查必须跨 die。
+ */
+BOOL wb_has_lba_any(DWORD lba);
 
 /** @brief 从缓冲读取一个 IU 的数据（未命中时 out 不被写）。 */
 BOOL wb_read(const wb_handle_s *h, DWORD lba, void *out);

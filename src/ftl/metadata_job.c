@@ -56,15 +56,9 @@ typedef enum METADATA_SUBMIT_OPERATION_E
  * 二、job 提交原语（abort / stall / submit）
  * ══════════════════════════════════════════════════════════════════ */
 
-// 中止日志限流：真异常（读页失败 / 目录检查点写坏 / 账本分叉）会每轮 GC 重复，
-// 逐次 WRN 会刷屏；5 s 一行 + 被抑制条数（时钟缺失时 64 次一行）。
-static DWORD s_abort_log_ms;
-
-static DWORD s_stall_log_ms; /* 提交 deadline 触发的 abort 日志限流时间戳 */
-
-static DWORD s_stall_log_n; /* 同上，被抑制条数 */
-
-static DWORD s_abort_log_n;
+// 中止日志限流：非超时的真异常（读页失败 / 目录检查点写坏 / 账本分叉）会每轮
+// GC 重复，逐次 WRN 会刷屏；5 s 一行 + 被抑制条数。提交超时（预期背压）走 LOGD。
+static log_ratelimit_s s_abort_log;
 
 /* ══════════════════════════════════════════════════════════════════
  * 〇、文件级 helper（块身份复核 / 地址换算）
@@ -77,16 +71,10 @@ static BOOL md_handle_stall(md_dir_cache_s *dir);
 
 /* ── abort ── */
 
-/**
- * @brief 判断本次中止日志是否该输出：5 s 一行；时钟缺失时每 64 次一行。
- *
- * @return true = 本次输出
- *         false = 限流中，本次只累加抑制计数
- */
-static BOOL md_abort_log_is_due(void)
+/** @brief 复位本模块的日志限流对象（md_init 调用一次）。 */
+void md_job_log_init(void)
 {
-    // 时间优先，条数只作无时钟时的兜底（否则高频 abort 一秒撞满 64 条）。
-    return log_rate_due(&s_abort_log_ms, &s_abort_log_n, LOG_RATE_SLOW_INTERVAL_MS);
+    log_ratelimit_init(&s_abort_log, LOG_RATE_SLOW_INTERVAL_MS);
 }
 
 /* ── block ── */
@@ -193,7 +181,7 @@ DWORD md_slot_take(md_dir_cache_s *dir, BYTE plane)
     /* 目录页 PBA：cw=0；block/plane 由 gblock 拆出 */
     const WORD gb = dir->cur.block[plane];
 
-    return pba_make(dir->topo.ch, dir->topo.ce, dir->topo.lun, ftl_gblock_block(gb), ftl_gblock_plane(gb), page, 0U);
+    return pba_make(dir->die, ftl_gblock_block(gb), ftl_gblock_plane(gb), page, 0U);
 }
 
 /* ── reclaim ── */
@@ -794,7 +782,7 @@ static void md_handle_abort(md_dir_cache_s *dir)
     }
     else
     {
-        LOGE_RATE(md_abort_log_is_due(), s_abort_log_n, LOG_TAG_META "md job abort phase=%d victim=%hu moved=%hu (victim 不擦)", j->phase, j->victim, j->moved);
+        LOGE_RL(&s_abort_log, LOG_TAG_META "md job abort phase=%d victim=%hu moved=%hu (victim 不擦)", j->phase, j->victim, j->moved);
     }
 
     if ((j->victim != UINT16_MAX) && (dir->l2p_live[j->victim] == 0U))
@@ -839,7 +827,8 @@ static BOOL md_handle_stall(md_dir_cache_s *dir)
     }
     if (timer_deadline_expired(&j->submit_deadline, now_ms))
     {
-        LOGW_RATE(log_rate_due(&s_stall_log_ms, &s_stall_log_n, LOG_RATE_SLOW_INTERVAL_MS), s_stall_log_n, LOG_TAG_META "md job submit stalled %lums — abort", (now_ms - j->submit_deadline.at) + FTL_SUBMIT_TIMEOUT_MS);
+        // 提交停滞 = 资源 starvation 的瞬态中止：预期等待，只在 debug 档可见。
+        LOGD(LOG_TAG_META "md job submit stalled %lums — abort\r\n", (now_ms - j->submit_deadline.at) + FTL_SUBMIT_TIMEOUT_MS);
         j->timed_out     = true;
         j->timeout_phase = j->phase;
         md_handle_abort(dir);
@@ -985,7 +974,7 @@ static void md_handle_step(md_dir_cache_s *dir)
                 }
 
                 /* 目录页 PBA：cw=0；block/plane 由 gblock 拆出 */
-                const DWORD addr = pba_make(dir->topo.ch, dir->topo.ce, dir->topo.lun, ftl_gblock_block(g), ftl_gblock_plane(g), 0U, 0U);
+                const DWORD addr = pba_make(dir->die, ftl_gblock_block(g), ftl_gblock_plane(g), 0U, 0U);
 
                 if (md_submit(dir, MD_SUBMIT_ERASE, addr, NULL, 0U) != FTL_OK)
                 {
@@ -1148,7 +1137,7 @@ static void md_handle_step(md_dir_cache_s *dir)
                 }
 
                 /* 目录页 PBA：cw=0；block/plane 由 gblock 拆出 */
-                const DWORD addr = pba_make(dir->topo.ch, dir->topo.ce, dir->topo.lun, ftl_gblock_block(v), ftl_gblock_plane(v), 0U, 0U);
+                const DWORD addr = pba_make(dir->die, ftl_gblock_block(v), ftl_gblock_plane(v), 0U, 0U);
 
                 if (md_submit(dir, MD_SUBMIT_ERASE, addr, NULL, 0U) != FTL_OK)
                 {

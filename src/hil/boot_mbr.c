@@ -42,13 +42,13 @@ static void mbr_put32(BYTE *p, DWORD v)
 }
 
 /**
- * @brief 推进一轮 NAND 完成与目标实例的 host 补发
+ * @brief 推进一轮 NAND 完成与目标 LUN 后端的 host 补发
  *
  * MBR 的同步读/写不能只调 `ftl_service_pump()`：未映射 LBA 的首次读会起
  * L2P region 异步加载，组停在 `next=0`，必须由 `ftl_service()` 的 host 补发
  * 重新下发；漏掉它会让 MBR 读/写永远等不到完成。
  *
- * @param ftl 目标 FTL 实例
+ * @param ftl 目标 LUN 后端
  */
 static void ssd_mbr_service_step(ftl_ctx_s *ftl)
 {
@@ -97,7 +97,7 @@ static ssd_status_e ssd_mbr_write_default(const ssd_ctl_s *controller)
         return SSD_STATUS_INVALID_ARGUMENT;
     }
 
-    ftl_ctx_s *ftl = controller->ftl[0];
+    ftl_ctx_s *ftl = ftl_ctx_get(0U);
     BYTE       mbr[SSD_MBR_SECTOR_BYTES];
 
     memset(mbr, 0, sizeof(mbr));
@@ -127,7 +127,7 @@ static ssd_status_e ssd_mbr_write_default(const ssd_ctl_s *controller)
     req.complete_flag = &done;
     req.status_out    = &status;
 
-    if (ftl_submit_write(ftl, &req) != FTL_OK)
+    if (ftl_submit_write(&req) != FTL_OK)
     {
         return SSD_STATUS_IO_ERROR;
     }
@@ -166,13 +166,18 @@ static ssd_status_e ssd_mbr_write_default(const ssd_ctl_s *controller)
  */
 ssd_status_e ssd_boot_mbr_ensure(const ssd_ctl_s *controller)
 {
-    if ((controller == NULL) || (controller->state != SSD_CONTROLLER_READY) || (controller->ftl[0] == NULL))
+    if ((controller == NULL) || (controller->state != SSD_CONTROLLER_READY))
     {
         return SSD_STATUS_INVALID_ARGUMENT;
     }
 
-    ftl_ctx_s *ftl = controller->ftl[0];
-    BYTE       sector[SSD_MBR_SECTOR_BYTES];
+    ftl_ctx_s *ftl = ftl_ctx_get(0U);
+
+    if (ftl == NULL)
+    {
+        return SSD_STATUS_INVALID_ARGUMENT;
+    }
+    BYTE sector[SSD_MBR_SECTOR_BYTES];
 
     memset(sector, 0, sizeof(sector));
 
@@ -187,7 +192,7 @@ ssd_status_e ssd_boot_mbr_ensure(const ssd_ctl_s *controller)
     req.complete_flag = &done;
     req.status_out    = &status;
 
-    if (ftl_submit_read(ftl, &req) != FTL_OK)
+    if (ftl_submit_read(&req) != FTL_OK)
     {
         LOGE("[HIL ] default MBR: LBA0 read submit failed\r\n");
         return SSD_STATUS_IO_ERROR;

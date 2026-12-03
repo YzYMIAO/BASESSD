@@ -74,10 +74,24 @@ _Static_assert(FTL_SCHED_PRIO_BG_BASE + FTL_BG_JOB_NUM == FTL_SCHED_PRIO_L2P_FLU
         STATS_CHECK_FIELD(ftl_sched_stats_s, field, width);
 #endif
 
-/* 文件级变量 */
-static ftl_work_item_s s_sched_items[FTL_DIE_MAX][FTL_SCHED_MAX_WORK] SRAM3_DATA;
+/* 文件级变量：设备一份 scheduler + 一份 item 池。
+ * 前 SCHED_BG_SLOTS 个 item 按 die 预留后台 job（index = die * FTL_BG_JOB_NUM + job）。 */
+#define SCHED_BG_SLOTS (FTL_DIE_MAX * FTL_BG_JOB_NUM)
 
-static BOOL s_sched_corrupt_reported[FTL_DIE_MAX];
+_Static_assert((SCHED_BG_SLOTS + FTL_SCHED_L2P_FLUSH_MAX + FTL_SCHED_L2P_LOAD_CREDIT + FTL_SCHED_L2P_PREFETCH_CREDIT + FTL_SCHED_HOST_MAX) <= FTL_SCHED_MAX_WORK,
+               "scheduler item 池容量不足：后台预留 + host/L2P 上限超出 FTL_SCHED_MAX_WORK");
+
+static ftl_work_item_s s_sched_items[FTL_SCHED_MAX_WORK] SRAM3_DATA;
+
+static ftl_sched_s s_ftl_sched SRAM3_DATA;
+
+static BOOL s_sched_corrupt_reported;
+
+/* L2P flush 失败标记：per-die（CP 只看本 die）。 */
+static BOOL s_l2p_flush_failed[FTL_DIE_MAX];
+
+/* true = main 循环按全局 host 阶段统一派发（读先于写跨 die）；UT/单模块仍走 per-die。 */
+static BOOL s_global_dispatch;
 
 #if SSD_STATS_ENABLE
 static const stats_name_s s_stats_sched_names[] = {
@@ -115,48 +129,42 @@ static const bg_level_cfg_s s_bg_level_cfg[BG_LEVEL_NUM] = {
 /* ── corrupt ── */
 
 /**
- * @brief 报告一次本 die 的 scheduler item 表/字段损坏（每 die 只报一次）
+ * @brief 报告一次 scheduler item 表/字段损坏（进程内只报一次）
  *
- * @param sched 调度器
- * @param what  损坏点
+ * @param what 损坏点
  */
-static void sched_corrupt_report(const ftl_sched_s *sched, const char *what)
+static void sched_corrupt_report(const char *what)
 {
-    const BYTE die = (sched->die < FTL_DIE_MAX) ? sched->die : 0U;
-
-    if (s_sched_corrupt_reported[die] == false)
+    if (s_sched_corrupt_reported == false)
     {
-        s_sched_corrupt_reported[die] = true;
-        LOGE(LOG_TAG_FTL "sched corrupt: d=%hhu %s\r\n", die, what);
+        s_sched_corrupt_reported = true;
+        LOGE(LOG_TAG_FTL "sched corrupt: %s\r\n", what);
     }
 }
 
 /* ── workspace ── */
 
 /**
- * @brief 取指定 die 的 item workspace（SRAM3）
+ * @brief 取设备唯一的 scheduler（所有 die 共享）
  *
- * @param die 紧凑 die 号（调用者已校验 < FTL_DIE_MAX）
- * @return workspace 行
+ * @return 全局 scheduler
  */
-static ftl_work_item_s *sched_workspace_get(BYTE die)
+ftl_sched_s *ftl_sched_get(void)
 {
-    return s_sched_items[die];
+    return &s_ftl_sched;
 }
 
 /* ── items ── */
 
 /**
- * @brief item workspace 指针是否落在静态池内
+ * @brief item workspace 指针是否指向静态池
  *
  * @param sched 调度器
  * @return true = 指针合法
  */
 static BOOL sched_items_is_valid(const ftl_sched_s *sched)
 {
-    // 必须正好是本 die 那一行的起点：只查“落在池内”会把别的 die 的 workspace
-    // 当成合法，掩盖绑定错误。
-    return (sched->die < FTL_DIE_MAX) && (sched->items == s_sched_items[sched->die]);
+    return (sched == &s_ftl_sched) && (sched->items == s_sched_items);
 }
 
 /* ── class ── */
@@ -211,6 +219,52 @@ static ftl_work_class_e sched_bg_class(ftl_bg_job_e job)
 }
 
 /**
+ * @brief 全局 GC die 选择：跨 die 比较「最饥饿 plane」，选中 die 的 mig_handle 执行。
+ *
+ * LBA→die 是固定条带，其它 die 的 free 不能给本 die 的 LBA 用 ⇒ 选择必须看
+ * **per-die plane 水位**，不能只看设备级总数。本函数只决定本轮由哪个 die 先跑；
+ * victim 仍由该 die 的 GC 引擎在 closed list 内选。无 closed SB 的 die 跳过。
+ *
+ * @return 选中的 die；无可用 backend / 无 closed SB 时返回 FTL_DIE_INVALID
+ */
+static BYTE sched_gc_pick_die(void)
+{
+    BYTE  best     = FTL_DIE_INVALID;
+    DWORD best_key = UINT32_MAX;
+
+    for (BYTE die = 0U; die < DIE_MAX; die++)
+    {
+        const ftl_ctx_s *ftl = &g_ftl_ctx[die];
+
+        if ((ftl->alloc == NULL) || (ftl->mig_handle == NULL) || (ftl->alloc->closed_sb_count == 0U))
+        {
+            continue;
+        }
+
+        WORD min_plane = UINT16_MAX;
+
+        for (BYTE p = 0U; p < PLANE_NUM; p++)
+        {
+            if (ftl->alloc->free_plane_count[p] < min_plane)
+            {
+                min_plane = ftl->alloc->free_plane_count[p];
+            }
+        }
+
+        // 低 min_plane 优先；同水位再比 total free。
+        const DWORD key = ((DWORD)min_plane << 16) | ftl->alloc->free_count;
+
+        if (key < best_key)
+        {
+            best_key = key;
+            best     = die;
+        }
+    }
+
+    return best;
+}
+
+/**
  * @brief 执行一个后台 job（由统一分派按优先级表调用）
  *
  * @param ftl FTL 实例
@@ -222,7 +276,7 @@ static void sched_bg_job_run(ftl_ctx_s *ftl, BYTE job)
     {
         case FTL_BG_JOB_CP_ADVANCE:
         {
-            const cp_trigger_s trigger = ftl_cp_trigger_build(ftl, CP_REASON_ADVANCE, false);
+            const cp_trigger_s trigger = ftl_cp_trigger_build(ftl, CP_REASON_ADVANCE, ftl_cp_epoch_force(ftl));
 
             cp_handle(ftl->cp_handle, &trigger);
             break;
@@ -258,13 +312,16 @@ static void sched_bg_job_run(ftl_ctx_s *ftl, BYTE job)
             rr_handle(&ftl->read_recovery_handle);
             break;
         case FTL_BG_JOB_GC:
-            mig_handle(ftl->mig_handle, ftl->sched.bg.level);
+            if (ftl->die == sched_gc_pick_die())
+            {
+                mig_handle(ftl->mig_handle, ftl->sched->bg.level);
+            }
             break;
         case FTL_BG_JOB_L2P_FLUSH:
-            l2p_handle(ftl->cache, topo_2_die(ftl->topo), ftl->sched.bg.level);
+            l2p_handle(ftl->cache, ftl->die, ftl->sched->bg.level);
             break;
         case FTL_BG_JOB_BBT:
-            bbt_handle(&ftl->alloc);
+            bbt_handle(ftl->alloc);
             break;
         default:
             ASSERT_DEFAULT(ftl_bg_job_e);
@@ -278,20 +335,23 @@ static void sched_bg_job_run(ftl_ctx_s *ftl, BYTE job)
  * 后台 job 使用预留 item，不会因池满失败。
  *
  * @param sched 调度器
+ * @param die   执行后端 die（每个 die 有独立预留槽）
  * @param job   后台 job
  */
-void ftl_sched_bg_request(ftl_sched_s *sched, ftl_bg_job_e job)
+void ftl_sched_bg_request(ftl_sched_s *sched, BYTE die, ftl_bg_job_e job)
 {
     ASSERT(sched != NULL);
+    ASSERT(die < FTL_DIE_MAX);
     ASSERT(job < FTL_BG_JOB_NUM);
 
-    ftl_work_item_s *it = &sched->items[job];
+    ftl_work_item_s *it = &sched->items[(die * FTL_BG_JOB_NUM) + job];
 
     if (it->state != FTL_WORK_FREE)
     {
         return; /* 本轮已登记 / 已执行前重复请求 */
     }
 
+    it->die      = die;
     it->state    = FTL_WORK_READY;
     it->dep_mask = 0U;
     it->region   = 0U;
@@ -311,8 +371,8 @@ void ftl_sched_bg_request(ftl_sched_s *sched, ftl_bg_job_e job)
  */
 bg_level_e ftl_sched_bg_level_select(const ftl_ctx_s *ftl)
 {
-    const WORD pending = pend_slot_count(&ftl->pending);
-    const WORD queued  = pend_group_count(&ftl->pending);
+    const WORD pending = pend_slot_count(ftl->dev->pending);
+    const WORD queued  = pend_group_count(ftl->dev->pending);
 
     if ((pending == 0U) && (queued == 0U))
     {
@@ -365,8 +425,8 @@ static void sched_bg_publish(ftl_ctx_s *ftl)
     const bg_level_e level = ftl_sched_bg_level_select(ftl);
 
     ASSERT(level < BG_LEVEL_NUM);
-    ftl->sched.bg.level = level;
-    ftl->sched.bg.cfg   = &s_bg_level_cfg[level];
+    ftl->sched->bg.level = level;
+    ftl->sched->bg.cfg   = &s_bg_level_cfg[level];
 }
 
 /**
@@ -378,7 +438,7 @@ static void sched_bg_publish(ftl_ctx_s *ftl)
  */
 static void sched_bg_submit(ftl_ctx_s *ftl)
 {
-    ftl_sched_s *sched = &ftl->sched;
+    ftl_sched_s *sched = ftl->sched;
 
     ASSERT(sched->bg.cfg != NULL);
 
@@ -387,7 +447,7 @@ static void sched_bg_submit(ftl_ctx_s *ftl)
     {
         if (s_bg_tasks[job].must_run)
         {
-            ftl_sched_bg_request(sched, (ftl_bg_job_e)job);
+            ftl_sched_bg_request(sched, ftl->die, (ftl_bg_job_e)job);
         }
     }
 
@@ -409,7 +469,7 @@ static void sched_bg_submit(ftl_ctx_s *ftl)
         {
             continue; /* 本档位不跑该任务 */
         }
-        if ((task->gated != false) && (ftl->l2p_flush_due == 0U))
+        if ((task->gated != false) && (ftl->dev->l2p_flush_due == 0U))
         {
             continue; /* 节拍未到：不提交、不占 credit */
         }
@@ -420,9 +480,9 @@ static void sched_bg_submit(ftl_ctx_s *ftl)
 
         if (task->gated != false)
         {
-            ftl->l2p_flush_due = 0U; /* 只消费一次：下一次由 timer 重新置位 */
+            ftl->dev->l2p_flush_due = 0U; /* 只消费一次：下一次由 timer 重新置位 */
         }
-        ftl_sched_bg_request(sched, (ftl_bg_job_e)job);
+        ftl_sched_bg_request(sched, ftl->die, (ftl_bg_job_e)job);
         units_left -= task->units;
 
         // 异常兜底：单轮墙钟超限即截断；时钟缺失时失效。
@@ -476,8 +536,8 @@ void ftl_sched_bg_test_publish(ftl_ctx_s *ftl)
  */
 static ftl_work_item_s *sched_item_free(ftl_sched_s *sched)
 {
-    // 前 FTL_BG_JOB_NUM 个是后台 job 的永久预留项，不参与普通 item 分配。
-    for (WORD i = FTL_BG_JOB_NUM; i < FTL_SCHED_MAX_WORK; i++)
+    // 前 SCHED_BG_SLOTS 个是后台 job 的永久预留项（按 die 分槽），不参与普通 item 分配。
+    for (WORD i = SCHED_BG_SLOTS; i < FTL_SCHED_MAX_WORK; i++)
     {
         if (sched->items[i].state == FTL_WORK_FREE)
         {
@@ -514,7 +574,7 @@ static void sched_item_release(ftl_sched_s *sched, ftl_work_item_s *it)
  * @param ftl   FTL 实例
  * @param sched 调度器
  */
-static void sched_item_reap(ftl_ctx_s *ftl, ftl_sched_s *sched)
+static void sched_item_reap(ftl_sched_s *sched)
 {
     if (sched->items == NULL)
     {
@@ -522,7 +582,7 @@ static void sched_item_reap(ftl_ctx_s *ftl, ftl_sched_s *sched)
     }
     if (sched_items_is_valid(sched) == false)
     {
-        sched_corrupt_report(sched, "flush reap: items pointer");
+        sched_corrupt_report("flush reap: items pointer");
         return;
     }
     if (sched->flush_items == 0U)
@@ -540,12 +600,15 @@ static void sched_item_reap(ftl_ctx_s *ftl, ftl_sched_s *sched)
         }
         if (it->magic != FTL_SCHED_ITEM_MAGIC)
         {
-            sched_corrupt_report(sched, "flush reap: item magic");
+            sched_corrupt_report("flush reap: item magic");
             sched_item_release(sched, it);
             continue;
         }
 
-        if (l2p_region_dirty_live(ftl->cache, it->region) == false)
+        // L2P item 的 owner die 在登记时写入；cache / metadata 必须取该 die 的后端。
+        ftl_ctx_s *f = ftl_ctx_get(it->die);
+
+        if (l2p_region_dirty_live(f->cache, it->region) == false)
         {
             if (it->state == FTL_WORK_INFLIGHT)
             {
@@ -559,7 +622,7 @@ static void sched_item_reap(ftl_ctx_s *ftl, ftl_sched_s *sched)
 
         // 只有 INFLIGHT 才需要查行状态；READY/WAIT_DEP 查了也没用，且是一次
         // 64 行扫描。完成钩子每个完成都会走到这里。
-        if ((it->state == FTL_WORK_INFLIGHT) && (l2p_region_state_get(ftl->cache, it->region) != L2P_CACHE_FLUSHING))
+        if ((it->state == FTL_WORK_INFLIGHT) && (l2p_region_state_get(f->cache, it->region) != L2P_CACHE_FLUSHING))
         {
             /* 写回命令已结束但 region 仍 dirty（例如刚完成的是加载）：退回 READY
              * 让本轮重新 kick，不占 class credit。 */
@@ -569,7 +632,7 @@ static void sched_item_reap(ftl_ctx_s *ftl, ftl_sched_s *sched)
             continue;
         }
 
-        if ((it->state == FTL_WORK_WAIT_DEP) && (SSD_FLAGS_ANY(it->dep_mask, FTL_WORK_DEP_MD_SLOT) != false) && (md_handle_is_idle(ftl->metadata_dir) != false) && (ftl->metadata_dir->handle.compact_wanted == false))
+        if ((it->state == FTL_WORK_WAIT_DEP) && (SSD_FLAGS_ANY(it->dep_mask, FTL_WORK_DEP_MD_SLOT) != false) && (md_handle_is_idle(f->metadata_dir) != false) && (f->metadata_dir->handle.compact_wanted == false))
         {
             it->dep_mask = 0U;
             it->state    = FTL_WORK_READY;
@@ -614,6 +677,7 @@ BOOL ftl_sched_l2p_flush_request(ftl_sched_s *sched, DWORD region)
     }
 
     it->region   = region;
+    it->die      = l2p_region_owner_die(region);
     it->class_id = FTL_WORK_CLASS_L2P_FLUSH;
     it->state    = FTL_WORK_READY;
     it->dep_mask = 0U;
@@ -671,6 +735,7 @@ BOOL ftl_sched_l2p_load_begin(ftl_sched_s *sched, DWORD region, BOOL prefetch)
     }
 
     it->region   = region;
+    it->die      = l2p_region_owner_die(region);
     it->class_id = FTL_WORK_CLASS_L2P_LOAD;
     it->state    = FTL_WORK_INFLIGHT;
     it->dep_mask = 0U;
@@ -726,7 +791,7 @@ void ftl_sched_l2p_load_finish(ftl_sched_s *sched, DWORD region, BOOL prefetch)
     }
 
     /* 没有对应 item：credit/计数会永久少还一份，属于静默泄漏。 */
-    sched_corrupt_report(sched, "load complete: item missing");
+    sched_corrupt_report("load complete: item missing");
 }
 
 /**
@@ -735,11 +800,29 @@ void ftl_sched_l2p_load_finish(ftl_sched_s *sched, DWORD region, BOOL prefetch)
  * @param sched 调度器
  * @return true 仍有 READY / WAIT_DEP / INFLIGHT item
  */
-BOOL ftl_sched_l2p_flush_is_pending(const ftl_sched_s *sched)
+BOOL ftl_sched_l2p_flush_is_pending(const ftl_sched_s *sched, BYTE die)
 {
     ASSERT(sched != NULL);
+    ASSERT(die < FTL_DIE_MAX);
 
-    return sched->flush_items != 0U;
+    for (WORD i = 0U; i < FTL_SCHED_MAX_WORK; i++)
+    {
+        const ftl_work_item_s *it = &sched->items[i];
+
+        if ((it->state != FTL_WORK_FREE) && (it->class_id == FTL_WORK_CLASS_L2P_FLUSH) && (it->bg_job == false) && (it->die == die))
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+BOOL ftl_sched_l2p_flush_failed(BYTE die)
+{
+    ASSERT(die < FTL_DIE_MAX);
+
+    return s_l2p_flush_failed[die];
 }
 
 /**
@@ -747,9 +830,10 @@ BOOL ftl_sched_l2p_flush_is_pending(const ftl_sched_s *sched)
  *
  * @param sched 调度器
  */
-void ftl_sched_l2p_flush_reset(ftl_sched_s *sched)
+void ftl_sched_l2p_flush_reset(ftl_sched_s *sched, BYTE die)
 {
     ASSERT(sched != NULL);
+    ASSERT(die < FTL_DIE_MAX);
 
     for (WORD i = 0U; i < FTL_SCHED_MAX_WORK; i++)
     {
@@ -757,14 +841,17 @@ void ftl_sched_l2p_flush_reset(ftl_sched_s *sched)
 
         // FREE item 的 class_id 是上次使用的残留；必须先判 state，否则会把
         // 已释放的 item 再减一次 flush_items（release 下静默回绕）。
-        if ((it->state != FTL_WORK_FREE) && (it->class_id == FTL_WORK_CLASS_L2P_FLUSH) && (it->bg_job == false))
+        if ((it->state != FTL_WORK_FREE) && (it->class_id == FTL_WORK_CLASS_L2P_FLUSH) && (it->bg_job == false) && (it->die == die))
         {
+            if (it->state == FTL_WORK_INFLIGHT)
+            {
+                ASSERT(sched->credit[it->class_id] > 0U);
+                sched->credit[it->class_id]--;
+            }
             sched_item_release(sched, it);
         }
     }
-    ASSERT(sched->flush_items == 0U);
-    sched->credit[FTL_WORK_CLASS_L2P_FLUSH] = 0U;
-    sched->l2p_flush_failed                 = false;
+    s_l2p_flush_failed[die] = false;
 }
 
 /* ── host ── */
@@ -833,13 +920,12 @@ BOOL ftl_sched_host_begin(ftl_sched_s *sched, WORD group, BOOL is_read)
  */
 BOOL ftl_sched_host_write_is_admitted(const ftl_ctx_s *ftl)
 {
-    ASSERT(ftl != NULL);
-
+    /* 调用者已通过 ftl_host_write_is_admitted 的边界 ASSERT；内部默认非空（H2）。 */
     if (ftl->cache->stats.cmt_dirty >= L2P_CMT_WB_WATERMARK)
     {
         return false;
     }
-    if (ftl->alloc.free_count < FREE_POOL_EMERGENCY)
+    if (alc_free_count_global(ftl->alloc) < FREE_POOL_EMERGENCY)
     {
         return false;
     }
@@ -860,7 +946,7 @@ void ftl_sched_host_kick(ftl_ctx_s *ftl, WORD group)
     ASSERT(ftl != NULL);
     ASSERT(group < FTL_GROUP_MAX);
 
-    ftl_sched_s *sched = &ftl->sched;
+    ftl_sched_s *sched = ftl->sched;
 
     if (sched->items == NULL)
     {
@@ -868,7 +954,7 @@ void ftl_sched_host_kick(ftl_ctx_s *ftl, WORD group)
     }
     if (sched_items_is_valid(sched) == false)
     {
-        sched_corrupt_report(sched, "host kick: items pointer");
+        sched_corrupt_report("host kick: items pointer");
         return;
     }
 
@@ -882,14 +968,14 @@ void ftl_sched_host_kick(ftl_ctx_s *ftl, WORD group)
         }
         if ((it->magic != FTL_SCHED_ITEM_MAGIC) || (it->group >= FTL_GROUP_MAX))
         {
-            sched_corrupt_report(sched, "host kick: item magic/group");
+            sched_corrupt_report("host kick: item magic/group");
             sched_item_release(sched, it);
             return;
         }
 
         ftl_host_group_drain(ftl, it->group);
 
-        if (pend_group_is_used(&ftl->pending, it->group) == false)
+        if (pend_group_is_used(ftl->dev->pending, it->group) == false)
         {
             sched_item_release(sched, it);
             STATS_INC(sched->stats.host_reaped);
@@ -907,7 +993,7 @@ void ftl_sched_host_reap(ftl_ctx_s *ftl)
 {
     ASSERT(ftl != NULL);
 
-    ftl_sched_s *sched = &ftl->sched;
+    ftl_sched_s *sched = ftl->sched;
 
     // 启动早期（ftl_init 的 bbt/metadata 初始化）就会抽完成表；
     // 此时 scheduler 尚未 init，items == NULL 是正常状态，不能当损坏。
@@ -917,7 +1003,7 @@ void ftl_sched_host_reap(ftl_ctx_s *ftl)
     }
     if (sched_items_is_valid(sched) == false)
     {
-        sched_corrupt_report(sched, "host reap: items pointer");
+        sched_corrupt_report("host reap: items pointer");
         return;
     }
     if (sched->host_items == 0U)
@@ -935,11 +1021,11 @@ void ftl_sched_host_reap(ftl_ctx_s *ftl)
         }
         if ((it->magic != FTL_SCHED_ITEM_MAGIC) || (it->group >= FTL_GROUP_MAX))
         {
-            sched_corrupt_report(sched, "host reap: item magic/group");
+            sched_corrupt_report("host reap: item magic/group");
             sched_item_release(sched, it);
             continue;
         }
-        if (pend_group_is_used(&ftl->pending, it->group) == false)
+        if (pend_group_is_used(ftl->dev->pending, it->group) == false)
         {
             sched_item_release(sched, it);
             STATS_INC(sched->stats.host_reaped);
@@ -961,9 +1047,9 @@ void ftl_sched_note_completion(ftl_ctx_s *ftl)
 {
     ASSERT(ftl != NULL);
 
-    STATS_INC(ftl->sched.stats.completion_note);
+    STATS_INC(ftl->sched->stats.completion_note);
     ftl_sched_host_reap(ftl);
-    sched_item_reap(ftl, &ftl->sched);
+    sched_item_reap(ftl->sched);
 }
 
 /* ── dispatch ── */
@@ -976,7 +1062,7 @@ void ftl_sched_note_completion(ftl_ctx_s *ftl)
  */
 static void sched_dispatch_host_class(ftl_ctx_s *ftl, ftl_work_class_e cls)
 {
-    ftl_sched_s *sched = &ftl->sched;
+    ftl_sched_s *sched = ftl->sched;
 
     for (WORD i = 0U; i < FTL_SCHED_MAX_WORK; i++)
     {
@@ -988,14 +1074,14 @@ static void sched_dispatch_host_class(ftl_ctx_s *ftl, ftl_work_class_e cls)
         }
         if ((it->magic != FTL_SCHED_ITEM_MAGIC) || (it->group >= FTL_GROUP_MAX))
         {
-            sched_corrupt_report(sched, "host dispatch: item magic/group");
+            sched_corrupt_report("host dispatch: item magic/group");
             sched_item_release(sched, it);
             continue;
         }
 
         ftl_host_group_drain(ftl, it->group);
 
-        if (pend_group_is_used(&ftl->pending, it->group) == false)
+        if (pend_group_is_used(ftl->dev->pending, it->group) == false)
         {
             sched_item_release(sched, it);
             STATS_INC(sched->stats.host_reaped);
@@ -1010,7 +1096,7 @@ static void sched_dispatch_host_class(ftl_ctx_s *ftl, ftl_work_class_e cls)
  */
 static void sched_dispatch_host(ftl_ctx_s *ftl)
 {
-    ftl_sched_s *sched = &ftl->sched;
+    ftl_sched_s *sched = ftl->sched;
 
     if ((sched->host_running != false) || (sched->host_items == 0U))
     {
@@ -1029,10 +1115,35 @@ static void sched_dispatch_host(ftl_ctx_s *ftl)
  *
  * @param ftl FTL 实例
  */
-static void sched_dispatch_flush(ftl_ctx_s *ftl)
+/**
+ * @brief 只分派一个 host class（全局 host 阶段用；调用者已决定阶段）。
+ *
+ * @param ftl FTL 实例
+ * @param cls HOST_READ 或 HOST_WRITE
+ */
+static void sched_dispatch_host_phase(ftl_ctx_s *ftl, ftl_work_class_e cls)
 {
-    ftl_sched_s *sched    = &ftl->sched;
-    BYTE         attempts = 0U;
+    ftl_sched_s *sched = ftl->sched;
+
+    if ((sched->host_running != false) || (sched->host_items == 0U))
+    {
+        return;
+    }
+
+    sched->host_running = true;
+    ftl_sched_host_reap(ftl);
+    sched_dispatch_host_class(ftl, cls);
+    sched->host_running = false;
+}
+
+/**
+ * @brief 分派设备级队列中 READY 的 L2P_FLUSH item（按 item 的 owner die 取后端）
+ *
+ * @param sched 调度器
+ */
+static void sched_dispatch_flush(ftl_sched_s *sched)
+{
+    BYTE attempts = 0U;
 
     for (WORD i = 0U; i < FTL_SCHED_MAX_WORK; i++)
     {
@@ -1044,7 +1155,7 @@ static void sched_dispatch_flush(ftl_ctx_s *ftl)
         }
         if (it->magic != FTL_SCHED_ITEM_MAGIC)
         {
-            sched_corrupt_report(sched, "flush run: item magic");
+            sched_corrupt_report("flush run: item magic");
             sched_item_release(sched, it);
             continue;
         }
@@ -1052,7 +1163,11 @@ static void sched_dispatch_flush(ftl_ctx_s *ftl)
         {
             break; /* 本 class 在飞额度已满；等完成回收 */
         }
-        const l2p_cache_state_e state = l2p_region_state_get(ftl->cache, it->region);
+
+        // L2P item 的 owner die 在登记时写入；cache / metadata 必须取该 die 的后端。
+        ftl_ctx_s *f = ftl_ctx_get(it->die);
+
+        const l2p_cache_state_e state = l2p_region_state_get(f->cache, it->region);
 
         if (state == L2P_CACHE_FLUSHING)
         {
@@ -1070,18 +1185,18 @@ static void sched_dispatch_flush(ftl_ctx_s *ftl)
             break; /* 本轮预算已用完；留下的 item 下一轮继续 */
         }
 
-        const ftl_status_e st = l2p_region_flush_kick(ftl->cache, it->region);
+        const ftl_status_e st = l2p_region_flush_kick(f->cache, it->region);
 
         attempts++;
 
         if (st == FTL_ERROR)
         {
-            sched->l2p_flush_failed = true;
+            s_l2p_flush_failed[it->die] = true;
             sched_item_release(sched, it);
             STATS_INC(sched->stats.flush_reaped);
             continue;
         }
-        if ((st == FTL_OK) && (l2p_region_dirty_live(ftl->cache, it->region) == false))
+        if ((st == FTL_OK) && (l2p_region_dirty_live(f->cache, it->region) == false))
         {
             sched_item_release(sched, it);
             STATS_INC(sched->stats.flush_reaped);
@@ -1089,7 +1204,7 @@ static void sched_dispatch_flush(ftl_ctx_s *ftl)
         }
         if (st == FTL_AGAIN)
         {
-            if ((md_handle_is_idle(ftl->metadata_dir) == false) || (ftl->metadata_dir->handle.compact_wanted != false))
+            if ((md_handle_is_idle(f->metadata_dir) == false) || (f->metadata_dir->handle.compact_wanted != false))
             {
                 it->dep_mask = FTL_WORK_DEP_MD_SLOT;
                 it->state    = FTL_WORK_WAIT_DEP;
@@ -1097,7 +1212,7 @@ static void sched_dispatch_flush(ftl_ctx_s *ftl)
             continue; /* 其它背压：保持 READY，下一轮重试 */
         }
 
-        if (l2p_region_state_get(ftl->cache, it->region) == L2P_CACHE_FLUSHING)
+        if (l2p_region_state_get(f->cache, it->region) == L2P_CACHE_FLUSHING)
         {
             it->state = FTL_WORK_INFLIGHT;
             sched->credit[it->class_id]++;
@@ -1129,32 +1244,36 @@ void ftl_sched_stats_register(ftl_sched_s *sched, BYTE inst)
 /* ── init ── */
 
 /**
- * @brief 初始化本 die 的调度器（绑定 workspace、清空 item / credit）
+ * @brief 初始化设备唯一的调度器（绑定 workspace、清空 item / credit）
  *
- * 前 FTL_BG_JOB_NUM 个 item 永久预留给后台 job，避免每轮分配/回收。
+ * 前 SCHED_BG_SLOTS 个 item 按 die 永久预留给后台 job（die * FTL_BG_JOB_NUM + job），
+ * 避免每轮分配/回收。
  *
  * @param sched 调度器（非空）
- * @param die   紧凑 die 号；决定使用哪一行静态 workspace
  */
-void ftl_sched_init(ftl_sched_s *sched, BYTE die)
+void ftl_sched_init(ftl_sched_s *sched)
 {
     ASSERT(sched != NULL);
-    ASSERT(die < FTL_DIE_MAX);
-
-    ftl_work_item_s *items = sched_workspace_get(die);
 
     memset(sched, 0, sizeof(*sched));
-    sched->die   = die;
-    sched->items = items;
-    memset(items, 0, FTL_SCHED_MAX_WORK * sizeof(*items));
+    sched->items = s_sched_items;
+    memset(s_sched_items, 0, sizeof(s_sched_items));
+    s_sched_corrupt_reported = false;
+    memset(s_l2p_flush_failed, 0, sizeof(s_l2p_flush_failed));
 
-    for (BYTE job = 0U; job < FTL_BG_JOB_NUM; job++)
+    for (BYTE die = 0U; die < FTL_DIE_MAX; die++)
     {
-        items[job].job      = job;
-        items[job].class_id = sched_bg_class((ftl_bg_job_e)job);
-        items[job].bg_job   = true;
-        items[job].state    = FTL_WORK_FREE;
-        items[job].magic    = FTL_SCHED_ITEM_MAGIC;
+        for (BYTE job = 0U; job < FTL_BG_JOB_NUM; job++)
+        {
+            ftl_work_item_s *it = &s_sched_items[(die * FTL_BG_JOB_NUM) + job];
+
+            it->die      = die;
+            it->job      = job;
+            it->class_id = sched_bg_class((ftl_bg_job_e)job);
+            it->bg_job   = true;
+            it->state    = FTL_WORK_FREE;
+            it->magic    = FTL_SCHED_ITEM_MAGIC;
+        }
     }
 }
 
@@ -1171,7 +1290,7 @@ void ftl_sched_run_host(ftl_ctx_s *ftl)
 {
     ASSERT(ftl != NULL);
 
-    ftl_sched_s *sched = &ftl->sched;
+    ftl_sched_s *sched = ftl->sched;
 
     if (sched->items == NULL)
     {
@@ -1179,7 +1298,7 @@ void ftl_sched_run_host(ftl_ctx_s *ftl)
     }
     if (sched_items_is_valid(sched) == false)
     {
-        sched_corrupt_report(sched, "host run: items pointer");
+        sched_corrupt_report("host run: items pointer");
         return;
     }
 
@@ -1198,7 +1317,7 @@ void ftl_sched_debug_dump(const ftl_ctx_s *ftl, BYTE die)
 {
     ASSERT(ftl != NULL);
 
-    const ftl_sched_s *sched  = &ftl->sched;
+    const ftl_sched_s *sched  = ftl->sched;
     WORD               free_n = 0U;
     WORD               wait_n = 0U;
     WORD               bg_n   = 0U;
@@ -1238,7 +1357,29 @@ void ftl_sched_debug_dump(const ftl_ctx_s *ftl, BYTE die)
          sched->credit[FTL_WORK_CLASS_L2P_LOAD],
          sched->credit[FTL_WORK_CLASS_L2P_FLUSH],
          sched->host_running,
-         sched->l2p_flush_failed);
+         (int)s_l2p_flush_failed[(die < FTL_DIE_MAX) ? die : 0U]);
+
+    // 非空 item 明细：卡在 flush/load 的现场（UT 断言 dump 用）。
+    for (WORD i = 0U; i < FTL_SCHED_MAX_WORK; i++)
+    {
+        const ftl_work_item_s *it = &sched->items[i];
+
+        if (it->state == FTL_WORK_FREE)
+        {
+            continue;
+        }
+
+        LOGI(LOG_TAG_FTL "DBG item i=%hu cls=%d bg=%d st=%d dep=0x%08lx die=%hhu grp=%hu job=%hhu region=%lu\r\n",
+             i,
+             (int)it->class_id,
+             it->bg_job,
+             (int)it->state,
+             it->dep_mask,
+             it->die,
+             it->group,
+             it->job,
+             it->region);
+    }
 
 #if SSD_STATS_ENABLE
     LOGI(LOG_TAG_FTL "DBG d=%hhu sched stats host=%lu/%lu load=%lu/%lu pf=%lu/%lu flush=%lu/%lu bg=%lu comp=%lu\r\n",
@@ -1259,6 +1400,51 @@ void ftl_sched_debug_dump(const ftl_ctx_s *ftl, BYTE die)
 /* ── dispatch（主入口） ── */
 
 /**
+ * @brief 后台策略准备：选档 + 发布 cfg + 按表序提交（只提交，不执行）。
+ */
+static void sched_bg_prepare(ftl_ctx_s *ftl)
+{
+    if (ftl->dev->flags.bg_suspend == false)
+    {
+        sched_bg_publish(ftl);
+        sched_bg_submit(ftl);
+    }
+}
+
+/**
+ * @brief 执行本 die 本轮已提交的后台 job（L2P flush 由设备级 dispatch 统一跑）。
+ */
+static void sched_bg_run(ftl_ctx_s *ftl)
+{
+    ftl_sched_s *sched = ftl->sched;
+
+    if (ftl->dev->flags.bg_suspend != false)
+    {
+        return;
+    }
+
+    for (BYTE prio = FTL_SCHED_PRIO_BG_BASE; prio < FTL_SCHED_PRIO_L2P_FLUSH; prio++)
+    {
+        const BYTE       job = prio - FTL_SCHED_PRIO_BG_BASE;
+        ftl_work_item_s *it  = &sched->items[(ftl->die * FTL_BG_JOB_NUM) + job];
+
+        if (it->state != FTL_WORK_READY)
+        {
+            continue;
+        }
+        if (it->magic != FTL_SCHED_ITEM_MAGIC)
+        {
+            sched_corrupt_report("bg dispatch: item magic");
+            it->state = FTL_WORK_FREE;
+            continue;
+        }
+
+        sched_bg_job_run(ftl, job);
+        it->state = FTL_WORK_FREE;
+    }
+}
+
+/**
  * @brief 唯一仲裁入口：host 读 → host 写 → 后台 job → L2P flush
  *
  * 后台 job 的先后由 `FTL_SCHED_PRIO_E` 决定（`ftl_bg_job_e` 表序）；本入口先做
@@ -1270,58 +1456,77 @@ void ftl_sched_dispatch(ftl_ctx_s *ftl)
 {
     ASSERT(ftl != NULL);
 
-    ftl_sched_s *sched = &ftl->sched;
-
-    if (sched->items == NULL)
+    if (ftl->sched->items == NULL)
     {
         return;
     }
-    if (sched_items_is_valid(sched) == false)
+    if (sched_items_is_valid(ftl->sched) == false)
     {
-        sched_corrupt_report(sched, "dispatch: items pointer");
+        sched_corrupt_report("dispatch: items pointer");
         return;
     }
 
-    // 后台策略：选档 → 发布 cfg → 按表序提交（只提交，执行在下面）。
-    if (ftl->flags.bg_suspend == false)
-    {
-        sched_bg_publish(ftl);
-        sched_bg_submit(ftl);
-    }
-
-    // host 阶段：读先于写（无 host item / 重入时 helper 内部直接返回）。
+    sched_bg_prepare(ftl);
     sched_dispatch_host(ftl);
+    sched_bg_run(ftl);
 
-    if (ftl->flags.bg_suspend != false)
+    // 全局 CP 两阶段：推进 epoch（单 die 路径同样走同一协调器）。
+    ftl_cp_device_step();
+
+    // L2P flush item 是设备级队列；统一回收 + 按 item 的 owner die 派发一次。
+    if (ftl->sched->flush_items != 0U)
     {
-        return; /* 与后台策略同口径：暂停后台时不执行后台 job / L2P 写回 */
+        sched_item_reap(ftl->sched);
+        sched_dispatch_flush(ftl->sched);
+    }
+}
+
+/**
+ * @brief 全局 host 阶段派发：所有 die 的 READ → 所有 die 的 WRITE → 后台 job。
+ *
+ * @note 只有 main 主循环使用；UT / boot_mbr 仍用 per-die `ftl_sched_dispatch`。
+ */
+void ftl_sched_dispatch_all(void)
+{
+    for (BYTE die = 0U; die < DIE_MAX; die++)
+    {
+        sched_bg_prepare(ftl_ctx_get(die));
     }
 
-    // 后台 job：job 下标 = 优先级 - BG_BASE，天然按表序；只执行本轮已提交的 READY 项。
-    for (BYTE prio = FTL_SCHED_PRIO_BG_BASE; prio < FTL_SCHED_PRIO_L2P_FLUSH; prio++)
+    for (BYTE die = 0U; die < DIE_MAX; die++)
     {
-        const BYTE       job = prio - FTL_SCHED_PRIO_BG_BASE;
-        ftl_work_item_s *it  = &sched->items[job];
-
-        if (it->state != FTL_WORK_READY)
-        {
-            continue;
-        }
-        if (it->magic != FTL_SCHED_ITEM_MAGIC)
-        {
-            sched_corrupt_report(sched, "bg dispatch: item magic");
-            it->state = FTL_WORK_FREE;
-            continue;
-        }
-
-        sched_bg_job_run(ftl, job);
-        it->state = FTL_WORK_FREE;
+        sched_dispatch_host_phase(ftl_ctx_get(die), FTL_WORK_CLASS_HOST_READ);
     }
 
-    // 普通 L2P_FLUSH item 在后台 job 之后。
+    for (BYTE die = 0U; die < DIE_MAX; die++)
+    {
+        sched_dispatch_host_phase(ftl_ctx_get(die), FTL_WORK_CLASS_HOST_WRITE);
+    }
+
+    for (BYTE die = 0U; die < DIE_MAX; die++)
+    {
+        sched_bg_run(ftl_ctx_get(die));
+    }
+
+    // 全局 CP 两阶段：所有 die 的 CP 步骤跑完后推进 epoch。
+    ftl_cp_device_step();
+
+    // L2P flush item 是设备级队列；per-die 的 bg 阶段结束后统一派发一次。
+    ftl_sched_s *sched = ftl_sched_get();
+
     if (sched->flush_items != 0U)
     {
-        sched_item_reap(ftl, sched);
-        sched_dispatch_flush(ftl);
+        sched_item_reap(sched);
+        sched_dispatch_flush(sched);
     }
+}
+
+void ftl_sched_set_global_dispatch(BOOL enabled)
+{
+    s_global_dispatch = enabled;
+}
+
+BOOL ftl_sched_global_dispatch(void)
+{
+    return s_global_dispatch;
 }

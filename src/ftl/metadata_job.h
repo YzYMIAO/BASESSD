@@ -121,6 +121,9 @@ DWORD md_slot_take(md_dir_cache_s *dir, BYTE plane);
  */
 void md_handle_reset(md_dir_cache_s *dir);
 
+/** @brief 复位本模块的日志限流对象（由 md_init 调用一次）。 */
+void md_job_log_init(void);
+
 #if defined(FC_NAND_TEST_ENABLE)
 /** @brief 测试专用：查压缩 victim 选择（跳过在飞槽位 / 当前块）。 */
 WORD md_test_compact_victim_find(const md_dir_cache_s *dir, const alc_s *alloc);

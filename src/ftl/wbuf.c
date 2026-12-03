@@ -132,6 +132,21 @@ BOOL wb_has_lba(const wb_handle_s *h, DWORD lba)
     return (h->occupied & wb_lba_bit(lba)) != 0U;
 }
 
+BOOL wb_has_lba_any(DWORD lba)
+{
+    for (BYTE die = 0U; die < DIE_MAX; die++)
+    {
+        const wb_handle_s *h = wb_workspace_get(die);
+
+        if ((h != NULL) && wb_has_lba(h, lba))
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 /* ── read ── */
 
 /**
@@ -244,7 +259,16 @@ static ftl_status_e wb_flush(wb_handle_s *h)
 
     const BYTE nplanes = ftl_cw_bitmap_plane_count(h->occupied);
     const BYTE n_cw    = ftl_cw_bitmap_popcount(h->occupied);
-    const BOOL page0   = (pba_to_page(pba[0]) == 0U);
+    BOOL       page0   = false;
+
+    for (BYTE p = 0U; p < PLANE_NUM; p++)
+    {
+        if (pba_to_page(pba[p]) == 0U)
+        {
+            page0 = true;
+            break;
+        }
+    }
 
     DWORD write_bitmap = h->occupied;
     BYTE  write_planes = nplanes;
@@ -314,7 +338,15 @@ static ftl_status_e wb_flush(wb_handle_s *h)
     const ftl_page_cfg_s *cfg = FTL_PAGE_CFG_DATA(ftl_lba_page(h->base));
     fc_cmd_s             *cmd = NULL;
 
-    ftl_status_e ret = ftl_async_write_pair_cmd_with_buffers(&cmd, pba, write_buf, write_bitmap, ftl_plane_write_op(write_planes), cfg);
+    ftl_pair_write_s write;
+
+    write.out_cmd   = &cmd;
+    write.pba       = pba;
+    write.cw_bitmap = write_bitmap;
+    write.operation = ftl_plane_write_op(write_planes);
+    write.cfg       = cfg;
+
+    ftl_status_e ret = ftl_async_write_pair_cmd_with_buffers(&write, write_buf);
 
     if (ret != FTL_OK)
     {
@@ -337,9 +369,10 @@ static ftl_status_e wb_flush(wb_handle_s *h)
     pending->cw_bitmap  = h->occupied;
     pending->lba        = h->base;
     pending->buffer     = NULL;
-    pending->new_pba    = pba[0];
-    pending->new_pba1   = pba[1];
     pending->cache_role = PEND_CACHE_ROLE_NONE;
+
+    ftl_pba_plane_copy(pending->new_pba, pba);
+
     pend_validate(pending);
 
     // 提交（tag = HOST_IO ⇒ 完成时由 g_op_callbacks[FTL_OP_HOST_IO] 收尾）。

@@ -121,7 +121,7 @@ typedef struct FTL_TABLE_REFS_S
     super_block_s         *closed_sb_list; /* Closed 列表 */
 } ftl_table_refs_s;
 
-/* ── BBT 持久化状态（per-instance）──
+/* ── BBT 持久化状态（per-die 后端）──
  * 放在本头：bbt.c 使用，且 bbt.h 已 include 本文件，反向包含会成环。 */
 typedef enum BBT_HANDLE_PHASE_E
 {
@@ -173,11 +173,13 @@ typedef struct ALC_TRACE_S
 /* ── Allocator 上下文 ── */
 typedef struct ALC_ALLOCATOR_S
 {
-    /* 拓扑 */
+    /* 拓扑 / 紧凑 die 维度 */
     BYTE ch;
     BYTE ce;
     BYTE lun;
-    WORD total_blocks; /* 用户区好块数（恢复路径置定） */
+    BYTE die;           /* 紧凑 die 号（软件调度坐标；与 topo 同一归属） */
+    BOOL device_member; /* true = 参与设备级 free 账本（生产 die）；UT 自有 allocator 为 false */
+    WORD total_blocks;  /* 用户区好块数（恢复路径置定） */
 
     /* Free Pool */
     WORD *free_blocks;
@@ -278,7 +280,7 @@ static inline BOOL super_block_has_plane(const super_block_s *sb, BYTE plane)
  */
 static inline DWORD super_block_page_pba(ftl_topo_s topo, const super_block_s *sb, BYTE plane, BYTE page)
 {
-    return pba_make(topo.ch, topo.ce, topo.lun, sb->plane_blocks[plane], plane, page, 0U);
+    return pba_make(topo_2_die(topo), sb->plane_blocks[plane], plane, page, 0U);
 }
 
 /**
@@ -459,12 +461,23 @@ static inline BOOL alc_bbt_is_rebuild_required(const alc_s *alloc)
  * @note 表定义在 allocator.c 并以 SRAM12_DATA 放置；启动代码不清零，
  *       调用者（ftl_init）负责逐表 memset。
  */
+alc_s *alc_workspace_get(BYTE die);
+
 void alc_bind_workspace(BYTE die, ftl_table_refs_s *refs);
 
 /* ── pool ── */
 
 /** @brief 对 per-plane 计数数组求和。 */
 WORD alc_pool_counts_sum(const WORD *counts, BYTE count);
+
+/**
+ * @brief 设备级 free 总数（全局账本）
+ *
+ * @param alloc 任一生产 die 的 allocator；UT 自有 allocator（device_member=false）
+ *              返回自身计数，不跨实例汇总。
+ * @return 所有生产 die 的 free 之和
+ */
+DWORD alc_free_count_global(const alc_s *alloc);
 
 /* ── free / op / spare / super ── */
 

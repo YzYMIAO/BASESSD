@@ -52,7 +52,7 @@ MUNIT_PRINTF(1, 2)
 void ftl_ut_result(const char *format, ...);
 
 /**
- * @brief 取活实例（`g_ctrl.ftl[0]`）。
+ * @brief 取活实例（`ftl_ctx_get(0)`）。
  *
  * @return 非空实例；取不到直接 munit 失败。
  */
@@ -62,6 +62,39 @@ ftl_ctx_s *ftl_ut_live(void);
  * @brief 按上电扫描结果重建 UT 拓扑（每个套件 setup 调一次）。
  */
 void ftl_ut_topology_init(void);
+
+/**
+ * @brief 一轮生产口径的服务泵（UT 夹具的唯一泵入口）。
+ *
+ * @note 顺序与生产主循环 `ssd_runtime_pump` 一致：timer 节拍 → 全局 NAND/完成泵 →
+ *       逐 LUN 后端 `ftl_service` → `ftl_service_dispatch_all`。全局派发模式下
+ *       `ftl_service` 内部不再派发调度器；漏掉最后一步时后台 job / CP 设备步 /
+ *       设备级 L2P flush item 全部不推进。
+ */
+void ftl_ut_pump(void);
+
+/**
+ * @brief 泵到 host 写确认 / CMT / 在飞 I/O / Journal 全部落定。
+ *
+ * @param timeout_ms 墙钟上限。
+ * @return true = 已落定；false = 超时。
+ *
+ * @note `ftl_ut_flush` 只保证 host FLUSH 调用返回（best-effort 超时也算返回）。
+ *       之后要直接读写分配器 / 判 CMT 账本的用例必须先调本函数，否则会在
+ *       “映射还没落盘”的中间态上做判断。
+ */
+BOOL ftl_ut_settle_io(DWORD timeout_ms);
+
+/**
+ * @brief 泵到 migration（GC/WL/predict）完全空闲。
+ *
+ * @param timeout_ms 墙钟上限。
+ * @return true = 空闲；false = 超时。
+ *
+ * @note 用例直接关闭 SB / 改擦除计数 / 统计块账本前必须先等它返回：后台搬移仍在
+ *       往 cold SB 写页时改这些状态，会把正常搬移误判成失败或让账本对账漂移。
+ */
+BOOL ftl_ut_wait_mig_idle(DWORD timeout_ms);
 
 /**
  * @brief 安装伪时钟并保存原平台 ops。

@@ -19,7 +19,7 @@
  *     直连 FC 的同步 UOP 引擎。
  * 生命周期：ssd_ftl_boot_all 成功（controller 进入 READY）后，主循环由
  *          fc_service 切换到 ftl_service（后者内部会先跑 fc_service）。
- * 文件结构：日志 sink 绑定 → FTL 实例存储 → ssd_ftl_boot(_all) → main()。
+ * 文件结构：日志 sink 绑定 → LUN 后端存储 → ssd_ftl_boot(_all) → main()。
  * 流程图见 docs/design/fc_nand_design.md §4.1（初始化全流程）/ §4.2（命令生命周期）。
  * ====================================================================== */
 
@@ -90,23 +90,23 @@ static const storage_wdg_cfg_s g_storage_wdg_config = {
 #endif
 
 /* ══════════════════════════════════════════════════════════════════
- * FTL 实例
+ * FTL LUN 后端
  *
  * workspace 所有权在 FTL 模块内部：每块由拥有它的模块定义并选定内存域
  * （allocator→SRAM12、checkpoint→SRAM3、metadata→SRAM4、journal/wbuf→DTCM、
  * migrate/rr/L2P cache→AXI）。本文件只持有 controller 归属表，通过
- * ftl_instance_get() 取不透明句柄，不引用任何 FTL 内部类型。
+ * ftl_ctx_get() 取不透明句柄，不引用任何 FTL 内部类型。
  *
  * 各域容量由 linker ASSERT 兜底（.dtcm_data / .sram12_data / .sram3_data /
  * .sram4_data 与 AXI_RAM 区域溢出均为链接错误）。
  * ══════════════════════════════════════════════════════════════════ */
 
-ssd_ctl_s g_ctrl; /* controller 实例归属表（按 compact die 号收 FTL 实例指针）；非 static：
+ssd_ctl_s g_ctrl; /* HIL controller 实例（请求表 / 在飞 FLUSH·TRIM / host 容量）；非 static：
 
                    * UART CLI（cli.c）经 extern 引用，见 controller/cli.h */
 
-/* die → 实例指针表（ssd_controller_init 的输入；实例句柄由 FTL 提供）。 */
-static ftl_ctx_s *g_ftl_ptrs[FTL_DIE_MAX];
+/* die → FTL 后端指针表（ssd_controller_init 的拓扑校验输入；运行期不保存）。 */
+static ftl_ctx_s *g_lun_ptrs[FTL_DIE_MAX];
 
 // 本次 boot 是否有任一 die 走了 PFR；lifetime_boot 在全部 die 恢复后统一调用一次。
 static BOOL s_boot_pfr_any;
@@ -258,30 +258,23 @@ static ftl_topo_s ssd_ftl_die_topo(BYTE die)
 }
 
 /**
- * @brief 初始化单个 die 的 FTL 实例
+ * @brief 初始化单个 die 的 FTL LUN 后端
  *
- * 顺序：ftl_instance_init（装配自持 workspace + ftl_init，内部含 bbt_init 标坏块
+ * 顺序：ftl_ctx_init（装配自持 workspace + ftl_init，内部含 bbt_init 标坏块
  *       → 遍历 BST 非坏块回填 free pool，alc_init 不填 free pool、bbt 只标坏块）
  *       → 格式判定 / 格式化 → ftl_boot_recover → 日志。
  *
  * @param die 紧凑 die 号（g_die_table 给出对应 (ch,ce,lun)）
  * @return FTL_OK 成功；FTL_ERROR 初始化 / 介质判定 / 格式化 / 恢复失败
  */
-static ftl_status_e ssd_ftl_boot(BYTE die)
+static ftl_status_e ssd_ftl_boot_prepare(BYTE die)
 {
-    ftl_ctx_s *ftl = ftl_instance_get(die);
+    ftl_ctx_s *ftl = ftl_ctx_get(die);
 
     const ftl_topo_s topo = ssd_ftl_die_topo(die);
     const BYTE       ch   = topo.ch;
     const BYTE       ce   = topo.ce;
     const BYTE       lun  = topo.lun;
-
-    /* workspace 由 FTL 模块自持；本函数只触发装配（含 owner 登记与 debug 契约自检）。 */
-    if (ftl_instance_init(die) != FTL_OK)
-    {
-        LOGE("[FTL ] init failed ch=%u ce=%u lun=%u\r\n", ch, ce, lun);
-        return FTL_ERROR;
-    }
 
     /* 坏块落点统计（开机基线，**早于格式判定**）：boot 可能因介质读不通而中止，
      * 先打一行保证失败时也能看到 BAD 分布。 */
@@ -328,11 +321,35 @@ static ftl_status_e ssd_ftl_boot(BYTE die)
      *   · 无快照 / 快照损坏 ⇒ full metadata rebuild → carve。
      * ⚠ **full metadata rebuild 必须先于 carve**（full metadata rebuild 认领写过的块，carve 只把 state==NONE 的块入池）；
      *   carve 也**不能**在块元数据快照恢复之前做——否则池条目会重复。 */
+    /* 第一阶段（扫描）：只扫 CP / Journal 并判型，不加载块表、不 replay Journal。
+     * 全部 die 扫描完先做设备级 barrier 共识，再统一加载块表；避免跨 die CP
+     * 快照覆盖 valid_count 增量，也避免用「部分完成」的 epoch 做恢复起点。 */
+    if (ftl_boot_prepare_scan(ftl) != FTL_OK)
+    {
+        LOGE("[FTL ] boot scan failed ch=%u ce=%u lun=%u\r\n", ch, ce, lun);
+        return FTL_ERROR;
+    }
+
+    return FTL_OK;
+}
+
+/**
+ * @brief 恢复第二阶段：统一 replay Journal / 建池 / 打印 boot 报告。
+ */
+static ftl_status_e ssd_ftl_boot_finish(BYTE die)
+{
+    ftl_ctx_s *ftl = ftl_ctx_get(die);
+
+    const ftl_topo_s topo = ssd_ftl_die_topo(die);
+    const BYTE       ch   = topo.ch;
+    const BYTE       ce   = topo.ce;
+    const BYTE       lun  = topo.lun;
+
     ftl_boot_report_s result;
 
-    if (ftl_boot_recover(ftl, &result) != FTL_OK)
+    if (ftl_boot_replay(ftl, &result) != FTL_OK)
     {
-        LOGE("[FTL ] boot recovery failed ch=%u ce=%u lun=%u\r\n", ch, ce, lun);
+        LOGE("[FTL ] boot replay failed ch=%u ce=%u lun=%u\r\n", ch, ce, lun);
         return FTL_ERROR;
     }
 
@@ -350,12 +367,12 @@ static ftl_status_e ssd_ftl_boot(BYTE die)
     return FTL_OK;
 }
 
-/* 完整初始化 FTL：全实例 boot + controller 绑定（controller READY 才切 ftl_service）
+/* 完整初始化 FTL：全部 die boot + controller 拓扑校验（READY 才切 ftl_service）
  *
- *   ① 拓扑建表 + 全局静态复位 + g_ftl_ptrs 预绑 + ftl_device_init ——
- *      **必须早于逐实例 boot**，理由见函数内注释。
+ *   ① 拓扑建表 + 全局静态复位 + g_lun_ptrs 填表 + ftl_device_init ——
+ *      **必须早于逐 die boot**，理由见函数内注释。
  *   ② 逐 die boot —— 任一失败则 boot_ok=false，整体回退 fc_service。
- *   ③ ssd_controller_init(&g_ctrl, g_ftl_ptrs) —— 对外 controller 就绪（READY）。
+ *   ③ ssd_controller_init(&g_ctrl, g_lun_ptrs) —— 校验拓扑并置 READY。
  *   ④ 主循环按 controller READY 切换到 ftl_service。
  */
 static void ssd_ftl_boot_all(void)
@@ -365,7 +382,7 @@ static void ssd_ftl_boot_all(void)
     s_boot_pfr_any = false;
 
     /* ① 拓扑建表：板级扫描结果（g_nand_targets，armed 之前已填）→ 紧凑 die 表。
-     * 必须在逐实例 boot 之前；纯 RAM，不碰硬件。
+     * 必须在逐 LUN 后端 boot 之前；纯 RAM，不碰硬件。
      * L2P/容量按运行时 DIE_MAX；die 表只含实际存在的 target。 */
     if (!ftl_topology_build(g_nand_targets))
     {
@@ -375,26 +392,58 @@ static void ssd_ftl_boot_all(void)
 
     ftl_global_init();
 
-    /* ①.5 设备级一次初始化（全局完成表 + 实例归属 + 每 (ch,ce) 共享 L2P cache）。
-     * 必须早于逐实例 boot：恢复期的 full metadata rebuild 会抽完成表，归属为 NULL
+    /* ①.5 设备级一次初始化（全局完成表 + LUN 后端归属 + 每 (ch,ce) 共享 L2P cache）。
+     * 必须早于逐 LUN 后端 boot：恢复期的 full metadata rebuild 会抽完成表，归属为 NULL
      * 时完成无法派发，job 永久卡死。 */
     for (BYTE die = 0U; die < DIE_MAX; die++)
     {
-        ftl_ctx_s *ftl = ftl_instance_get(die);
+        ftl_ctx_s *ftl = ftl_ctx_get(die);
 
-        g_ftl_ptrs[die] = ftl;
-
-        /* 预绑 controller 的实例指针：boot 失败时 ssd_controller_init 不会执行，
-         * 但 CLI 的 `bbt --erase` 仍需要实例才能擦除旧/坏介质。
-         * boot 成功后 ssd_controller_init 会重新校验并绑定同一组指针。 */
-        g_ctrl.ftl[die] = ftl;
+        g_lun_ptrs[die] = ftl;
     }
     ftl_device_init();
 
-    /* ② 逐 die boot */
+    /* ② 逐 die 装配上下文（不含介质恢复）。全部 die 先 init，保证跨 die
+     * Journal/CP 恢复时 owner / allocator 都已登记。 */
     for (BYTE die = 0U; die < DIE_MAX; die++)
     {
-        if (ssd_ftl_boot(die) != FTL_OK)
+        if (ftl_ctx_init(die) != FTL_OK)
+        {
+            LOGE("[FTL ] ctx init failed die=%hhu\r\n", die);
+            boot_ok = false;
+        }
+    }
+
+    /* ②.1 全部 die 只扫描（CP / Journal 判型），不加载块表、不 replay。 */
+    for (BYTE die = 0U; (die < DIE_MAX) && (boot_ok != false); die++)
+    {
+        if (ssd_ftl_boot_prepare(die) != FTL_OK)
+        {
+            boot_ok = false;
+        }
+    }
+
+    /* ②.1.5 设备级 CP barrier 共识：回滚掉「commit 中途掉电」留下的部分 epoch。
+     * 必须在任何 die 加载块表之前；否则旧 CP 的块快照会覆盖新共识。 */
+    if ((boot_ok != false) && (ftl_boot_barrier_consensus() == false))
+    {
+        LOGE("[FTL ] CP barrier consensus failed — refuse to boot\r\n");
+        boot_ok = false;
+    }
+
+    /* ②.1.6 全部 die 按共识后的记录加载块表。 */
+    for (BYTE die = 0U; (die < DIE_MAX) && (boot_ok != false); die++)
+    {
+        if (ftl_boot_prepare_load(ftl_ctx_get(die)) != FTL_OK)
+        {
+            boot_ok = false;
+        }
+    }
+
+    /* ②.2 全部 die 统一 replay / 建池。 */
+    for (BYTE die = 0U; (die < DIE_MAX) && (boot_ok != false); die++)
+    {
+        if (ssd_ftl_boot_finish(die) != FTL_OK)
         {
             boot_ok = false;
         }
@@ -402,19 +451,19 @@ static void ssd_ftl_boot_all(void)
 
     if (!boot_ok)
     {
-        /* 实例未必 init 完成 ⇒ 撤销归属，恢复「归属未设」语义（此时主循环退回
+        /* LUN 后端未必 init 完成 ⇒ 撤销归属，恢复「归属未设」语义（此时主循环退回
          * fc_service，无人 drain 完成表，派发不会发生）。 */
         ftl_route_clear();
         LOGE("[FTL ] boot failed, fallback to fc_service\r\n");
         return;
     }
 
-    /* 全部实例的 lifetime 块已加载 ⇒ 统一计一次 boot / PFR，启动上电计时。 */
+    /* 全部 LUN 后端的 lifetime 块已加载 ⇒ 统一计一次 boot / PFR，启动上电计时。 */
     lifetime_boot(s_boot_pfr_any);
 
     /* ②.5 归属 ↔ die 的往返自检（owner 解析的根基）：
      * topo_2_die(route(die)) 必须等于 die；公式漂移会让每次 cache 操作找不到 owner。
-     * 必须在逐实例 ftl_instance_init 之后做（topo 那时才有值），且 release 也拒绝启动
+     * 必须在逐 LUN 后端 ftl_ctx_init 之后做（topo 那时才有值），且 release 也拒绝启动
      * （H14 判据 9 的同类：静默错归属比停机更贵）。 */
     if (ftl_route_verify() == false)
     {
@@ -424,7 +473,7 @@ static void ssd_ftl_boot_all(void)
     }
 
     /* ③ controller 就绪 */
-    const ssd_status_e ctrl_ret = ssd_controller_init(&g_ctrl, g_ftl_ptrs);
+    const ssd_status_e ctrl_ret = ssd_controller_init(&g_ctrl, g_lun_ptrs);
     if (ctrl_ret != SSD_STATUS_OK)
     {
         ftl_route_clear();
@@ -472,19 +521,22 @@ void ssd_runtime_pump(void)
     }
 #endif
 
-    /* controller READY ⇔ FTL 全部实例 boot + 绑定完成（唯一就绪判据） */
+    /* controller READY ⇔ FTL 全部 LUN 后端 boot + 绑定完成（唯一就绪判据） */
     if (g_ctrl.state == SSD_CONTROLLER_READY)
     {
-        /* ① 全局泵：NAND 推进 + 完成表抽干（实例无关，每轮一次） */
+        /* ① 全局泵：NAND 推进 + 完成表抽干（LUN 后端无关，每轮一次） */
         ftl_service_pump();
 
         /* ② 逐 die 后台：host 补发 + 后台调度 */
         for (BYTE die = 0U; die < DIE_MAX; die++)
         {
-            ftl_ctx_s *ftl = ftl_instance_get(die);
+            ftl_ctx_s *ftl = ftl_ctx_get(die);
 
             ftl_service(ftl);
         }
+
+        /* ③ 全局 host 阶段：所有 die 的 READ → WRITE → 后台 job。 */
+        ftl_service_dispatch_all();
     }
     else
     {
@@ -663,8 +715,8 @@ int main(void)
      *   ssd_runtime_pump() —— 后台服务统一入口，顺序与 CLI 同步命令共用：
      *     controller 非 READY：只跑 fc_service()，保持 FC/NAND 裸路径活着。
      *     controller READY：    ftl_service_pump() 一次（全局 NAND 泵 + 抽干完成表），
-     *                           再对**每个**实例调 ftl_service()（host 补发 / 后台调度）。
-     *                           ⚠ 必须遍历全部实例：只跑 [0][0][0] 会让其余实例的
+     *                           再对**每个** LUN 后端调 ftl_service()（host 补发 / 后台调度）。
+     *                           ⚠ 必须遍历全部 LUN 后端：只跑 [0][0][0] 会让其余 LUN 后端的
      *                             journal / checkpoint / bbt / GC 永不推进。
      *     controller → USB → timer_scheduler_poll 的先后顺序见 ssd_runtime_pump()。
      *   所有命令解析与调度型存储工作都不在 ISR 上下文。 */

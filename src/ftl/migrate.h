@@ -169,7 +169,7 @@ typedef struct MIGRATE_BATCH_PAGE_S
     DWORD dst[PLANE_NUM];
 } mig_batch_page_s;
 
-/* ── 搬移 job（per-instance，放 ftl->mig_handle）──
+/* ── 搬移 job（per-die 后端，放 ftl->mig_handle）──
  *
  * ⚠ page_buf 是 **逐 plane** 的页镜像（`PLANE_NUM × PAGE_MAIN_SIZE`，当前共 4KB），
  *   常驻上下文而非调用栈：异步 job 的栈帧在提交命令时就已返回，数据必须活到完成
@@ -224,6 +224,7 @@ typedef struct MIGRATE_JOB_S
     log_heartbeat_s  hb;
     DWORD            last_fc_status;
     BOOL             dst_high_wear;
+    BYTE             dst_die; /* 目的 die（GC/predict 可跨 die；WL 同源 die） */
 } mig_job_s;
 
 /* 跨 job 保留的持久状态：job 起点不清。 */
@@ -339,6 +340,10 @@ typedef struct MIGRATE_STATE_S
 
     BOOL    urgent_gc;
     int32_t error;
+
+    /* 真错误 abort 的实体去重：同一 victim 反复 abort 只记一次 + repeat 计数。 */
+    WORD  abort_log_gblock; /* 上次已记录的 victim plane0 块（UINT16_MAX = 无） */
+    DWORD abort_log_repeat; /* 自上次记录以来同一 victim 的重复 abort 数 */
 } mig_state_s;
 
 typedef struct MIGRATE_HANDLE_S
@@ -349,6 +354,7 @@ typedef struct MIGRATE_HANDLE_S
     l2p_cache_s *cache;
     const DWORD *total_writes;
     ftl_topo_s   topo;
+    BYTE         die; /* 紧凑 die 号（与 backend 同一归属） */
 
     mig_job_s   job;
     mig_state_s state;

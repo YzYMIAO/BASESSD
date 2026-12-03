@@ -129,7 +129,8 @@ ftl_ctx_s *ftl_op_route_get(BYTE ch, BYTE ce, BYTE lun)
 /**
  * @brief 按全局 region 取 owner 实例
  *
- * die 坐标 = region % DIE_MAX（与 lba_2_die 同一公式）。
+ * owner die = region % DIE_MAX；这是 L2P 元数据归属，不是 data die
+ * （data die 由 L2P 条目的 PBA 决定；写路径的 die 选择是分配策略）。
  *
  * @param global_region 全局 region
  * @return 实例；NULL = 未绑定
@@ -154,7 +155,7 @@ BOOL ftl_op_route_verify(void)
     {
         const ftl_ctx_s *owner = g_op_route[die];
 
-        if ((owner == NULL) || (topo_2_die(owner->topo) != die))
+        if ((owner == NULL) || (owner->die != die))
         {
             LOGE(LOG_TAG_FTL "route/die mismatch die=%hhu\r\n", die);
             return false;
@@ -210,7 +211,7 @@ static BOOL __attribute__((unused)) ftl_op_ctx_is_required(BYTE op)
  */
 static void ftl_op_seq_yield_clear(ftl_ctx_s *ftl, ftl_op_id_e op)
 {
-    if ((ftl != NULL) && (op == FTL_OP_L2P) && (ftl_cache_seq_yield_pending(&ftl->cache_stream) != false))
+    if ((ftl != NULL) && (op == FTL_OP_L2P) && (ftl_cache_seq_yield_pending(&ftl->dev->cache_stream) != false))
     {
         STATS_INC(s_stats_ftl_op.yield_clear);
         ftl_cache_seq_yield_clear(ftl);
@@ -240,7 +241,7 @@ static BOOL ftl_op_seq_gate(const fc_cmd_s *cmd, ftl_op_id_e op)
 {
     ftl_ctx_s *ftl = ftl_op_route_get(cmd->ch, cmd->ce, cmd->lun);
 
-    if ((ftl != NULL) && (ftl_cache_seq_gate_blocks(&ftl->cache_stream) != false))
+    if ((ftl != NULL) && (ftl_cache_seq_gate_blocks(&ftl->dev->cache_stream) != false))
     {
         STATS_INC(s_stats_ftl_op.gate_block);
         // L2P 加载也可能是 host 写确认的依赖：gate 拒绝它却不请求断点，会让
@@ -389,7 +390,7 @@ BOOL ftl_op_cache_seq_is_active(void)
 
         // draining 也算「序列未结束」：门控在排空期间仍然关着，后台提交同样会被
         // 拒（见 ftl_op_seq_gate），所以 deadline 挂起判据必须把它算进来。
-        if ((ftl != NULL) && (ftl_cache_seq_is_open(&ftl->cache_stream) != false))
+        if ((ftl != NULL) && (ftl_cache_seq_is_open(&ftl->dev->cache_stream) != false))
         {
             return true;
         }
@@ -412,29 +413,29 @@ BOOL ftl_op_cache_seq_is_progressing(void)
     {
         const ftl_ctx_s *ftl = g_op_route[die];
 
-        if ((ftl == NULL) || (ftl_cache_seq_is_open(&ftl->cache_stream) == false))
+        if ((ftl == NULL) || (ftl_cache_seq_is_open(&ftl->dev->cache_stream) == false))
         {
             continue;
         }
 
-        const WORD gi = ftl_cache_seq_owner_gi(&ftl->cache_stream);
+        const WORD gi = ftl_cache_seq_owner_gi(&ftl->dev->cache_stream);
 
         if (gi >= FTL_GROUP_MAX)
         {
             continue;
         }
 
-        if (pend_group_is_used(&ftl->pending, gi) == false)
+        if (pend_group_is_used(ftl->dev->pending, gi) == false)
         {
             continue;
         }
-        if (pend_group_has_remaining(&ftl->pending, gi) != false)
+        if (pend_group_has_remaining(ftl->dev->pending, gi) != false)
         {
             return true; /* 所有者仍在下发 */
         }
-        if ((pend_group_has_op(&ftl->pending, gi, PENDING_OP_READ) == true) ||
-            (pend_group_has_op(&ftl->pending, gi, PENDING_OP_WRITE) == true) ||
-            (pend_group_has_op(&ftl->pending, gi, PENDING_OP_WRITE_CONFIRM) == true))
+        if ((pend_group_has_op(ftl->dev->pending, gi, PENDING_OP_READ) == true) ||
+            (pend_group_has_op(ftl->dev->pending, gi, PENDING_OP_WRITE) == true) ||
+            (pend_group_has_op(ftl->dev->pending, gi, PENDING_OP_WRITE_CONFIRM) == true))
         {
             return true; /* 有真实命令/确认在推进：都有确定完成点或 100ms 超时 */
         }
@@ -442,7 +443,7 @@ BOOL ftl_op_cache_seq_is_progressing(void)
         // 序列正在有序收尾（已请求 padding END / END 已在飞）：等它完成，不算结构性卡死。
         // ⚠ 不看 break_requested：它只是“请求下一窗口收尾”，若请求一直未被兑现，
         // 继续把它当进展会让 deadline 永远被清掉。
-        if (ftl_cache_seq_is_closing(&ftl->cache_stream) != false)
+        if (ftl_cache_seq_is_closing(&ftl->dev->cache_stream) != false)
         {
             return true;
         }
@@ -478,7 +479,7 @@ BOOL ftl_op_bg_submit_is_deferred(void)
 
         for (BYTE gi = 0U; gi < FTL_GROUP_MAX; gi++)
         {
-            if (pend_group_is_busy(&ftl->pending, gi) != false)
+            if (pend_group_is_busy(ftl->dev->pending, gi) != false)
             {
                 return true;
             }
@@ -505,7 +506,7 @@ BOOL ftl_op_gate_is_blocking(const fc_cmd_s *cmd)
 
     const ftl_ctx_s *ftl = ftl_op_route_get(cmd->ch, cmd->ce, cmd->lun);
 
-    return ((ftl != NULL) && (ftl_cache_seq_gate_blocks(&ftl->cache_stream) != false)) ? true : false;
+    return ((ftl != NULL) && (ftl_cache_seq_gate_blocks(&ftl->dev->cache_stream) != false)) ? true : false;
 }
 
 /* ── is ── */
@@ -580,7 +581,7 @@ DWORD ftl_op_stats_progress(void)
 static BYTE op_lifetime_die(const ftl_ctx_s *ftl)
 {
     ASSERT(ftl != NULL);
-    return topo_2_die(ftl->topo);
+    return ftl->die;
 }
 
 /**
@@ -902,7 +903,7 @@ void ftl_op_drain(void)
  *   · FTL_OP_L2P_PREFETCH：L2P region 预取加载（ctx = 该 cache line；回调与 L2P 相同，
  *     但 op 独立 ⇒ 不请求 cache 序列断点/让行）；
  *   · FTL_OP_CHECKPOINT：Checkpoint job（ctx = ftl->cp_handle）；
- *   · FTL_OP_BBT      ：元数据表持久化 job（ctx = &ftl->alloc）；
+ *   · FTL_OP_BBT      ：元数据表持久化 job（ctx = ftl->alloc）；
  *   · FTL_OP_METADATA ：L2P 日志块整理 job（ctx = ftl->metadata_dir->handle）；
  *   · FTL_OP_CACHE_PAD：cache 写序列的 padding END（ctx = NULL）——用一条不映射的
  *     零页给提前回执的最后一页提供 FAIL_CACHE 结算点，然后关闭序列。 */

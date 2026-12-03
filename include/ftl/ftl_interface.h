@@ -4,12 +4,12 @@
 /*
  * ftl_interface.h — FTL 公共 host / 启动契约（API v1）
  *
- * 本头暴露 HIL / boot 使用的主机路径与设备/实例初始化 API；
+ * 本头暴露 HIL / boot 使用的主机路径与设备 / LUN 后端初始化 API；
  * FTL 模块内部头在 src/ftl/，调用者不需要知道任何 workspace 类型。
  *
  * 调用上下文：
- *   - ftl_service_pump(): 主循环每轮一次，实例无关；
- *   - ftl_service():      主循环每轮对每个实例调用；
+ *   - ftl_service_pump(): 主循环每轮一次，设备级；
+ *   - ftl_service():      主循环每轮对每个 die 后端调用；
  *   - submit/flush/trim:  HIL 控制路径，异步推进，不得在回调中自旋。
  */
 
@@ -41,15 +41,23 @@ typedef struct FTL_BOOT_REPORT_S
 /* ── 查询 / 谓词 / getter ── */
 
 /**
- * @brief 取紧凑 die 号对应的 FTL 实例（不透明句柄）
+ * @brief 取紧凑 die 号对应的 LUN 后端（不透明句柄）
  *
  * @param die 紧凑 die 号（< DIE_MAX；未分配的尾项不得访问）
- * @return 实例指针（非空）
+ * @return 后端指针（非空）
  */
-ftl_ctx_s *ftl_instance_get(BYTE die);
+ftl_ctx_s *ftl_ctx_get(BYTE die);
 
 /**
- * @brief 校验实例归属与紧凑 die 表的往返一致性
+ * @brief 取 LBA 所属 L2P region 的 owner die（元数据落点，不是 data die）。
+ *
+ * @param lba 全局 LBA
+ * @return owner die（数据 PBA 的 die 来自 L2P 条目，可能不同）
+ */
+BYTE ftl_lba_region_owner_die(DWORD lba);
+
+/**
+ * @brief 校验 LUN 后端归属与紧凑 die 表的往返一致性
  *
  * @return true = 一致；false = 归属/拓扑公式漂移
  */
@@ -58,7 +66,7 @@ BOOL ftl_route_verify(void);
 /**
  * @brief 计算主机可见的 LBA 上限（开机一次）
  *
- * 按实际坏块集，取各实例/plane 的最小可用块数；runtime 新增坏块不缩容。
+ * 按实际坏块集，取各 LUN 后端/plane 的最小可用块数；runtime 新增坏块不缩容。
  *
  * @return 主机 LBA 上限（>= 1）
  */
@@ -79,10 +87,10 @@ DWORD ftl_host_lba_max(void);
 DWORD ftl_media_layout_version(void);
 
 /**
- * @brief 取实例拓扑（只读）
+ * @brief 取后端拓扑（只读）
  *
- * @param ftl FTL 实例（非 NULL）
- * @return 实例内嵌的 ch/ce/lun 拓扑（随实例生命周期有效）
+ * @param ftl LUN 后端（非 NULL）
+ * @return 后端内嵌的 ch/ce/lun 拓扑（随LUN 后端生命周期有效）
  */
 const ftl_topo_s *ftl_topo_get(const ftl_ctx_s *ftl);
 
@@ -104,7 +112,7 @@ DWORD ftl_op_stats_progress(void);
  * HIL 在提交 WRITE 前调用；false 时应保持 HIL 请求未提交并稍后重试，
  * 而不是把它当作永久失败。
  *
- * @param ftl FTL 实例
+ * @param ftl LUN 后端
  * @return true 允许启动；false 当前应暂缓 host 写
  */
 BOOL ftl_host_write_is_admitted(const ftl_ctx_s *ftl);
@@ -137,7 +145,7 @@ BOOL ftl_topology_build(const nand_target_info_s targets[CH_NUM][CE_NUM]);
 ftl_status_e ftl_boot_check_format(ftl_ctx_s *ftl, BOOL *need_format);
 
 /**
- * @brief 全量格式化当前实例的介质。
+ * @brief 全量格式化当前 LUN 后端的介质。
  * @param ftl FTL 上下文
  * @param verify true = 逐块擦除体检
  * @return FTL_OK 成功；FTL_ERROR 失败
@@ -153,9 +161,9 @@ ftl_status_e ftl_boot_format(ftl_ctx_s *ftl, BOOL verify);
 ftl_status_e ftl_boot_recover(ftl_ctx_s *ftl, ftl_boot_report_s *report);
 
 /**
- * @brief 打印本实例的池占用（boot 基线）
+ * @brief 打印本 LUN 后端的池占用（boot 基线）
  *
- * @param ftl 已初始化的实例（只读）
+ * @param ftl 已初始化的 LUN 后端（只读）
  */
 void ftl_boot_print_usage(const ftl_ctx_s *ftl);
 
@@ -168,9 +176,9 @@ void ftl_boot_print_bad_areas(const ftl_ctx_s *ftl);
 /* ── 控制 / 中止 ── */
 
 /**
- * @brief 撤销实例归属（boot 失败回退 fc_service 时用）
+ * @brief 撤销LUN 后端归属（boot 失败回退 fc_service 时用）
  *
- * @note 清空 op 归属表后，ftl_op_route_get 返回 NULL；ftl_instance_get 不依赖该表。
+ * @note 清空 op 归属表后，ftl_op_route_get 返回 NULL；ftl_ctx_get 不依赖该表。
  */
 void ftl_route_clear(void);
 
@@ -185,11 +193,11 @@ void ftl_route_clear(void);
 void ftl_abort_request(void *ctx);
 
 /**
- * @brief 中止本实例的 TRIM job
+ * @brief 中止本 LUN 后端的 TRIM job
  *
  * 只清 job 状态，已提交的 Journal/L2P 命令自然完成；不触碰 HIL 请求。
  *
- * @param ftl 实例
+ * @param ftl LUN 后端
  */
 void ftl_trim_abort(ftl_ctx_s *ftl);
 
@@ -202,31 +210,38 @@ void ftl_flush_abort(ftl_ctx_s *ftl);
 /* ── Host I/O ── */
 
 /**
- * @brief 非阻塞提交读请求。
- * @param ftl FTL 上下文
+ * @brief 设备级非阻塞提交读请求（唯一 host 读提交入口）。
+ *
+ * 请求按**全局 LBA** 描述，die 由 FTL 内部解析；调用者不选实例。
+ * scheduler item 归属首 LBA 的 region owner die（`ftl_lba_region_owner_die`）；
+ * data die 由 L2P 条目的 PBA 给出。组本身是设备级的（`ftl_dev_s.pending`），
+ * 跨 die 由 drain 逐段解析。
+ *
  * @param req IO 请求描述（lba/buffer/count/完成通知）
  * @return FTL_OK 已受理
  *         FTL_AGAIN 组槽不足（瞬态背压，调用者稍后重试）
  *         FTL_ERROR 参数非法 / LBA 越界 / 延迟写错误
  */
-ftl_status_e ftl_submit_read(ftl_ctx_s *ftl, const ftl_io_req_s *req);
+ftl_status_e ftl_submit_read(const ftl_io_req_s *req);
 
 /**
- * @brief 非阻塞提交写请求。
- * @param ftl FTL 上下文
+ * @brief 设备级非阻塞提交写请求（唯一 host 写提交入口）。
+ *
+ * 同 ftl_submit_read；额外可能因 host 写 admission 暂缓返回 FTL_AGAIN。
+ *
  * @param req IO 请求描述（同 ftl_submit_read）
  * @return FTL_OK 已受理
  *         FTL_AGAIN host 写 admission 暂缓 / 组槽不足（调用者稍后重试）
  *         FTL_ERROR 参数非法 / LBA 越界 / 延迟写错误
  */
-ftl_status_e ftl_submit_write(ftl_ctx_s *ftl, const ftl_io_req_s *req);
+ftl_status_e ftl_submit_write(const ftl_io_req_s *req);
 
 /* ── 周期任务 ── */
 
 /**
  * @brief 注册 FTL 的周期任务（统计日志 / 后台节拍 / GC-WL 求值）
  *
- * 必须在全部实例 boot 成功之后调用一次；失败回退 fc_service 时不调用。
+ * 必须在全部LUN 后端 boot 成功之后调用一次；失败回退 fc_service 时不调用。
  * 周期与内部策略由 FTL 决定，调用者不需要知道。
  * 重复调用会被拒绝（debug ASSERT；release 记日志后返回，不重复注册）。
  */
@@ -235,36 +250,36 @@ void ftl_timer_tasks_start(void);
 /* ── 入口 ── */
 
 /**
- * @brief 复位 FTL 文件级全局静态（所有实例 init 之前调用一次）
+ * @brief 复位 FTL 文件级全局静态（所有 LUN 后端 init 之前调用一次）
  *
  * 这些静态落在 NOLOAD 段，上电/软复位都不清零；必须在 ftl_device_init 之前
  * 调用，否则 boot once 守卫可能被随机残留误判为「已初始化」。
  *
- * @note 只复位文件级静态；实例内状态由 ftl_instance_init 负责。
+ * @note 只复位文件级静态；后端内状态由 ftl_ctx_init 负责。
  */
 void ftl_global_init(void);
 
 /**
- * @brief 设备级一次初始化：全局完成表 + 实例归属 + 每 (ch,ce) 共享 L2P cache
+ * @brief 设备级一次初始化：全局完成表 + LUN 后端归属 + 每 (ch,ce) 共享 L2P cache
  *
- * 调用顺序：ftl_topology_build → ftl_global_init → 本函数 → 逐实例 init。
+ * 调用顺序：ftl_topology_build → ftl_global_init → 本函数 → 逐 LUN 后端 init。
  * 重复调用会被拒绝（debug ASSERT；release 记日志后返回，不重复清 cache）。
  *
- * @note 设备级只调一次；每实例的 workspace 与模块状态由 ftl_instance_init 装配。
+ * @note 设备级只调一次；每个 LUN 后端的 workspace 与模块状态由 ftl_ctx_init 装配。
  */
 void ftl_device_init(void);
 
 /**
- * @brief 初始化一个 FTL 实例的 workspace 与模块状态
+ * @brief 初始化一个 LUN 后端的 workspace 与模块状态
  *
- * 必须在 ftl_device_init 之后、逐实例推进；实例的 workspace 由 FTL 自持。
+ * 必须在 ftl_device_init 之后、逐 LUN 后端推进；LUN 后端的 workspace 由 FTL 自持。
  * 每个 die 只能成功初始化一次；重复调用返回 FTL_ERROR（release 也拒绝）。
  *
  * @param die 紧凑 die 号（< DIE_MAX = 运行时实际 die 数）
  * @return FTL_OK 成功；FTL_ERROR 重复初始化 / 本 target 无 L2P cache /
  *         元数据候选池构建失败
  */
-ftl_status_e ftl_instance_init(BYTE die);
+ftl_status_e ftl_ctx_init(BYTE die);
 
 /**
  * @brief 开始异步 FLUSH job（幂等）。
@@ -296,16 +311,44 @@ ftl_status_e ftl_trim_begin(ftl_ctx_s *ftl, DWORD lba, DWORD count);
 ftl_status_e ftl_trim_step(ftl_ctx_s *ftl);
 
 /**
- * @brief 实例无关的每轮泵（完成派发 + 全局调度）
+ * @brief 设备级每轮泵（完成派发 + cache 拷贝 + 全局调度）
  *
  * @note 必须先于所有 ftl_service()，且每轮只调一次。
  */
 void ftl_service_pump(void);
 
 /**
- * @brief 单个 FTL 实例的服务；多实例下每个实例都要调用。
+ * @brief 单个 die 后端的服务；多 die 下每个后端都要调用。
  * @param ftl FTL 上下文（非 NULL）
  */
 void ftl_service(ftl_ctx_s *ftl);
+
+/** @brief 全局 host 阶段派发（所有 die READ → WRITE → 后台 job）。 */
+void ftl_service_dispatch_all(void);
+
+/**
+ * @brief 恢复第一阶段：扫 CP / 加载块表，不 replay Journal。
+ */
+ftl_status_e ftl_boot_prepare(ftl_ctx_s *ftl);
+
+/**
+ * @brief 恢复第一阶段（扫描）：只扫 CP / Journal 并判型，不加载块表。
+ */
+ftl_status_e ftl_boot_prepare_scan(ftl_ctx_s *ftl);
+
+/** @brief 恢复第一阶段（加载）：按扫描结果加载块元数据快照。 */
+ftl_status_e ftl_boot_prepare_load(ftl_ctx_s *ftl);
+
+/**
+ * @brief 设备级 CP barrier 共识（全部 die scan 之后、load 之前调用）。
+ *
+ * @return true = 共识成立且各 die 已回滚；false = 无法达成（拒绝启动）
+ */
+BOOL ftl_boot_barrier_consensus(void);
+
+/**
+ * @brief 恢复第二阶段：replay Journal / 建池 / 输出启动报告。
+ */
+ftl_status_e ftl_boot_replay(ftl_ctx_s *ftl, ftl_boot_report_s *report);
 
 #endif /* FTL_INTERFACE_H */

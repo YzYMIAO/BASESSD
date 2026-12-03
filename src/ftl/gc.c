@@ -276,7 +276,7 @@ gc_select_e gc_select_victim(const alc_s *alloc, gc_benefit_mode_e mode, gc_sele
     // free 原地踏步甚至下降）。空 victim（valid_cw==0）天然净增 plane_count 块。
     // 只在 free 已到 target 以下时启用：无空间压力时 GC 本就不该被触发，
     // 此时保留调用者给的收益模式语义（UT 直接调 select 的既有契约）。
-    const BOOL under_pressure = (alloc->free_count <= FREE_POOL_TARGET);
+    const BOOL under_pressure = (alc_free_count_global(alloc) <= FREE_POOL_TARGET);
 
     for (WORD i = 0U; i < alloc->closed_sb_count; i++)
     {
@@ -429,12 +429,16 @@ DWORD gc_trigger_mask(const alc_s *alloc)
         }
     }
 
-    if ((alloc->free_count < FREE_POOL_TARGET) || (plane_low == true))
+    // 设备级水位是主判据；本 die 的水位 / plane 水位是 LBA→die 固定下的局部饥饿守卫
+    // （其它 die 的 free 不能被本 die 的 LBA 直接使用）。
+    const DWORD free_all = alc_free_count_global(alloc);
+
+    if ((free_all < FREE_POOL_TARGET) || (alloc->free_count < FREE_POOL_TARGET) || (plane_low == true))
     {
         triggers |= GC_TRIGGER_WATERMARK;
     }
     // T4：紧急（池已见底的最后手段）。与 T1 同源但阈值更低（8 vs 32）。
-    if (alloc->free_count <= FREE_POOL_EMERGENCY)
+    if ((free_all <= FREE_POOL_EMERGENCY) || (alloc->free_count <= FREE_POOL_EMERGENCY))
     {
         triggers |= GC_TRIGGER_EMERGENCY;
     }

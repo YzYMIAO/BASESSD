@@ -174,24 +174,13 @@ BOOL log_ratelimit_due(log_ratelimit_s *rl);
  */
 BOOL log_tick(DWORD *log_ms);
 
-/**
- * @brief 日志限流：有时间源时按时间（首次立即放行），无时钟时按条数兜底
- *
- * @param last_ms     上次打印时刻（进出参；0 = 尚未打印）
- * @param count       被抑制条数（进出参；NULL = 不做条数兜底）
- * @param interval_ms 时间间隔（毫秒）
- * @return true 本次应打印；false 继续抑制
- */
-BOOL log_rate_due(DWORD *last_ms, DWORD *count, DWORD interval_ms);
-
 /*
  * 限流日志：把「判据 + 被抑制条数 + 打印」收成一行。
  *
  * 用法：
- *   LOGW_RATE(log_ratelimit_due(&s_log), s_log.suppressed, "msg ...", args);
- *   LOGW_RATE(log_rate_due(&ms, &n, interval), n, "msg ...", args);
+ *   LOGW_RL(&s_log, "msg ...", args);                 // 单条件 + 结构体状态
  *   LOGW_RATE((no_free == false) && log_ratelimit_due(&s_log), s_log.suppressed,
- *             "msg ...", args);
+ *             "msg ...", args);                        // 复合条件
  *
  * ⚠ format 不要写 `\r\n`：宏统一追加 ` suppressed=%lu\r\n`。
  * ⚠ suppressed_expr 先于 cond 求值，必须无副作用（字段 / 静态变量读取）。

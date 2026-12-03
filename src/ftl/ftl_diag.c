@@ -177,7 +177,7 @@ typedef struct FTL_DEBUG_FILTER_S
  */
 static SSD_CODE_FAST void contract_check_bg(const ftl_ctx_s *ftl)
 {
-    ASSERT((ftl->sched.bg.tasks != NULL) && (ftl->sched.bg.task_count == FTL_BG_JOB_NUM) && (ftl->sched.bg.cfg == NULL) && (ftl->sched.bg.level == BG_LEVEL_IDLE));
+    ASSERT((ftl->sched->bg.tasks != NULL) && (ftl->sched->bg.task_count == FTL_BG_JOB_NUM) && (ftl->sched->bg.cfg == NULL) && (ftl->sched->bg.level == BG_LEVEL_IDLE));
 }
 
 /**
@@ -187,7 +187,7 @@ static SSD_CODE_FAST void contract_check_bg(const ftl_ctx_s *ftl)
  */
 static SSD_CODE_FAST void contract_check_boot_zero(const ftl_ctx_s *ftl)
 {
-    ASSERT((pend_slot_count(&ftl->pending) == 0U) && (pend_group_count(&ftl->pending) == 0U) && (ftl->stats.total_writes == 0U) && (ftl->cache->inflight.load == 0U) && (ftl->cache->inflight.flush == 0U) && (ftl->flags.bg_suspend == false) && (ftl->flags.l2p_defer == false));
+    ASSERT((pend_slot_count(ftl->dev->pending) == 0U) && (pend_group_count(ftl->dev->pending) == 0U) && (ftl->dev->stats.total_writes == 0U) && (ftl->cache->inflight.load == 0U) && (ftl->cache->inflight.flush == 0U) && (ftl->dev->flags.bg_suspend == false) && (ftl->dev->flags.l2p_defer == false));
 }
 
 /**
@@ -202,7 +202,7 @@ static SSD_CODE_FAST void contract_check_handles(const ftl_ctx_s *ftl)
 
     ASSERT((ftl->table_refs.blocks != NULL) && (ftl->table_refs.free_blocks != NULL) && (ftl->table_refs.op_blocks != NULL) && (ftl->table_refs.spare_blocks != NULL) && (ftl->table_refs.closed_sb_list != NULL));
 
-    ASSERT((ftl->alloc.blocks == ftl->table_refs.blocks) && (ftl->alloc.free_blocks == ftl->table_refs.free_blocks) && (ftl->alloc.op_blocks == ftl->table_refs.op_blocks) && (ftl->alloc.spare_blocks == ftl->table_refs.spare_blocks) && (ftl->alloc.closed_sb_list == ftl->table_refs.closed_sb_list));
+    ASSERT((ftl->alloc->blocks == ftl->table_refs.blocks) && (ftl->alloc->free_blocks == ftl->table_refs.free_blocks) && (ftl->alloc->op_blocks == ftl->table_refs.op_blocks) && (ftl->alloc->spare_blocks == ftl->table_refs.spare_blocks) && (ftl->alloc->closed_sb_list == ftl->table_refs.closed_sb_list));
 }
 
 /**
@@ -213,16 +213,19 @@ static SSD_CODE_FAST void contract_check_handles(const ftl_ctx_s *ftl)
 static SSD_CODE_FAST void contract_check_topology(const ftl_ctx_s *ftl)
 {
     const ftl_topo_s *topo = &ftl->topo;
-    const BYTE        die  = topo_2_die(*topo);
+    const BYTE        die  = ftl->die;
 
     ASSERT((topo->ch < CH_NUM) && (topo->ce < CE_NUM) && (topo->lun < LUN_NUM) && (die < DIE_MAX) && (die_2_ch(die) == topo->ch) && (die_2_ce(die) == topo->ce) && (die_2_lun(die) == topo->lun));
 
-    ASSERT((ftl->alloc.ch == topo->ch) && (ftl->alloc.ce == topo->ce) && (ftl->alloc.lun == topo->lun) && (ftl->cache->ch == topo->ch) && (ftl->cache->ce == topo->ce));
+    ASSERT((ftl->alloc->ch == topo->ch) && (ftl->alloc->ce == topo->ce) && (ftl->alloc->lun == topo->lun) && (ftl->cache->ch == topo->ch) && (ftl->cache->ce == topo->ce));
 
     // 各模块在 init 时拷贝 topology；副本必须与实例归属一致。
     ASSERT((ftl->metadata_dir->topo.ch == topo->ch) && (ftl->metadata_dir->topo.ce == topo->ce) && (ftl->metadata_dir->topo.lun == topo->lun) && (ftl->journal->topo.ch == topo->ch) && (ftl->journal->topo.ce == topo->ce) && (ftl->journal->topo.lun == topo->lun));
 
     ASSERT((ftl->cp_handle->topo.ch == topo->ch) && (ftl->cp_handle->topo.ce == topo->ce) && (ftl->cp_handle->topo.lun == topo->lun) && (ftl->mig_handle->topo.ch == topo->ch) && (ftl->mig_handle->topo.ce == topo->ce) && (ftl->mig_handle->topo.lun == topo->lun) && (ftl->read_recovery_handle.topo.ch == topo->ch) && (ftl->read_recovery_handle.topo.ce == topo->ce) && (ftl->read_recovery_handle.topo.lun == topo->lun));
+
+    // 同一后端的各模块 handle 必须共享同一个紧凑 die 坐标（C9：第二套坐标即缺陷）。
+    ASSERT((ftl->alloc->die == die) && (ftl->metadata_dir->die == die) && (ftl->journal->die == die) && (ftl->cp_handle->die == die) && (ftl->mig_handle->die == die) && (ftl->read_recovery_handle.die == die) && (ftl->wbuf->die == die));
 }
 
 /**
@@ -234,25 +237,25 @@ static SSD_CODE_FAST void contract_check_module_contexts(const ftl_ctx_s *ftl)
 {
     const md_dir_cache_s *md = ftl->metadata_dir;
 
-    ASSERT((md->alloc == &ftl->alloc) && (md->total_writes == &ftl->stats.total_writes));
+    ASSERT((md->alloc == ftl->alloc) && (md->total_writes == &ftl->dev->stats.total_writes));
 
-    ASSERT(ftl->journal->alloc == &ftl->alloc);
+    ASSERT(ftl->journal->alloc == ftl->alloc);
 
     const cp_handle_s *cp = ftl->cp_handle;
 
-    ASSERT((cp->sched == &ftl->sched) && (cp->cache == ftl->cache) && (cp->journal == ftl->journal) && (cp->metadata_dir == ftl->metadata_dir) && (cp->alloc == &ftl->alloc));
+    ASSERT((cp->sched == ftl->sched) && (cp->cache == ftl->cache) && (cp->journal == ftl->journal) && (cp->metadata_dir == ftl->metadata_dir) && (cp->alloc == ftl->alloc));
 
     const mig_handle_s *mg = ftl->mig_handle;
 
-    ASSERT((mg->alloc == &ftl->alloc) && (mg->journal == ftl->journal) && (mg->cache == ftl->cache) && (mg->total_writes == &ftl->stats.total_writes));
+    ASSERT((mg->alloc == ftl->alloc) && (mg->journal == ftl->journal) && (mg->cache == ftl->cache) && (mg->total_writes == &ftl->dev->stats.total_writes));
 
     const rr_handle_s *rr = &ftl->read_recovery_handle;
 
-    ASSERT((rr->cache == ftl->cache) && (rr->alloc == &ftl->alloc) && (rr->page_scratch == ftl->rr_page_scratch) && (rr->pending == &ftl->pending));
+    ASSERT((rr->cache == ftl->cache) && (rr->alloc == ftl->alloc) && (rr->page_scratch == ftl->rr_page_scratch) && (rr->pending == ftl->dev->pending));
 
     const wb_handle_s *wb = ftl->wbuf;
 
-    ASSERT((wb->alloc == &ftl->alloc) && (wb->pending == &ftl->pending) && (wb->migrate == ftl->mig_handle));
+    ASSERT((wb->alloc == ftl->alloc) && (wb->pending == ftl->dev->pending) && (wb->migrate == ftl->mig_handle));
 }
 
 /**
@@ -263,7 +266,7 @@ static SSD_CODE_FAST void contract_check_module_contexts(const ftl_ctx_s *ftl)
 static SSD_CODE_FAST void contract_check_identity(const ftl_ctx_s *ftl)
 {
     const ftl_topo_s topo = ftl->topo;
-    const BYTE       die  = topo_2_die(topo);
+    const BYTE       die  = ftl->die;
 
     ASSERT(ftl->cache->owner_of_region != NULL);
     ASSERT(ftl_op_route_get(topo.ch, topo.ce, topo.lun) == ftl);
@@ -273,11 +276,10 @@ static SSD_CODE_FAST void contract_check_identity(const ftl_ctx_s *ftl)
     {
         const DWORD        global = l2p_local_to_global_region(local, die);
         const l2p_owner_s *owner  = ftl->cache->owner_of_region(ftl->cache->owner_ctx, global);
-        const QWORD        lba    = (QWORD)global * L2P_ENTRIES_PER_REGION;
 
-        ASSERT((owner != NULL) && (owner->die == die) && (owner->metadata_dir == ftl->metadata_dir) && (owner->alloc == &ftl->alloc) && (owner->topo.ch == ftl->cache->ch) && (owner->topo.ce == ftl->cache->ce) && (owner->topo.lun == ftl->topo.lun) && (owner->sched == &ftl->sched) && (topo_2_die(owner->topo) == die));
+        ASSERT((owner != NULL) && (owner->die == die) && (owner->metadata_dir == ftl->metadata_dir) && (owner->alloc == ftl->alloc) && (owner->topo.ch == ftl->cache->ch) && (owner->topo.ce == ftl->cache->ce) && (owner->topo.lun == ftl->topo.lun) && (owner->sched == ftl->sched));
 
-        ASSERT((ftl_op_route_get_region(global) == ftl) && (lba_2_ch(lba) == ftl->cache->ch) && (lba_2_ce(lba) == ftl->cache->ce));
+        ASSERT(ftl_op_route_get_region(global) == ftl);
     }
 }
 
@@ -413,25 +415,25 @@ BOOL ftl_debug_dump(const char *module)
 
     for (BYTE die = 0U; die < DIE_MAX; die++)
     {
-        const ftl_ctx_s *f = ftl_instance_get(die);
+        const ftl_ctx_s *f = ftl_ctx_get(die);
 
         if ((f->cache == NULL) || (f->journal == NULL) || (f->metadata_dir == NULL))
         {
             continue;
         }
 
-        LOGI_IF(flt.all || flt.alloc, LOG_TAG_FTL "DBG d=%hhu alloc free=%hu bad=%hu closed=%hu op=%hu/%hu spare=%hu/%hu hot=%d/%hhu/%hhu cold=%d/%hhu\r\n", die, f->alloc.free_count, f->alloc.bad_count, f->alloc.closed_sb_count, alc_op_get_count(&f->alloc, 0U), alc_op_get_count(&f->alloc, 1U), alc_spare_get_count(&f->alloc, 0U), alc_spare_get_count(&f->alloc, 1U), f->alloc.hot_sb.is_open, f->alloc.hot_sb.next_page, f->alloc.hot_sb.page0_programmed, f->alloc.cold_sb.is_open, f->alloc.cold_sb.next_page);
+        LOGI_IF(flt.all || flt.alloc, LOG_TAG_FTL "DBG d=%hhu alloc free=%hu bad=%hu closed=%hu op=%hu/%hu spare=%hu/%hu hot=%d/%hhu/%hhu cold=%d/%hhu\r\n", die, f->alloc->free_count, f->alloc->bad_count, f->alloc->closed_sb_count, alc_op_get_count(f->alloc, 0U), alc_op_get_count(f->alloc, 1U), alc_spare_get_count(f->alloc, 0U), alc_spare_get_count(f->alloc, 1U), f->alloc->hot_sb.is_open, f->alloc->hot_sb.next_page, f->alloc->hot_sb.page0_programmed, f->alloc->cold_sb.is_open, f->alloc->cold_sb.next_page);
         if (flt.all || flt.pend)
         {
             LOGI(LOG_TAG_FTL "DBG d=%hhu pend slot=%hu group=%hu req=%hu\r\n",
                  die,
-                 pend_slot_count(&f->pending),
-                 pend_group_count(&f->pending),
+                 pend_slot_count(f->dev->pending),
+                 pend_group_count(f->dev->pending),
                  ftl_op_req_count());
 
             for (BYTE gi = 0U; gi < FTL_GROUP_MAX; gi++)
             {
-                const pend_group_s *g = &f->pending.groups[gi];
+                const pend_group_s *g = &f->dev->pending->groups[gi];
 
                 if (g->used == false)
                 {
@@ -453,19 +455,19 @@ BOOL ftl_debug_dump(const char *module)
         {
             LOGI(LOG_TAG_FTL "DBG d=%hhu seq kind=%d act=%d drain=%d own=%hu next=%lu wr=%hhu/%hhu head=%hhu close=%d/%d\r\n",
                  die,
-                 f->cache_stream.seq.kind,
-                 f->cache_stream.seq.active,
-                 f->cache_stream.seq.draining,
-                 f->cache_stream.seq.owner_gi,
-                 f->cache_stream.seq.next_lba,
-                 f->cache_stream.seq.write.count,
-                 f->cache_stream.seq.write_inflight,
-                 f->cache_stream.seq.write.head,
-                 f->cache_stream.seq.close_requested,
-                 f->cache_stream.seq.closing);
-            if (f->cache_stream.seq.write.count > 0U)
+                 f->dev->cache_stream.seq.kind,
+                 f->dev->cache_stream.seq.active,
+                 f->dev->cache_stream.seq.draining,
+                 f->dev->cache_stream.seq.owner_gi,
+                 f->dev->cache_stream.seq.next_lba,
+                 f->dev->cache_stream.seq.write.count,
+                 f->dev->cache_stream.seq.write_inflight,
+                 f->dev->cache_stream.seq.write.head,
+                 f->dev->cache_stream.seq.close_requested,
+                 f->dev->cache_stream.seq.closing);
+            if (f->dev->cache_stream.seq.write.count > 0U)
             {
-                const ftl_cache_page_s *hp = &f->cache_stream.seq.write.page[f->cache_stream.seq.write.head];
+                const ftl_cache_page_s *hp = &f->dev->cache_stream.seq.write.page[f->dev->cache_stream.seq.write.head];
                 LOGI(LOG_TAG_FTL "DBG d=%hhu seq head lba=%lu st=%hhu proven=%d cw=0x%02hhx\r\n",
                      die,
                      hp->lba,
@@ -474,17 +476,52 @@ BOOL ftl_debug_dump(const char *module)
                      hp->cw_bitmap);
             }
         }
-        LOGI_IF(flt.all || flt.cache, LOG_TAG_FTL "DBG d=%hhu cache load=%hhu flush=%hhu cmt=%lu flags def=%d bg=%d l2p=%d md=%d\r\n", die, f->cache->inflight.load, f->cache->inflight.flush, f->cache->stats.cmt_dirty, f->flags.deferred_error, f->flags.bg_suspend, f->flags.l2p_defer, f->flags.md_load_failed);
+        LOGI_IF(flt.all || flt.cache, LOG_TAG_FTL "DBG d=%hhu cache load=%hhu flush=%hhu cmt=%lu cmt_owner=%lu persisted=%lu flags def=%d bg=%d l2p=%d md=%d\r\n", die, f->cache->inflight.load, f->cache->inflight.flush, f->cache->stats.cmt_dirty, (die < FTL_DIE_MAX) ? f->cache->cmt_dirty_owner[die] : 0U, jrn_persisted_seq(f->journal), f->dev->flags.deferred_error, f->dev->flags.bg_suspend, f->dev->flags.l2p_defer, f->dev->flags.md_load_failed);
+        LOGI_IF(flt.all || flt.cache, LOG_TAG_FTL "DBG d=%hhu cache defer inflight=%lu resource=%lu md_slot=%lu build=%lu submit=%lu cmt_wb=%lu\r\n", die, f->cache->stats.flush_defer_inflight, f->cache->stats.flush_defer_resource, f->cache->stats.flush_defer_md_slot, f->cache->stats.flush_defer_build, f->cache->stats.flush_defer_submit, f->cache->stats.cmt_wb_defer);
+
+        if (flt.all || flt.cache)
+        {
+            for (WORD i = 0U; i < L2P_CACHE_SIZE; i++)
+            {
+                const l2p_cache_line_s *line = &f->cache->lines[i];
+                const l2p_tag_s        *tag  = &f->cache->tags[i];
+
+                if (tag->state == L2P_CACHE_INVALID)
+                {
+                    continue;
+                }
+
+                LOGI(LOG_TAG_FTL "DBG d=%hhu line=%hu region=%lu st=%d dseq=%lu acc=%hhu\r\n", die, i, tag->region_id, (int)tag->state, line->dirty_seq, tag->access_count);
+            }
+        }
         LOGI_IF(flt.all || flt.jrn, LOG_TAG_FTL "DBG d=%hhu jrn seq=%lu water=%hhu idle=%d pend=%d emerg=%d\r\n", die, jrn_sequence_get(f->journal), jrn_watermark_get(f->journal), jrn_is_idle(f->journal), jrn_has_pending_entries(f->journal), jrn_is_emergency(f->journal));
         LOGI_IF(flt.all || flt.cp, LOG_TAG_FTL "DBG d=%hhu cp act=%d/%d ph=%d\r\n", die, f->cp_handle->active, f->cp_handle->waiting, f->cp_handle->phase);
-        LOGI_IF(flt.all || flt.mig, LOG_TAG_FTL "DBG d=%hhu mig act=%d/%d ph=%d\r\n", die, f->mig_handle->job.active, f->mig_handle->job.waiting, f->mig_handle->job.phase);
-        LOGI_IF(flt.all || flt.md, LOG_TAG_FTL "DBG d=%hhu md idle=%d ph=%d\r\n", die, md_handle_is_idle(f->metadata_dir), f->metadata_dir->handle.phase);
-        LOGI_IF(flt.all || flt.wb, LOG_TAG_FTL "DBG d=%hhu wb open=%d base=%lu occ=0x%02hhX own=0x%08lX err=%d\r\n", die, f->wbuf->open, f->wbuf->base, f->wbuf->occupied, f->wbuf->owners, (int)f->wbuf->error);
+        LOGI_IF(flt.all || flt.mig, LOG_TAG_FTL "DBG d=%hhu mig act=%d/%d ph=%d paused=%d inflight=%hu urgent=%d lvl=%d wr=%lu wlw=%lu rf=%hhu\r\n", die, f->mig_handle->job.active, f->mig_handle->job.waiting, f->mig_handle->job.phase, f->mig_handle->state.failure.paused, f->mig_handle->state.inflight, f->mig_handle->state.urgent_gc, f->mig_handle->state.level, f->dev->stats.total_writes, f->mig_handle->state.wl_last_writes, f->mig_handle->state.failure.read_fail_streak);
+        WORD log_live = 0U;
 
-        if ((flt.all || flt.sched) && (f->sched.items != NULL))
+        for (BYTE p = 0U; p < PLANE_NUM; p++)
         {
-            ftl_sched_debug_dump(f, die);
+            for (WORD block = L2P_LOG_BLOCK0; block < L2P_LOG_AREA_END; block++)
+            {
+                if (f->metadata_dir->l2p_live[ftl_gblock(p, block)] != 0U)
+                {
+                    log_live++;
+                }
+            }
         }
+        LOGI_IF(flt.all || flt.md, LOG_TAG_FTL "DBG d=%hhu md idle=%d ph=%d free=%hu reclaim=%hu cw=%d done=%lu lv=%hu borrow=%hu\r\n", die, md_handle_is_idle(f->metadata_dir), f->metadata_dir->handle.phase, md_log_area_free_count(f->alloc), f->metadata_dir->reclaim.count, f->metadata_dir->handle.compact_wanted, f->metadata_dir->handle.reclaimed_count, log_live, f->metadata_dir->log_borrow_count);
+
+        for (BYTE p = 0U; p < PLANE_NUM; p++)
+        {
+            LOGI_IF(flt.all || flt.md, LOG_TAG_FTL "DBG d=%hhu md p=%hhu cur=%d page=%hu blk=%hu\r\n", die, p, f->metadata_dir->cur.valid[p], (WORD)f->metadata_dir->cur.page[p], f->metadata_dir->cur.block[p]);
+        }
+        LOGI_IF(flt.all || flt.wb, LOG_TAG_FTL "DBG d=%hhu wb open=%d base=%lu occ=0x%02hhX own=0x%08lX err=%d\r\n", die, f->wbuf->open, f->wbuf->base, f->wbuf->occupied, f->wbuf->owners, (int)f->wbuf->error);
+    }
+
+    // scheduler 是设备一份：只打印一次，不随 die 重复。
+    if ((flt.all || flt.sched) && (ftl_sched_get()->items != NULL))
+    {
+        ftl_sched_debug_dump(ftl_ctx_get(0), 0U);
     }
     return true;
 }
@@ -502,7 +539,7 @@ void ftl_stats_register_modules(ftl_ctx_s *ftl)
 {
 #if SSD_STATS_ENABLE
     {
-        const BYTE inst = topo_2_die(ftl->topo);
+        const BYTE inst = ftl->die;
 
         // 拓扑不在扫描表里（异常/测试合成拓扑）：本实例的组不注册，记日志后继续运行。
         if (inst == FTL_DIE_INVALID)
@@ -512,10 +549,10 @@ void ftl_stats_register_modules(ftl_ctx_s *ftl)
         else
         {
             mig_stats_register(ftl->mig_handle, inst);
-            stats_register("ftl.stats", inst, &ftl->stats, s_stats_ftl_names, STATS_ENTRY_COUNT(s_stats_ftl_names));
-            stats_register_hist("ftl.stats", inst, &ftl->stats, s_stats_ftl_hist_names, STATS_ENTRY_COUNT(s_stats_ftl_hist_names));
-            stats_register("ftl.alloc", inst, &ftl->alloc, s_stats_alloc_names, STATS_ENTRY_COUNT(s_stats_alloc_names));
-            stats_register("ftl.stream", inst, &ftl->cache_stream, s_stats_stream_names, STATS_ENTRY_COUNT(s_stats_stream_names));
+            stats_register("ftl.stats", inst, &ftl->dev->stats, s_stats_ftl_names, STATS_ENTRY_COUNT(s_stats_ftl_names));
+            stats_register_hist("ftl.stats", inst, &ftl->dev->stats, s_stats_ftl_hist_names, STATS_ENTRY_COUNT(s_stats_ftl_hist_names));
+            stats_register("ftl.alloc", inst, ftl->alloc, s_stats_alloc_names, STATS_ENTRY_COUNT(s_stats_alloc_names));
+            stats_register("ftl.stream", inst, &ftl->dev->cache_stream, s_stats_stream_names, STATS_ENTRY_COUNT(s_stats_stream_names));
             stats_register("ftl.jrn", inst, &ftl->journal->handle.state, s_stats_jrn_names, STATS_ENTRY_COUNT(s_stats_jrn_names));
             stats_register("ftl.gc.state", inst, &ftl->mig_handle->state, s_stats_gc_state_names, STATS_ENTRY_COUNT(s_stats_gc_state_names));
             stats_register("ftl.rr", inst, &ftl->read_recovery_handle, s_stats_rr_names, STATS_ENTRY_COUNT(s_stats_rr_names));
@@ -526,22 +563,7 @@ void ftl_stats_register_modules(ftl_ctx_s *ftl)
 #endif
 }
 
-/**
- * @brief 注册 scheduler stats（必须在 ftl_sched_init 之后调用）。
- *
- * @param ftl 实例
- */
-void ftl_stats_register_sched(ftl_ctx_s *ftl)
-{
-#if SSD_STATS_ENABLE
-    if (topo_2_die(ftl->topo) != FTL_DIE_INVALID)
-    {
-        ftl_sched_stats_register(&ftl->sched, topo_2_die(ftl->topo));
-    }
-#else
-    SSD_DISCARD(ftl);
-#endif
-}
+/* scheduler stats 是设备一份，由 ftl_global_init 在 ftl_sched_init 之后直接注册。 */
 
 /* ── assert ── */
 

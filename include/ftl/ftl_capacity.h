@@ -71,8 +71,9 @@
  *   （BBT + sparing 的主流形态，见 metadata.h）。 */
 #define FTL_HOST_DATA_BLOCKS_PER_INSTANCE (FTL_BLOCK_TOTAL - ((FTL_METADATA_AREA_END + FTL_OP_BLOCKS_PER_PLANE + FTL_SPARE_POOL_PER_PLANE) * PLANE_NUM))
 
-/* 运行时 L2P 映射空间上限（不扣除实际坏块）。 */
-#define FTL_LBA_MAX ((QWORD)FTL_HOST_DATA_BLOCKS_PER_INSTANCE * PAGES_PER_BLOCK * CW_NUM * DIE_MAX)
+/* 运行时 L2P 映射空间上限（不扣除实际坏块）。
+ * host LBA 是 DWORD（32 位地址字）；静态上限由下方断言证明装得下。 */
+#define FTL_LBA_MAX ((DWORD)((QWORD)FTL_HOST_DATA_BLOCKS_PER_INSTANCE * PAGES_PER_BLOCK * CW_NUM * DIE_MAX))
 
 /* 静态上限版本（仅编译期断言）。
  *
@@ -80,7 +81,10 @@
  * （每 (ch,ce,lun) 是独立 FTL 实例；单 die 时 3392×256 = 868,352 = 424 MiB）。
  * ⚠ 这是 **L2P 映射空间上限**，不是主机最终可见容量：开机按实际坏块扣减后，
  *   对外一律以 `ssd_ctl_s.host_lba_max` 为准。 */
-#define FTL_LBA_MAX_AT_MAX ((QWORD)FTL_HOST_DATA_BLOCKS_PER_INSTANCE * PAGES_PER_BLOCK * CW_NUM * FTL_DIE_MAX)
+#define FTL_LBA_MAX_AT_MAX_QWORD ((QWORD)FTL_HOST_DATA_BLOCKS_PER_INSTANCE * PAGES_PER_BLOCK * CW_NUM * FTL_DIE_MAX)
+#define FTL_LBA_MAX_AT_MAX       ((DWORD)FTL_LBA_MAX_AT_MAX_QWORD)
+
+_Static_assert(FTL_LBA_MAX_AT_MAX_QWORD <= (QWORD)UINT32_MAX, "LBA 超出 DWORD 位宽：需先改地址模型");
 
 /* 主机可见容量（字节，编译期上界）。 */
 #define FTL_HOST_CAPACITY_BYTES ((QWORD)FTL_LBA_MAX * FTL_IU_BYTES)

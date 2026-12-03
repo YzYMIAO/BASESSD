@@ -82,9 +82,7 @@ static DWORD neg_l2p_read_wait(DWORD lba)
         }
         munit_assert_int(st, ==, FTL_AGAIN);
 
-        timer_scheduler_poll();
-        ftl_service_pump();
-        ftl_service(ftl);
+        ftl_ut_pump();
         munit_assert_uint32(platform_now_ms() - t0, <, FTL_UT_IO_TIMEOUT_MS);
     }
 }
@@ -238,24 +236,13 @@ static DWORD neg_wait_cp_idle(ftl_ctx_s *ftl, DWORD max_steps)
 
     while ((ftl->cp_handle->active == true) && (steps < max_steps))
     {
-        timer_scheduler_poll();
-        ftl_service_pump();
-
-        /* 不依赖后台调度器是否被 bg_suspend 挡住：显式推进在飞 CP。 */
-        if (ftl->cp_handle->active == true)
-        {
-            const cp_trigger_s advance = ftl_cp_trigger_build(ftl, CP_REASON_ADVANCE, 0);
-
-            cp_handle(ftl->cp_handle, &advance);
-        }
-
-        // cp_handle 只登记 L2P flush item；必须让 scheduler dispatch 执行它。
+        // CP 推进（ADVANCE）、设备级 L2P flush item 与 epoch 提交都是调度器任务；
         // 调用者可能带着 bg_suspend=1 进来（quiesce 后未恢复），临时放开再恢复。
-        const BOOL suspend0 = ftl->flags.bg_suspend;
+        const BOOL suspend0 = ftl->dev->flags.bg_suspend;
 
-        ftl->flags.bg_suspend = false;
-        ftl_service(ftl);
-        ftl->flags.bg_suspend = suspend0;
+        ftl->dev->flags.bg_suspend = false;
+        ftl_ut_pump();
+        ftl->dev->flags.bg_suspend = suspend0;
         steps++;
     }
     return steps;
@@ -295,7 +282,7 @@ static BOOL neg_cp_force(ftl_ctx_s *ftl, DWORD max_steps, DWORD *out_steps)
 static void neg_restore_knobs(ftl_ctx_s *ftl)
 {
     l2p_cmt_set_enabled(ftl->cache, true);
-    ftl->flags.bg_suspend = false;
+    ftl->dev->flags.bg_suspend = false;
 
     ftl->mig_handle->state.failure.paused           = false;
     ftl->mig_handle->state.failure.read_fail_streak = 0U;
@@ -319,28 +306,26 @@ static void neg_restore_knobs(ftl_ctx_s *ftl)
  */
 static void neg_journal_flush_only(ftl_ctx_s *ftl)
 {
-    const BOOL suspend0 = ftl->flags.bg_suspend;
+    const BOOL suspend0 = ftl->dev->flags.bg_suspend;
 
     /* 禁止后台 CP 在这段窗口里把 journal 覆盖进 CP 水位。 */
-    ftl->flags.bg_suspend = true;
+    ftl->dev->flags.bg_suspend = true;
 
     for (DWORD i = 0U; i < 200000U; i++)
     {
         jrn_trigger_e trigger = JRN_TRIGGER_FLUSH;
 
         jrn_handle(ftl->journal, &trigger);
-        timer_scheduler_poll();
-        ftl_service_pump();
-        ftl_service(ftl);
+        ftl_ut_pump();
 
         if ((jrn_is_idle(ftl->journal) != false) && (jrn_has_pending_entries(ftl->journal) == false))
         {
-            ftl->flags.bg_suspend = suspend0;
+            ftl->dev->flags.bg_suspend = suspend0;
             return;
         }
     }
 
-    ftl->flags.bg_suspend = suspend0;
+    ftl->dev->flags.bg_suspend = suspend0;
     munit_assert_true(false);
 }
 
@@ -381,7 +366,7 @@ static void neg_drain_to_clean(ftl_ctx_s *ftl)
     }
 
     ftl_ut_quiesce(ftl);
-    ftl->flags.bg_suspend = false; /* quiesce 置 1；用例之间必须放开后台 */
+    ftl->dev->flags.bg_suspend = false; /* quiesce 置 1；用例之间必须放开后台 */
 }
 
 /* 造一个**有有效数据**的 Closed SB 作为 GC victim：按不同 8-LBA 窗口顺序写满 64 页
@@ -431,9 +416,7 @@ static BOOL neg_run_gc(ftl_ctx_s *ftl, DWORD max_steps)
 
     for (DWORD i = 0U; i < max_steps; i++)
     {
-        timer_scheduler_poll();
-        ftl_service_pump();
-        ftl_service(ftl);
+        ftl_ut_pump();
 
         if (ftl->mig_handle->job.aborted == true)
         {
@@ -493,9 +476,9 @@ static const super_block_s *neg_gc_force_victim_for_lba(ftl_ctx_s *ftl, DWORD lb
 
     const WORD g = ftl_pba_gblock(pba);
 
-    for (WORD i = ftl->alloc.closed_sb_count; i > 0U; i--)
+    for (WORD i = ftl->alloc->closed_sb_count; i > 0U; i--)
     {
-        const super_block_s *e = &ftl->alloc.closed_sb_list[i - 1U];
+        const super_block_s *e = &ftl->alloc->closed_sb_list[i - 1U];
 
         for (BYTE p = 0U; p < PLANE_NUM; p++)
         {
@@ -518,13 +501,13 @@ static const super_block_s *neg_gc_pick_victim(ftl_ctx_s *ftl, BOOL need_full)
     munit_assert_false(ftl->mig_handle->job.active);
     munit_assert_false(jrn_has_write_failure(ftl->journal));
     munit_assert_uint16(ftl->mig_handle->state.inflight, ==, 0U);
-    munit_assert_uint16(ftl->alloc.free_count, >, FREE_POOL_EMERGENCY); /* urgent 走 GC_BENEFIT_OFF */
+    munit_assert_uint16(ftl->alloc->free_count, >, FREE_POOL_EMERGENCY); /* urgent 走 GC_BENEFIT_OFF */
 
     /* 直接选一个形状合格的 Closed 条目并**强制**给下一次 gc_select_victim：
      * 不依赖成本排序/共享介质上已有多少旧候选（单跑与全量同一结果）。 */
-    for (WORD i = ftl->alloc.closed_sb_count; i > 0U; i--)
+    for (WORD i = ftl->alloc->closed_sb_count; i > 0U; i--)
     {
-        const super_block_s *e = &ftl->alloc.closed_sb_list[i - 1U];
+        const super_block_s *e = &ftl->alloc->closed_sb_list[i - 1U];
         alc_super_stats_s    vst;
         BOOL                 any_bad = false;
 
@@ -535,7 +518,7 @@ static const super_block_s *neg_gc_pick_victim(ftl_ctx_s *ftl, BOOL need_full)
 
         for (BYTE p = 0U; p < PLANE_NUM; p++)
         {
-            if ((super_block_has_plane(e, p) != false) && (ftl_block_is_bad(&ftl->alloc.blocks[ftl_gblock(p, e->plane_blocks[p])]) != false))
+            if ((super_block_has_plane(e, p) != false) && (ftl_block_is_bad(&ftl->alloc->blocks[ftl_gblock(p, e->plane_blocks[p])]) != false))
             {
                 any_bad = true;
             }
@@ -545,7 +528,7 @@ static const super_block_s *neg_gc_pick_victim(ftl_ctx_s *ftl, BOOL need_full)
             continue;
         }
 
-        alc_super_get_stats(&ftl->alloc, e, &vst);
+        alc_super_get_stats(ftl->alloc, e, &vst);
 
         if (vst.valid_cw == 0U)
         {
@@ -785,7 +768,7 @@ static MunitResult test_data_write_fail_bounded(const MunitParameter params[], v
 
     ftl_ut_trace_begin();
 
-    const WORD free0 = ftl->alloc.free_count;
+    const WORD free0 = ftl->alloc->free_count;
 
     neg_fill(lba, NEG_LBAS, s_neg_buf);
 
@@ -800,7 +783,7 @@ static MunitResult test_data_write_fail_bounded(const MunitParameter params[], v
 
     /* 页对必须每次重试都归还（`alc_super_open_rewind_pair`）：5 s 的重试窗口只允许
      * 最多 2 次正常的块边界切换；按重试次数流失会让差值达到数百（WB-01）。 */
-    munit_assert_uint16((WORD)(free0 - ftl->alloc.free_count), <=, 2U);
+    munit_assert_uint16((WORD)(free0 - ftl->alloc->free_count), <=, 2U);
 
     munit_assert_uint32(fi_hits(FI_MIG_WRITE_FAIL) - hits0, >, 0U);
 
@@ -946,13 +929,11 @@ static MunitResult test_seq_gate_starve(const MunitParameter params[], void *dat
 
     fi_arm(FI_SEQ_GATE_STARVE, NEG_STUCK);
 
-    munit_assert_int(ftl_submit_write(ftl, &req), ==, FTL_OK);
+    munit_assert_int(ftl_submit_write(&req), ==, FTL_OK);
 
     for (DWORD i = 0U; i < 2000U; i++)
     {
-        timer_scheduler_poll();
-        ftl_service_pump();
-        ftl_service(ftl);
+        ftl_ut_pump();
     }
 
     munit_assert_uint8(s_done, ==, 0U);
@@ -963,9 +944,7 @@ static MunitResult test_seq_gate_starve(const MunitParameter params[], void *dat
 
     for (DWORD i = 0U; (i < 200000U) && (s_done == 0U); i++)
     {
-        timer_scheduler_poll();
-        ftl_service_pump();
-        ftl_service(ftl);
+        ftl_ut_pump();
     }
 
     munit_assert_uint8(s_done, !=, 0U);
@@ -1112,7 +1091,7 @@ static MunitResult test_cp_dir_ckpt_abort(const MunitParameter params[], void *d
      * fail_phase 仍是 PREP 而不是 CP_IDLE。
      * quiesce 会保留 bg_suspend=1；恢复 CP 需要后台 CP 任务推进，故手动放开。 */
     ftl_ut_quiesce(ftl);
-    ftl->flags.bg_suspend = false;
+    ftl->dev->flags.bg_suspend = false;
 
     /* 恢复 CP 必须完整收尾（新 job 起点清零 fail_phase）。 */
     DWORD steps = 0U;
@@ -1149,7 +1128,7 @@ static MunitResult test_bbt_write_fail(const MunitParameter params[], void *data
     SSD_DISCARD(data);
 
     ftl_ctx_s *ftl   = ftl_ut_live();
-    alc_s     *alloc = &ftl->alloc;
+    alc_s     *alloc = ftl->alloc;
 
     ftl_ut_trace_begin();
 
@@ -1258,7 +1237,7 @@ static MunitResult test_gc_write_fail_bounded(const MunitParameter params[], voi
     neg_make_closed_victim(lba);
     neg_gc_pick_victim(ftl, false);
 
-    const WORD bad0 = ftl->alloc.bad_count;
+    const WORD bad0 = ftl->alloc->bad_count;
 
     const DWORD hits0 = fi_hits(FI_MIG_WRITE_FAIL);
 
@@ -1268,12 +1247,12 @@ static MunitResult test_gc_write_fail_bounded(const MunitParameter params[], voi
 
     const DWORD hits = fi_hits(FI_MIG_WRITE_FAIL) - hits0;
 
-    ftl_ut_trace_detail("gc write fail: aborted=%d hits=%lu bad=%hu->%hu", ftl->mig_handle->job.aborted, hits, bad0, ftl->alloc.bad_count);
+    ftl_ut_trace_detail("gc write fail: aborted=%d hits=%lu bad=%hu->%hu", ftl->mig_handle->job.aborted, hits, bad0, ftl->alloc->bad_count);
 
     munit_assert_uint32(hits, >, 0U);
     munit_assert_true(ftl->mig_handle->job.aborted);
     /* 目的页写失败是资源/写失败，不是介质坏 ⇒ 不得把源块标 BAD。 */
-    munit_assert_uint16(ftl->alloc.bad_count, ==, bad0);
+    munit_assert_uint16(ftl->alloc->bad_count, ==, bad0);
 
     fi_reset();
 
@@ -1308,7 +1287,7 @@ static MunitResult test_gc_erase_fail_bounded(const MunitParameter params[], voi
     ftl_ut_trace_begin();
     neg_make_closed_victim(lba);
 
-    const WORD bad0 = ftl->alloc.bad_count;
+    const WORD bad0 = ftl->alloc->bad_count;
 
     const DWORD hits0 = fi_hits(FI_MIG_ERASE_FAIL);
 
@@ -1318,11 +1297,11 @@ static MunitResult test_gc_erase_fail_bounded(const MunitParameter params[], voi
 
     const DWORD hits = fi_hits(FI_MIG_ERASE_FAIL) - hits0;
 
-    ftl_ut_trace_detail("gc erase fail: aborted=%d hits=%lu bad=%hu->%hu", ftl->mig_handle->job.aborted, hits, bad0, ftl->alloc.bad_count);
+    ftl_ut_trace_detail("gc erase fail: aborted=%d hits=%lu bad=%hu->%hu", ftl->mig_handle->job.aborted, hits, bad0, ftl->alloc->bad_count);
 
     munit_assert_uint32(hits, >, 0U);
     munit_assert_true(ftl->mig_handle->job.aborted);
-    munit_assert_uint16(ftl->alloc.bad_count, ==, bad0);
+    munit_assert_uint16(ftl->alloc->bad_count, ==, bad0);
 
     fi_reset();
 
@@ -1434,7 +1413,7 @@ static MunitResult test_gc_read_unc_marks_bad(const MunitParameter params[], voi
 
     ftl_ctx_s  *ftl  = ftl_ut_live();
     const DWORD lba  = neg_lba(3584U);
-    const WORD  bad0 = ftl->alloc.bad_count;
+    const WORD  bad0 = ftl->alloc->bad_count;
 
     ftl_ut_trace_begin();
     neg_make_closed_victim(lba);
@@ -1475,12 +1454,12 @@ static MunitResult test_gc_read_unc_marks_bad(const MunitParameter params[], voi
 
     const DWORD hits = fi_hits(FI_FC_STATUS_DATA) - hits0;
 
-    ftl_ut_trace_detail("gc unc: hits=%lu bad=%hu->%hu", hits, bad0, ftl->alloc.bad_count);
+    ftl_ut_trace_detail("gc unc: hits=%lu bad=%hu->%hu", hits, bad0, ftl->alloc->bad_count);
 
     munit_assert_uint32(hits, >, 0U);
-    munit_assert_uint16(ftl->alloc.bad_count, ==, (bad0 + 1U));
+    munit_assert_uint16(ftl->alloc->bad_count, ==, (bad0 + 1U));
 
-    munit_assert_true(ftl_block_is_bad(&ftl->alloc.blocks[gsrc_first]));
+    munit_assert_true(ftl_block_is_bad(&ftl->alloc->blocks[gsrc_first]));
 
     fi_reset();
 
@@ -1509,7 +1488,7 @@ static MunitResult test_gc_batch_program_fail(const MunitParameter params[], voi
     SSD_DISCARD(data);
 
     ftl_ctx_s  *ftl  = ftl_ut_live();
-    alc_s      *a    = &ftl->alloc;
+    alc_s      *a    = ftl->alloc;
     const DWORD lba  = neg_lba(4608U);
     const WORD  bad0 = a->bad_count;
 
@@ -1763,9 +1742,7 @@ static MunitResult test_l2p_idle_drain(const MunitParameter params[], void *data
 
     while ((ftl->cache->stats.cmt_dirty != 0U) && ((platform_now_ms() - t0) < 2000U))
     {
-        timer_scheduler_poll();
-        ftl_service_pump();
-        ftl_service(ftl);
+        ftl_ut_pump();
     }
 
     ftl_ut_trace_detail("l2p idle: dirty=%lu elapsed=%lums", ftl->cache->stats.cmt_dirty, platform_now_ms() - t0);
@@ -1870,9 +1847,9 @@ static MunitResult test_boot_corrupt_cp_restore(const MunitParameter params[], v
     ftl_ut_reboot_from_media();
 
     /* BOOT-02：full rebuild 后不得出现「同一块既是 Free 池成员又是 Closed 条目」。 */
-    for (WORD si = 0U; si < ftl->alloc.closed_sb_count; si++)
+    for (WORD si = 0U; si < ftl->alloc->closed_sb_count; si++)
     {
-        const super_block_s *sb = &ftl->alloc.closed_sb_list[si];
+        const super_block_s *sb = &ftl->alloc->closed_sb_list[si];
 
         for (BYTE p = 0U; p < PLANE_NUM; p++)
         {
@@ -1883,9 +1860,9 @@ static MunitResult test_boot_corrupt_cp_restore(const MunitParameter params[], v
 
             const WORD g = ftl_gblock(p, sb->plane_blocks[p]);
 
-            for (WORD fi = 0U; fi < ftl->alloc.free_count; fi++)
+            for (WORD fi = 0U; fi < ftl->alloc->free_count; fi++)
             {
-                munit_assert_uint16(ftl->alloc.free_blocks[fi], !=, g);
+                munit_assert_uint16(ftl->alloc->free_blocks[fi], !=, g);
             }
         }
     }
@@ -2120,15 +2097,15 @@ static MunitResult test_host_read_multiplane_stats(const MunitParameter params[]
 
     munit_assert_uint16(g0, !=, g1); /* 两 plane 各一个独立块 */
 
-    const WORD r0 = ftl->alloc.blocks[g0].read_count;
-    const WORD r1 = ftl->alloc.blocks[g1].read_count;
+    const WORD r0 = ftl->alloc->blocks[g0].read_count;
+    const WORD r1 = ftl->alloc->blocks[g1].read_count;
 
     memset(s_neg_buf, 0, sizeof(s_neg_buf));
     munit_assert_true(ftl_ut_host_read(lba, NEG_LBAS, s_neg_buf));
     neg_assert_tag(lba, NEG_LBAS, s_neg_buf, 1U);
 
-    munit_assert_uint16(ftl->alloc.blocks[g0].read_count, ==, r0 + 1U);
-    munit_assert_uint16(ftl->alloc.blocks[g1].read_count, ==, r1 + 1U);
+    munit_assert_uint16(ftl->alloc->blocks[g0].read_count, ==, r0 + 1U);
+    munit_assert_uint16(ftl->alloc->blocks[g1].read_count, ==, r1 + 1U);
 
     ftl_ut_trace_summary("neg: multi-plane read counts both gblocks");
     return MUNIT_OK;
@@ -2183,7 +2160,7 @@ static MunitResult test_bbt_mark_bad_idempotent(const MunitParameter params[], v
     SSD_DISCARD(data);
 
     ftl_ctx_s *ftl = ftl_ut_live();
-    alc_s     *a   = &ftl->alloc;
+    alc_s     *a   = ftl->alloc;
 
     ftl_ut_trace_begin();
 
@@ -2258,7 +2235,7 @@ static MunitResult test_gc_partial_plane_erase_abort(const MunitParameter params
 
     ftl_ctx_s  *ftl  = ftl_ut_live();
     const DWORD lba  = neg_lba(3328U);
-    const WORD  bad0 = ftl->alloc.bad_count;
+    const WORD  bad0 = ftl->alloc->bad_count;
 
     ftl_ut_trace_begin();
     neg_make_closed_victim(lba);
@@ -2278,12 +2255,12 @@ static MunitResult test_gc_partial_plane_erase_abort(const MunitParameter params
 
     munit_assert_true(neg_run_gc(ftl, 200000U));
 
-    ftl_ut_trace_detail("gc plane erase: hits=%lu erased=%hu plane=%hhu aborted=%d bad=%hu->%hu", fi_hits(FI_MIG_ERASE_FAIL) - hits0, ftl->mig_handle->job.erased, ftl->mig_handle->job.plane, (int)ftl->mig_handle->job.aborted, bad0, ftl->alloc.bad_count);
+    ftl_ut_trace_detail("gc plane erase: hits=%lu erased=%hu plane=%hhu aborted=%d bad=%hu->%hu", fi_hits(FI_MIG_ERASE_FAIL) - hits0, ftl->mig_handle->job.erased, ftl->mig_handle->job.plane, (int)ftl->mig_handle->job.aborted, bad0, ftl->alloc->bad_count);
 
     munit_assert_uint32(fi_hits(FI_MIG_ERASE_FAIL) - hits0, >, 0U);
     munit_assert_true(ftl->mig_handle->job.aborted);
     /* 擦除**提交**失败：按契约不标坏（只有完成态擦失败才 mark BAD）。 */
-    munit_assert_uint16(ftl->alloc.bad_count, ==, bad0);
+    munit_assert_uint16(ftl->alloc->bad_count, ==, bad0);
     munit_assert_uint16(ftl->mig_handle->job.erased, ==, 1U); /* 必须真的先擦成功 1 个 plane */
 
     /* 成功擦掉的 plane 已归还 Free Pool：任何 Closed 条目都不得再引用它。 */
@@ -2292,9 +2269,9 @@ static MunitResult test_gc_partial_plane_erase_abort(const MunitParameter params
         const WORD ok_block   = (ok_plane == 0U) ? p0 : p1;
         BOOL       referenced = false;
 
-        for (WORD i = 0U; i < ftl->alloc.closed_sb_count; i++)
+        for (WORD i = 0U; i < ftl->alloc->closed_sb_count; i++)
         {
-            if (ftl->alloc.closed_sb_list[i].plane_blocks[ok_plane] == ok_block)
+            if (ftl->alloc->closed_sb_list[i].plane_blocks[ok_plane] == ok_block)
             {
                 referenced = true;
             }
@@ -2320,7 +2297,7 @@ static MunitResult test_gc_systemic_read_fuse(const MunitParameter params[], voi
 
     ftl_ctx_s  *ftl  = ftl_ut_live();
     const DWORD lba  = neg_lba(3456U);
-    const WORD  bad0 = ftl->alloc.bad_count;
+    const WORD  bad0 = ftl->alloc->bad_count;
 
     ftl_ut_trace_begin();
     neg_make_closed_victim(lba);
@@ -2349,7 +2326,7 @@ static MunitResult test_gc_systemic_read_fuse(const MunitParameter params[], voi
 
     munit_assert_true(neg_run_gc(ftl, 200000U));
 
-    munit_assert_uint16(ftl->alloc.bad_count, ==, (bad0 + 1U));
+    munit_assert_uint16(ftl->alloc->bad_count, ==, (bad0 + 1U));
     munit_assert_true(ftl->mig_handle->state.failure.paused);
 
     /* 熔断后 urgent 请求不得再起 job。 */
@@ -2372,7 +2349,7 @@ static MunitResult test_bbt_kick_candidates(const MunitParameter params[], void 
     SSD_DISCARD(data);
 
     ftl_ctx_s *ftl = ftl_ut_live();
-    alc_s     *a   = &ftl->alloc;
+    alc_s     *a   = ftl->alloc;
 
     ftl_ut_trace_begin();
     neg_drain_to_clean(ftl);
@@ -2387,9 +2364,7 @@ static MunitResult test_bbt_kick_candidates(const MunitParameter params[], void 
 
     for (DWORD i = 0U; (i < 200000U) && ((a->bbt.handle.waiting != false) || (a->bbt.dirty != false)); i++)
     {
-        timer_scheduler_poll();
-        ftl_service_pump();
-        ftl_service(ftl);
+        ftl_ut_pump();
     }
 
     munit_assert_false(a->bbt.dirty);
@@ -2414,7 +2389,7 @@ static MunitResult test_journal_ring_erase_fail(const MunitParameter params[], v
 
     ftl_ctx_s *ftl = ftl_ut_live();
     l2p_jrn_s *j   = ftl->journal;
-    alc_s     *a   = &ftl->alloc;
+    alc_s     *a   = ftl->alloc;
 
     ftl_ut_trace_begin();
 
@@ -2451,7 +2426,7 @@ static MunitResult test_journal_ring_erase_fail(const MunitParameter params[], v
     munit_assert_uint8(j->handle.state.ring_full, ==, false);
     munit_assert_uint8(mask0, ==, 0U); /* 前提：本次开始前没有坏 ring 块 */
 
-    ftl->flags.bg_suspend = 1U; /* 禁止后台 BBT 把本次 dirty 写进 NAND */
+    ftl->dev->flags.bg_suspend = 1U; /* 禁止后台 BBT 把本次 dirty 写进 NAND */
 
     BYTE marked = 0U;
 
@@ -2470,9 +2445,7 @@ static MunitResult test_journal_ring_erase_fail(const MunitParameter params[], v
     for (DWORD i = 0U; (i < 5000U) && (j->handle.state.ring_full == false); i++)
     {
         jrn_handle(j, &t);
-        timer_scheduler_poll();
-        ftl_service_pump();
-        ftl_service(ftl);
+        ftl_ut_pump();
     }
 
     for (BYTE b = 0U; b < JOURNAL_BLOCK_COUNT; b++)
@@ -2520,7 +2493,7 @@ static MunitResult test_journal_ring_erase_fail(const MunitParameter params[], v
     j->handle.job.phase              = JRN_IDLE;
 
     fi_reset();
-    ftl->flags.bg_suspend = false;
+    ftl->dev->flags.bg_suspend = false;
 
     ftl_ut_reboot_from_media(); /* 清 Journal 运行态，且 NAND 上没有本次 dirty */
 
@@ -2651,7 +2624,7 @@ static MunitResult test_gc_write_complete_fail_closes_cold(const MunitParameter 
 
     ftl_ctx_s  *ftl  = ftl_ut_live();
     const DWORD lba  = neg_lba(3712U);
-    const WORD  bad0 = ftl->alloc.bad_count;
+    const WORD  bad0 = ftl->alloc->bad_count;
 
     ftl_ut_trace_begin();
     neg_make_closed_victim(lba);
@@ -2688,9 +2661,7 @@ static MunitResult test_gc_write_complete_fail_closes_cold(const MunitParameter 
 
     for (DWORD i = 0U; i < 200000U; i++)
     {
-        timer_scheduler_poll();
-        ftl_service_pump();
-        ftl_service(ftl);
+        ftl_ut_pump();
 
         if (ftl->mig_handle->job.active == true)
         {
@@ -2713,13 +2684,13 @@ static MunitResult test_gc_write_complete_fail_closes_cold(const MunitParameter 
         }
     }
 
-    ftl_ut_trace_detail("gc write complete fail: armed=%d aborted=%d migrated=%lu hits=%lu cold_open=%d bad=%hu->%hu", (int)armed, (int)aborted, ftl->mig_handle->job.migrated, fi_hits(FI_FC_STATUS) - hits0, (int)ftl->alloc.cold_sb.is_open, bad0, ftl->alloc.bad_count);
+    ftl_ut_trace_detail("gc write complete fail: armed=%d aborted=%d migrated=%lu hits=%lu cold_open=%d bad=%hu->%hu", (int)armed, (int)aborted, ftl->mig_handle->job.migrated, fi_hits(FI_FC_STATUS) - hits0, (int)ftl->alloc->cold_sb.is_open, bad0, ftl->alloc->bad_count);
 
     munit_assert_true(armed);
     munit_assert_true(aborted);
     munit_assert_uint32(fi_hits(FI_FC_STATUS) - hits0, >, 0U);
-    munit_assert_false(ftl->alloc.cold_sb.is_open);
-    munit_assert_uint16(ftl->alloc.bad_count, ==, bad0);
+    munit_assert_false(ftl->alloc->cold_sb.is_open);
+    munit_assert_uint16(ftl->alloc->bad_count, ==, bad0);
 
     fi_reset();
 
@@ -2769,7 +2740,7 @@ static MunitResult test_host_group_exhaustion(const MunitParameter params[], voi
     DWORD              probe_pba = 0U;
     const ftl_status_e probe_st  = l2p_read(ftl->cache, base, &probe_pba);
 
-    ftl_ut_trace_detail("host group probe: base=%lu st=%d pba=0x%08lx loadhits=%lu l2pmax=%llu", base, probe_st, probe_pba, fi_hits(FI_L2P_LOAD_FAIL) - load_hits0, L2P_GLOBAL_LBA_MAX);
+    ftl_ut_trace_detail("host group probe: base=%lu st=%d pba=0x%08lx loadhits=%lu l2pmax=%lu", base, probe_st, probe_pba, fi_hits(FI_L2P_LOAD_FAIL) - load_hits0, L2P_GLOBAL_LBA_MAX);
 
     ftl_status_e first_ret[4];
 
@@ -2790,7 +2761,7 @@ static MunitResult test_host_group_exhaustion(const MunitParameter params[], voi
         req.complete_flag = &s_group_done[i];
         req.status_out    = &s_group_status[i];
 
-        const ftl_status_e st = ftl_submit_read(ftl, &req);
+        const ftl_status_e st = ftl_submit_read(&req);
 
         if (i < 4U)
         {
@@ -2815,9 +2786,9 @@ static MunitResult test_host_group_exhaustion(const MunitParameter params[], voi
     extra.complete_flag = &s_group_done[0];
     extra.status_out    = &s_group_status[0];
 
-    const ftl_status_e third = ftl_submit_read(ftl, &extra);
+    const ftl_status_e third = ftl_submit_read(&extra);
 
-    ftl_ut_trace_detail("host group: accepted=%lu third=%d groups=%hu pend=%hu loadhits=%lu ret=%d/%d/%d/%d", accepted, third, pend_group_count(&ftl->pending), pend_slot_count(&ftl->pending), fi_hits(FI_L2P_LOAD_FAIL) - load_hits0, first_ret[0], first_ret[1], first_ret[2], first_ret[3]);
+    ftl_ut_trace_detail("host group: accepted=%lu third=%d groups=%hu pend=%hu loadhits=%lu ret=%d/%d/%d/%d", accepted, third, pend_group_count(ftl->dev->pending), pend_slot_count(ftl->dev->pending), fi_hits(FI_L2P_LOAD_FAIL) - load_hits0, first_ret[0], first_ret[1], first_ret[2], first_ret[3]);
 
     munit_assert_int(third, ==, FTL_AGAIN);
 
@@ -2846,7 +2817,7 @@ static MunitResult test_mig_read_success_keeps_fail_count(const MunitParameter p
 
     ftl_ctx_s  *ftl  = ftl_ut_live();
     const DWORD lba  = neg_lba(3904U);
-    const WORD  bad0 = ftl->alloc.bad_count;
+    const WORD  bad0 = ftl->alloc->bad_count;
 
     ftl_ut_trace_begin();
     neg_make_closed_victim(lba);
@@ -2888,14 +2859,14 @@ static MunitResult test_mig_read_success_keeps_fail_count(const MunitParameter p
     munit_assert_true(neg_run_gc(ftl, 200000U));
 
     munit_assert_uint32(fi_hits(FI_FC_STATUS_PLANE), >, hits0);
-    munit_assert_uint16(ftl->alloc.bad_count, ==, (bad0 + 1U));
-    munit_assert_true(ftl_block_is_bad(&ftl->alloc.blocks[g1]));
+    munit_assert_uint16(ftl->alloc->bad_count, ==, (bad0 + 1U));
+    munit_assert_true(ftl_block_is_bad(&ftl->alloc->blocks[g1]));
     munit_assert_uint8(ftl->mig_handle->state.failure.fail_count[p0], ==, 1U);
     munit_assert_uint8(ftl->mig_handle->state.failure.fail_count[p1], ==, 0U);
 
     fi_reset();
 
-    ftl_ut_trace_detail("mig fail-count: p0=%hhu count0=1 kept; p1=%hhu hit -> BAD; bad=%hu->%hu", p0, p1, bad0, ftl->alloc.bad_count);
+    ftl_ut_trace_detail("mig fail-count: p0=%hhu count0=1 kept; p1=%hhu hit -> BAD; bad=%hu->%hu", p0, p1, bad0, ftl->alloc->bad_count);
     ftl_ut_trace_summary("mig fail-count: success on p0 does not clear count, p1 marks BAD");
 
     return MUNIT_OK;
@@ -2914,14 +2885,14 @@ static MunitResult test_host_write_plane_fail(const MunitParameter params[], voi
 
     ftl_ctx_s  *ftl  = ftl_ut_live();
     const DWORD lba  = neg_lba(512U);
-    const WORD  bad0 = ftl->alloc.bad_count;
+    const WORD  bad0 = ftl->alloc->bad_count;
     BYTE        was_bad[FTL_BLOCK_TOTAL];
 
     ftl_ut_trace_begin();
 
     for (WORD g = 0U; g < FTL_BLOCK_TOTAL; g++)
     {
-        was_bad[g] = ftl_block_is_bad(&ftl->alloc.blocks[g]);
+        was_bad[g] = ftl_block_is_bad(&ftl->alloc->blocks[g]);
     }
 
     neg_fill(lba, NEG_LBAS, s_neg_buf);
@@ -2946,7 +2917,7 @@ static MunitResult test_host_write_plane_fail(const MunitParameter params[], voi
 
     for (WORD g = 0U; g < FTL_BLOCK_TOTAL; g++)
     {
-        if ((was_bad[g] == 0U) && (ftl_block_is_bad(&ftl->alloc.blocks[g]) != false))
+        if ((was_bad[g] == 0U) && (ftl_block_is_bad(&ftl->alloc->blocks[g]) != false))
         {
             new_bad++;
             new_bad_plane = ftl_gblock_plane(g);
@@ -2955,7 +2926,7 @@ static MunitResult test_host_write_plane_fail(const MunitParameter params[], voi
 
     munit_assert_uint16(new_bad, ==, 1U);
     munit_assert_uint8(new_bad_plane, ==, 1U);
-    munit_assert_uint16(ftl->alloc.bad_count, ==, (bad0 + 1U));
+    munit_assert_uint16(ftl->alloc->bad_count, ==, (bad0 + 1U));
 
     ftl_ut_trace_summary("neg: plane1 write failure marks only plane1 block (new_bad=%hu plane=%hu)", new_bad, new_bad_plane);
     return MUNIT_OK;
@@ -3001,7 +2972,7 @@ static MunitResult test_bbt_ring_erase_fail_advances(const MunitParameter params
     SSD_DISCARD(data);
 
     ftl_ctx_s *ftl  = ftl_ut_live();
-    alc_s     *a    = &ftl->alloc;
+    alc_s     *a    = ftl->alloc;
     md_ring_s *ring = &a->pools->bbt;
 
     ftl_ut_trace_begin();
@@ -3094,7 +3065,7 @@ static MunitResult test_bbt_ring_reload_latest(const MunitParameter params[], vo
     SSD_DISCARD(data);
 
     ftl_ctx_s *ftl = ftl_ut_live();
-    alc_s     *a   = &ftl->alloc;
+    alc_s     *a   = ftl->alloc;
 
     ftl_ut_trace_begin();
     neg_drain_to_clean(ftl);
@@ -3143,16 +3114,16 @@ static MunitResult test_bbt_metadata_empty_user_data_kept(const MunitParameter p
         step = 1U;
     }
 
-    const DWORD upba = pba_make(ftl->topo.ch, ftl->topo.ce, ftl->topo.lun, start, 0U, 0U, 0U);
+    const DWORD upba = pba_make(ftl->die, start, 0U, 0U, 0U);
     munit_assert_int(ftl_sync_write_page(upba, page, sizeof(page), FTL_PAGE_CFG_DATA(0U)), ==, FTL_OK);
 
     for (WORD block = 0U; block < FTL_METADATA_AREA_END; block++)
     {
-        const DWORD pba = pba_make(ftl->topo.ch, ftl->topo.ce, ftl->topo.lun, block, 0U, 0U, 0U);
+        const DWORD pba = pba_make(ftl->die, block, 0U, 0U, 0U);
         SSD_DISCARD(ftl_sync_erase_block_multi_plane(pba));
     }
 
-    munit_assert_true(bbt_medium_has_ftl_data(&ftl->alloc));
+    munit_assert_true(bbt_medium_has_ftl_data(ftl->alloc));
 
     return MUNIT_OK;
 }
@@ -3204,7 +3175,7 @@ static MunitResult test_jrn_resume_cross_block_erase_fail(const MunitParameter p
     munit_assert_true(j->handle.job.need_erase);
 
     /* 擦除提交失败：need_erase 必须保留，不能放行首次写。 */
-    ftl->flags.bg_suspend = 1U;
+    ftl->dev->flags.bg_suspend = 1U;
 
     jrn_trigger_e trigger = JRN_TRIGGER_ERASE_ONLY;
     jrn_handle(j, &trigger);
@@ -3212,7 +3183,7 @@ static MunitResult test_jrn_resume_cross_block_erase_fail(const MunitParameter p
     munit_assert_true(j->handle.job.need_erase);
 
     fi_reset();
-    ftl->flags.bg_suspend = false;
+    ftl->dev->flags.bg_suspend = false;
 
     j->handle.state.current_block = cur0;
     j->handle.state.current_page  = page0;
@@ -3289,9 +3260,7 @@ static MunitResult test_boot_read_fail_policy(const MunitParameter params[], voi
      * 先泵到实时脏位建立，并在 CP 后确认快照真的包含该 region（前置判据，C7）。 */
     for (DWORD i = 0U; (i < 200000U) && !l2p_region_dirty_live(ftl->cache, region); i++)
     {
-        timer_scheduler_poll();
-        ftl_service_pump();
-        ftl_service(ftl);
+        ftl_ut_pump();
     }
     munit_assert_true(l2p_region_dirty_live(ftl->cache, region));
 
@@ -3336,7 +3305,7 @@ static MunitResult test_boot_read_fail_policy(const MunitParameter params[], voi
 
         /* 任意一个 Journal 环块读失败就足以让 scan 记 ring_read_error；只钉一个
          * key 即可，不能循环 fi_arm_at（后一次会覆盖前一次）。 */
-        const DWORD jpba = pba_make(ftl->journal->topo.ch, ftl->journal->topo.ce, ftl->journal->topo.lun, ftl->journal->blocks[0], 0U, 0U, 0U);
+        const DWORD jpba = pba_make(ftl->journal->die, ftl->journal->blocks[0], 0U, 0U, 0U);
 
         fi_arm_at(FI_L2P_LOAD_FAIL, jpba, 1U);
     }
@@ -3455,7 +3424,7 @@ static MunitResult test_boot_md_load_fail_refuses(const MunitParameter params[],
 
     memset(&result, 0, sizeof(result));
     munit_assert_int(ftl_ut_try_reboot_from_media(&result), !=, FTL_OK);
-    munit_assert_true(ftl_ut_live()->flags.md_load_failed);
+    munit_assert_true(ftl_ut_live()->dev->flags.md_load_failed);
 
     return MUNIT_OK;
 }
@@ -3473,7 +3442,7 @@ static MunitResult test_boot_page0_hole_counts_full_block(const MunitParameter p
 
     memset(page, 0x3C, sizeof(page));
 
-    const DWORD pba = pba_make(ftl->topo.ch, ftl->topo.ce, ftl->topo.lun, block, plane, 1U, 0U);
+    const DWORD pba = pba_make(ftl->die, block, plane, 1U, 0U);
 
     munit_assert_int(ftl_sync_write_page(pba, page, sizeof(page), FTL_PAGE_CFG_DATA(0U)), ==, FTL_OK);
 

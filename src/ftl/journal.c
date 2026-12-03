@@ -50,31 +50,26 @@
 
 #define JRN_CRITICAL (95U)
 
+/* 回放期间的异常汇总（jrn_replay 起点清零，结束时各打一行）。
+ *
+ * ⚠ 不能逐条打印：掉电回放可能有上千条落在同一个降级 region / 写失败的条目，
+ * 逐条 WRN 会写满 4 KB UART TX 环（环满时 usart_log_write 会等待）⇒ 拖慢开机，
+ * 且日志本身失去区分力。汇总成「首个 region / 首条 LBA + 条数」即可定位。 */
+typedef struct JRN_REPLAY_DIAG_S
+{
+    DWORD degraded_entries;   /* 落到降级 region 的条目数 */
+    DWORD degraded_region;    /* 首个降级 region（UINT32_MAX = 无） */
+    DWORD write_fail_entries; /* L2P 写失败条目数 */
+    DWORD write_fail_lba;     /* 首条写失败 LBA（FTL_LBA_INVALID = 无） */
+    DWORD page_read_fail;     /* 应用遍页读失败数（扫描遍成功、应用遍失败也计入） */
+} jrn_replay_diag_s;
+
 // 每实例 Journal 环形工作区：定义与内存域（DTCM，CPU-only 热数据）都归本模块。
 // NOLOAD ⇒ 启动不清零，ftl_init 绑定后对该实例显式 memset。
 static l2p_jrn_s s_journal[FTL_DIE_MAX] DTCM_DATA;
 
-// 回放期间的异常计数（jrn_replay 起点清零，结束时各打一行）。
-//
-// ⚠ 不能逐条打印：掉电回放可能有上千条落在同一个降级 region / 写失败的条目，
-// 逐条 WRN 会写满 4 KB UART TX 环（环满时 usart_log_write 会等待）⇒ 拖慢开机，
-// 且日志本身失去区分力。汇总成「首个 region / 首条 LBA + 条数」即可定位。
-static DWORD s_replay_degraded_entries;
-
-static DWORD s_replay_degraded_region;
-
-static DWORD s_replay_write_fail_entries;
-
-static DWORD s_replay_write_fail_lba;
-
-/* 应用遍（第二遍）页读失败数：扫描遍读成功、应用遍才失败的页同样意味着条目被漏，
- * 必须让 jrn_replay 返错，不能只打一行日志。 */
-static DWORD s_replay_page_read_fail;
-
-/* erase kick 失败日志限流（时间优先，无时钟时 64 条兜底）。 */
-static DWORD s_erase_kick_log_ms;
-
-static DWORD s_erase_kick_n;
+// 回放异常汇总状态：开机单线程、无重入（jrn_replay 专用）。
+static jrn_replay_diag_s s_replay_diag;
 
 /* 回放工作缓冲：jrn_replay 只在开机、单线程、无重入时调用（与 checkpoint 的
  * s_probe_hdr / s_probe_raw 同法）。放文件级 static 而不是栈上：
@@ -411,7 +406,7 @@ static BOOL jrn_erase_start(l2p_jrn_s *journal)
     const BYTE erase_blk = journal->handle.job.target_block;
 
     if (ftl_async_erase_block_multi_plane(&cmd,
-                                          pba_make(journal->topo.ch, journal->topo.ce, journal->topo.lun, journal->blocks[erase_blk], 0U, 0U, 0U)) != FTL_OK)
+                                          pba_make(journal->die, journal->blocks[erase_blk], 0U, 0U, 0U)) != FTL_OK)
     {
         return false;
     }
@@ -556,7 +551,7 @@ static BOOL jrn_freeze(l2p_jrn_s *journal)
     /* journal 页地址：cw=0；plane 由页号奇偶决定（偶页 P0 / 奇页 P1） */
     const BYTE blk   = journal->handle.state.current_block;
     const BYTE pg    = journal->handle.state.current_page;
-    DWORD      waddr = pba_make(journal->topo.ch, journal->topo.ce, journal->topo.lun, journal->blocks[blk], (pg & 1U), pg, 0U);
+    DWORD      waddr = pba_make(journal->die, journal->blocks[blk], (pg & 1U), pg, 0U);
 
     fc_cmd_s *cmd;
     if (ftl_async_write_page(&cmd, waddr, journal->handle.job.page_buf, JRN_PAGE_SIZE, FTL_PAGE_CFG_META()) != FTL_OK)
@@ -664,7 +659,7 @@ jrn_truncate_step_e jrn_truncate_plan(l2p_jrn_s *journal, DWORD up_to_sequence, 
         return JRN_TRUNC_ALREADY;
     }
 
-    *out_addr  = pba_make(journal->topo.ch, journal->topo.ce, journal->topo.lun, journal->blocks[next], 0U, 0U, 0U);
+    *out_addr  = pba_make(journal->die, journal->blocks[next], 0U, 0U, 0U);
     *out_block = next;
     return JRN_TRUNC_NEEDS_ERASE;
 }
@@ -786,7 +781,7 @@ static SSD_CODE_FAST DWORD jrn_page_replay_apply(l2p_jrn_s *journal, l2p_cache_s
     /* journal 页地址：cw=0；plane 由页号奇偶决定（偶页 P0 / 奇页 P1） */
     const BYTE blk   = page->block;
     const BYTE pg    = page->page;
-    DWORD      raddr = pba_make(journal->topo.ch, journal->topo.ce, journal->topo.lun, journal->blocks[blk], (pg & 1U), pg, 0U);
+    DWORD      raddr = pba_make(journal->die, journal->blocks[blk], (pg & 1U), pg, 0U);
 
     // 与 jrn_ring_scan 共用文件级扫描页：两者不会同时在用（先扫完再逐页应用）。
     BYTE *page_data = s_scan_page;
@@ -797,7 +792,7 @@ static SSD_CODE_FAST DWORD jrn_page_replay_apply(l2p_jrn_s *journal, l2p_cache_s
     /* D2/JN-08：只打应用遍，模拟“扫描可读、应用遍读失败”的瞬态。 */
     if (fi_take(FI_JRN_REPLAY_APPLY_FAIL) == true)
     {
-        s_replay_page_read_fail++;
+        s_replay_diag.page_read_fail++;
         return 0U;
     }
 #endif
@@ -805,7 +800,7 @@ static SSD_CODE_FAST DWORD jrn_page_replay_apply(l2p_jrn_s *journal, l2p_cache_s
     if (ftl_sync_read_page(raddr, page_data, JRN_PAGE_SIZE, FTL_PAGE_CFG_META()) != FTL_OK)
     {
         LOGW(LOG_TAG_JRN "replay: page blk=%hhu page=%hhu unreadable\r\n", page->block, page->page);
-        s_replay_page_read_fail++;
+        s_replay_diag.page_read_fail++;
         return 0U;
     }
 
@@ -849,7 +844,7 @@ static SSD_CODE_FAST DWORD jrn_page_replay_apply(l2p_jrn_s *journal, l2p_cache_s
             memcpy(&entry_seq, page_data + offset + 12, 4);
         }
 
-        if ((entry_lba != FTL_LBA_INVALID) && ((QWORD)entry_lba < L2P_GLOBAL_LBA_MAX) && lba_routes_to(entry_lba, journal->topo))
+        if ((entry_lba != FTL_LBA_INVALID) && (entry_lba < L2P_GLOBAL_LBA_MAX))
         {
             if (l2p_write_sync(cache, entry_lba, entry_new_pba) == FTL_OK)
             {
@@ -865,19 +860,19 @@ static SSD_CODE_FAST DWORD jrn_page_replay_apply(l2p_jrn_s *journal, l2p_cache_s
                     // valid_count 增量（old/new PBA 都来自条目本身）⇒ 不再让整份
                     // 块元数据快照失效（范围化恢复）。
                     // 丢失的映射由 host 读路径按 IO_ERROR 暴露（不能静默返回零）。
-                    s_replay_degraded_entries++;
-                    if (s_replay_degraded_region == UINT32_MAX)
+                    s_replay_diag.degraded_entries++;
+                    if (s_replay_diag.degraded_region == UINT32_MAX)
                     {
-                        s_replay_degraded_region = global_region;
+                        s_replay_diag.degraded_region = global_region;
                     }
                 }
             }
             else
             {
-                s_replay_write_fail_entries++;
-                if (s_replay_write_fail_lba == FTL_LBA_INVALID)
+                s_replay_diag.write_fail_entries++;
+                if (s_replay_diag.write_fail_lba == FTL_LBA_INVALID)
                 {
-                    s_replay_write_fail_lba = entry_lba;
+                    s_replay_diag.write_fail_lba = entry_lba;
                 }
                 if (block_ctx != NULL)
                 {
@@ -999,7 +994,7 @@ SSD_CODE_FAST void jrn_resume(l2p_jrn_s *journal, const jrn_page_ref_s *latest, 
         if (next_page < PAGES_PER_BLOCK)
         {
             /* journal 页地址：cw=0；plane 由页号奇偶决定（偶页 P0 / 奇页 P1） */
-            const DWORD next_addr = pba_make(journal->topo.ch, journal->topo.ce, journal->topo.lun, journal->blocks[latest->block], (next_page & 1U), next_page, 0U);
+            const DWORD next_addr = pba_make(journal->die, journal->blocks[latest->block], (next_page & 1U), next_page, 0U);
 
             torn_page = (jrn_page_is_blank(next_addr) == false);
         }
@@ -1027,7 +1022,7 @@ SSD_CODE_FAST void jrn_resume(l2p_jrn_s *journal, const jrn_page_ref_s *latest, 
                 // 持续失败由 jrn_erase_note_fail 标坏并跳到下一块。
                 journal->handle.job.target_block = next_block;
 
-                const DWORD erase_addr = pba_make(journal->topo.ch, journal->topo.ce, journal->topo.lun, journal->blocks[next_block], 0U, 0U, 0U);
+                const DWORD erase_addr = pba_make(journal->die, journal->blocks[next_block], 0U, 0U, 0U);
 
                 if (ftl_sync_erase_block_multi_plane(erase_addr) != FTL_OK)
                 {
@@ -1177,7 +1172,7 @@ static SSD_CODE_FAST WORD jrn_ring_scan(const l2p_jrn_s *journal, DWORD cp_seque
             memset(page_data, 0xFF, JRN_PAGE_SIZE);
 
             /* journal 页地址：cw=0；plane 由页号奇偶决定（偶页 P0 / 奇页 P1） */
-            DWORD raddr = pba_make(journal->topo.ch, journal->topo.ce, journal->topo.lun, journal->blocks[b], (page & 1U), page, 0U);
+            DWORD raddr = pba_make(journal->die, journal->blocks[b], (page & 1U), page, 0U);
             if (ftl_sync_read_page(raddr, page_data, JRN_PAGE_SIZE, FTL_PAGE_CFG_META()) != FTL_OK)
             {
                 if (jrn_page_is_blank(raddr) == false)
@@ -1461,11 +1456,9 @@ SSD_CODE_FAST ftl_status_e jrn_replay(l2p_jrn_s *journal, l2p_cache_s *cache, DW
     jrn_page_ref_s *const replay_pages = s_replay_pages;
 
     // 本轮回放的异常汇总（见文件内 s_replay_* 的注释）。
-    s_replay_degraded_entries   = 0U;
-    s_replay_degraded_region    = UINT32_MAX;
-    s_replay_write_fail_entries = 0U;
-    s_replay_write_fail_lba     = FTL_LBA_INVALID;
-    s_replay_page_read_fail     = 0U;
+    memset(&s_replay_diag, 0, sizeof(s_replay_diag));
+    s_replay_diag.degraded_region = UINT32_MAX;
+    s_replay_diag.write_fail_lba  = FTL_LBA_INVALID;
 
     // 第一遍：扫环——收集需回放页 + 取最新页
     jrn_page_ref_s latest;
@@ -1500,14 +1493,14 @@ SSD_CODE_FAST ftl_status_e jrn_replay(l2p_jrn_s *journal, l2p_cache_s *cache, DW
     jrn_resume(journal, &latest, cp_sequence);
 
     // 异常汇总：每类一行，替代逐条 WRN（见 s_replay_* 注释）。
-    if (s_replay_degraded_entries != 0U)
+    if (s_replay_diag.degraded_entries != 0U)
     {
         LOGW(LOG_TAG_JRN "replay: L2P region %lu degraded — %lu entr(ies) applied to unmapped baseline "
                          "(scoped recovery; pre-CP mappings lost)\r\n",
-             s_replay_degraded_region,
-             s_replay_degraded_entries);
+             s_replay_diag.degraded_region,
+             s_replay_diag.degraded_entries);
     }
-    LOGW_IF(s_replay_write_fail_entries != 0U, LOG_TAG_JRN "replay: L2P write failed for %lu entries (first lba=%lu) — force full metadata rebuild\r\n", s_replay_write_fail_entries, s_replay_write_fail_lba);
+    LOGW_IF(s_replay_diag.write_fail_entries != 0U, LOG_TAG_JRN "replay: L2P write failed for %lu entries (first lba=%lu) — force full metadata rebuild\r\n", s_replay_diag.write_fail_entries, s_replay_diag.write_fail_lba);
 
     if (out_entries != NULL)
     {
@@ -1517,11 +1510,11 @@ SSD_CODE_FAST ftl_status_e jrn_replay(l2p_jrn_s *journal, l2p_cache_s *cache, DW
     // 读失败的页 = 可能漏回放的条目。**写态恢复已经完成**（jrn_resume 必须执行，
     // 否则写指针会回到 block0/page0 二次编程），但调用者不能把本次回放当成完整结果
     // ——应回退 full metadata rebuild。
-    // ⚠ 扫描遍（read_errors）与应用遍（s_replay_page_read_fail）**都要判**：
+    // ⚠ 扫描遍（read_errors）与应用遍（s_replay_diag.page_read_fail）**都要判**：
     //   某页扫描时能读、应用时读失败同样意味着条目被漏。
-    if ((read_errors != 0U) || (s_replay_page_read_fail != 0U))
+    if ((read_errors != 0U) || (s_replay_diag.page_read_fail != 0U))
     {
-        LOGW(LOG_TAG_JRN "replay incomplete: %hu scan + %lu apply page(s) unreadable\r\n", read_errors, s_replay_page_read_fail);
+        LOGW(LOG_TAG_JRN "replay incomplete: %hu scan + %lu apply page(s) unreadable\r\n", read_errors, s_replay_diag.page_read_fail);
         return FTL_ERROR;
     }
 
@@ -1537,7 +1530,7 @@ SSD_CODE_FAST ftl_status_e jrn_replay(l2p_jrn_s *journal, l2p_cache_s *cache, DW
  */
 DWORD jrn_replay_degraded_entries(void)
 {
-    return s_replay_degraded_entries;
+    return s_replay_diag.degraded_entries;
 }
 
 /* ── write ── */
@@ -1646,9 +1639,9 @@ static void jrn_write_handle_callback(l2p_jrn_s *journal, fc_cmd_s *cmd, const f
         else if (jrn_erase_start(journal) == false)
         {
             // 背压（池空 / 队列满 / cache 序列门控）是**预期**等待，need_erase 保留、下轮重试。
-            // 计数不丢；日志用 WRN 并限流 5 s 一行，避免 host 大顺序写 + GC 期间刷屏。
+            // 计数不丢；预期路径只在 debug 档可见，不占 release 的 W/E。
             journal->handle.state.erase_kick_blocked++;
-            LOGW_RATE(log_rate_due(&s_erase_kick_log_ms, &s_erase_kick_n, LOG_RATE_SLOW_INTERVAL_MS), s_erase_kick_n, LOG_TAG_JRN "erase kick blocked blk=%hhu — 下轮重试", journal->handle.job.target_block);
+            LOGD(LOG_TAG_JRN "erase kick blocked blk=%hhu — 下轮重试\r\n", journal->handle.job.target_block);
         }
     }
 
@@ -1668,7 +1661,7 @@ static void jrn_write_handle_callback(l2p_jrn_s *journal, fc_cmd_s *cmd, const f
  */
 void jrn_init(l2p_jrn_s *journal, ftl_topo_s topo, alc_s *alloc)
 {
-    // 前置条件：唯一调用点 ftl_init 传 &ftl->alloc（调用链已保证非空，不重复 ASSERT，H2/H49）。
+    // 前置条件：唯一调用点 ftl_init 传 ftl->alloc（调用链已保证非空，不重复 ASSERT，H2/H49）。
 
     journal->topo  = topo;
     journal->alloc = alloc;

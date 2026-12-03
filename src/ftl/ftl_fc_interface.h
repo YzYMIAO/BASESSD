@@ -158,6 +158,17 @@ typedef struct FTL_CMD_LEASE_S
     fc_cmd_class_e cls; /* 建链时 desc/buffer 跟随的 class */
 } ftl_cmd_lease_s;
 
+/* pair 页写命令的公共构建参数（数据来源由各自入口的第二个形参给出：
+ * CPU 拷贝 = pair_buf；零拷贝 = 调用者已申请的 cw_buf[]）。 */
+typedef struct FTL_PAIR_WRITE_S
+{
+    fc_cmd_s            **out_cmd;   /* 输出：建好且未提交的命令 */
+    const DWORD          *pba;       /* [PLANE_NUM] 各 plane 页 PBA（同 ch/ce/lun） */
+    DWORD                 cw_bitmap; /* flat 位图（bit = plane*CW_NUM+cw） */
+    BYTE                  operation; /* ONFI 操作码 */
+    const ftl_page_cfg_s *cfg;       /* 页配置 */
+} ftl_pair_write_s;
+
 /**
  * @brief host 是否还有余量提交 n 个子操作。
  *
@@ -491,7 +502,7 @@ ftl_status_e ftl_async_write_page_cw(fc_cmd_s **out_cmd, DWORD pba, const BYTE *
  * @note pair_buf 布局 = plane0 的 PAGE_MAIN_SIZE 字节 + plane1 的 PAGE_MAIN_SIZE
  *       字节；两个 pba 必须同 ch/ce/lun；多 plane 链须覆盖每个 plane。
  */
-ftl_status_e ftl_async_write_pair_cmd(fc_cmd_s **out_cmd, const DWORD pba[PLANE_NUM], const BYTE *pair_buf, DWORD cw_bitmap, BYTE operation, const ftl_page_cfg_s *cfg);
+ftl_status_e ftl_async_write_pair_cmd(const ftl_pair_write_s *write, const BYTE *pair_buf);
 
 /**
  * @brief 用上层已申请的 FC buffer 建 pair 写命令（零拷贝，不填数据）。
@@ -499,7 +510,7 @@ ftl_status_e ftl_async_write_pair_cmd(fc_cmd_s **out_cmd, const DWORD pba[PLANE_
  * @note 失败时已回滚 desc / 命令槽，**buffer 保留**给调用者重试或释放；
  *       out_cmd 不被写入。
  */
-ftl_status_e ftl_async_write_pair_cmd_with_buffers(fc_cmd_s **out_cmd, const DWORD pba[PLANE_NUM], const fc_buf_id_t cw_buf[], DWORD cw_bitmap, BYTE operation, const ftl_page_cfg_s *cfg);
+ftl_status_e ftl_async_write_pair_cmd_with_buffers(const ftl_pair_write_s *write, const fc_buf_id_t cw_buf[]);
 
 /** @brief 申请一个命令租约（构造期 class 额度）。 */
 BOOL ftl_cmd_lease_claim(ftl_cmd_lease_s *lease, fc_cmd_class_e cls);
@@ -529,10 +540,10 @@ ftl_status_e ftl_async_read_page_leased(fc_cmd_s **out_cmd, ftl_cmd_lease_s *lea
  * @brief SET_FEATURES（异步）：无地址、无数据链。
  *
  * @note 本仓 Read Recovery **不使用**该入口：0x89 在本器件是保留地址、SLC 也无 retry 表。
- * @note 本命令不绑 PBA（`cmd->paa` 恒 0）；ch/ce/lun 是**完成派发的实例归属键**，
+ * @note 本命令不绑 PBA（`cmd->paa` 恒 0）；topo 是**完成派发的实例归属键**，
  *       必须显式传——留 0 在多实例下会把完成派给实例 [0][0][0]。
  */
-ftl_status_e ftl_async_set_features(fc_cmd_s **out_cmd, BYTE ch, BYTE ce, BYTE lun, BYTE feature_addr, BYTE mode);
+ftl_status_e ftl_async_set_features(fc_cmd_s **out_cmd, const ftl_topo_s *topo, BYTE feature_addr, BYTE mode);
 
 /**
  * @brief 按列读（OP_READ_COLUMN）：回读页内从 `column` 起的 4 个字节。

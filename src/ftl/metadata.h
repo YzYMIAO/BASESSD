@@ -106,11 +106,10 @@
  *      选 32 不是为了磨损（本仓远未到该量级），而是**主控形态**：固定根 +
  *      专用元数据块池（见 docs/design/storage_controller_design.md §一/§5.7）。
  *
- * ⚠ **每个 (ch,ce,lun) 用同一份块号**：本 FTL 是"分片模型"——每个 die 一个完整
- *   独立实例（各自的 L2P 表/目录检查点/BBT/Journal/Checkpoint），主机 LBA 空间
- *   按 region 切分到各实例（lba_2_* 用全局 region；映射页落盘位置用
- *   global_region / DIE_MAX 的局部 region，见 l2p_cache.h）。
- *   分区**不随 LUN/CE/CH 错开**。
+ * ⚠ **每个 (ch,ce,lun) 用同一份块号**：本 FTL 是 single FTL + per-die 执行后端——
+ *   全局 L2P 目录按 region 索引，每个 die 只保留目录检查点 / BBT / Journal /
+ *   Checkpoint 的执行后端；映射页落盘位置用 global_region / DIE_MAX 的局部
+ *   region（见 l2p_cache.h）。分区**不随 LUN/CE/CH 错开**。
  *
  * ⚠ 介质上的布局版本（`FTL_MEDIA_LAYOUT_VERSION`，写在 Checkpoint 头与目录检查点页内）
  *   与当前固件不符（或根本没有当前版本记录）⇒ `ssd_ftl_boot` 自动全片格式化一次并
@@ -234,7 +233,7 @@
  * （或介质上根本没有当前版本的 Checkpoint）⇒ pfr_media_format() 自动全片格式化
  * （见 power_failure_recovery.c），不需要上板前手动擦芯片。
  * 版本演进表见 docs/design/revision_history/ftl_revision_history.md「介质布局版本」。 */
-#define FTL_MEDIA_LAYOUT_VERSION_BASE (14U) /* v14：目录检查点页头 +dirty_gen（整条记录的页间一致性校验） */
+#define FTL_MEDIA_LAYOUT_VERSION_BASE (17U) /* v17：CP Header 增加全局 barrier_wal（全局 CP 共识） */
 
 #define FTL_MEDIA_LAYOUT_VERSION (ftl_media_layout_version())
 
@@ -637,6 +636,7 @@ typedef struct MD_DIRECTORY_CACHE_S
 
     md_pools_s   pools; /* 固定元数据分区的候选块池 */
     ftl_topo_s   topo;  /* 元数据所在芯片 */
+    BYTE         die;   /* 紧凑 die 号（与 backend 同一归属） */
     alc_s       *alloc;
     const DWORD *total_writes;
 } md_dir_cache_s;

@@ -19,6 +19,10 @@
 #     → 先 socat 再 /dev/tcp 验证
 #   - 2026-09-25: netstat 看到 0.0.0.0:2331 是 svchost(portproxy) 不是 JLink
 #     → Step 1 不再暴力杀 0.0.0.0:PORT 的进程
+#   - 2026-12-03: /dev/tcp 只证 socat 在听，不证 JLink 在服务。JLink 会出现
+#     「端口 LISTENING 但 accept 队列卡死」：Windows 本机 127.0.0.1:2331 也连不上
+#     （::1:2331、2332/2333 正常），连接在 netstat 里堆成 CLOSE_WAIT。
+#     → 就绪判据改成真实 GDB 握手（发 `$?#3f` 收到回复），失败则自动重启 JLink
 
 # JLink 路径由环境变量提供（示例：%JLINK_HOME%\\JLinkGDBServerCL.exe）；
 # 也可在仓库根放 .debug_env.local（已 ignore）设置 JLINK_EXE。
@@ -31,6 +35,30 @@ JLINK_EXE="${JLINK_EXE:-JLinkGDBServerCL.exe}"
 DEVICE="STM32H743II"
 PORT=2331
 WINDOWS_IP=$(ip route show default | awk '{print $3}')
+
+# GDB remote 协议握手探测：发 `$?#3f`（halt-reason 查询），收到任意回复即说明
+# 对端 GDB Server 真的在处理连接。只测 TCP connect 不够——JLink 会卡在
+# 「端口 LISTENING、accept 队列不消费」，此时 connect 也可能成功但永远等不到数据。
+gdb_probe() {  # $1=host $2=port $3=timeout 秒
+    python3 - "$1" "$2" "$3" <<'PY'
+import socket, sys
+host, port, timeout = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
+s = socket.socket()
+s.settimeout(timeout)
+try:
+    s.connect((host, port))
+    s.sendall(b"$?#3f")
+    sys.exit(0 if s.recv(64) else 1)
+except OSError:
+    sys.exit(1)
+finally:
+    s.close()
+PY
+}
+
+start_jlink() {
+    powershell.exe -Command "Start-Process -WindowStyle Normal -FilePath '$JLINK_EXE' -ArgumentList '-device $DEVICE -if SWD -speed 4000 -port $PORT -LocalHostOnly 0'" > /dev/null 2>&1 || true
+}
 
 echo ""
 echo "============================================"
@@ -61,29 +89,31 @@ echo "[2/4] 启动 Windows JLinkGDBServer..."
 echo "  $JLINK_EXE -device $DEVICE -if SWD -speed 4000 -port $PORT -LocalHostOnly 0"
 # -LocalHostOnly 0: JLink 绑定 0.0.0.0（所有网络接口），
 #                   不再需要 portproxy / WSL2 内建转发
-powershell.exe -Command "Start-Process -WindowStyle Normal -FilePath '$JLINK_EXE' -ArgumentList '-device $DEVICE -if SWD -speed 4000 -port $PORT -LocalHostOnly 0'" > /dev/null 2>&1 || true
+start_jlink
 
-echo "  等待 JLink 绑定端口 $PORT..."
+# 就绪判据：不是端口 LISTENING，而是 WSL 直连 Windows 后能完成一次 GDB 握手。
+# 卡死状态下端口仍在监听，只有真实协议往返才能区分（2026-12-03 教训）。
+echo "  等待 JLink 完成 GDB 握手..."
 JLINK_READY=false
-for i in $(seq 1 30); do
-    sleep 1
-    jpid=$(powershell.exe "Get-Process JLinkGDBServerCL -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id" 2>/dev/null | tr -d '\r')
-    if [ -z "$jpid" ]; then
-        echo "  等待 JLink 进程... (${i}s)"
-        continue
-    fi
-    # JLink 带 -LocalHostOnly 0 时会绑定 0.0.0.0:PORT
-    # 先查 0.0.0.0，再查 127.0.0.1（兼容旧 JLink 版本）
-    bind_info=$(powershell.exe "netstat -ano | findstr '0.0.0.0:$PORT ' | findstr LISTENING" 2>/dev/null | head -1 | tr -d '\r')
-    if [ -z "$bind_info" ]; then
-        bind_info=$(powershell.exe "netstat -ano | findstr '127.0.0.1:$PORT ' | findstr LISTENING" 2>/dev/null | head -1 | tr -d '\r')
-    fi
-    if [ -n "$bind_info" ]; then
-        echo "  JLink 已绑定 (${i}s)"
-        JLINK_READY=true
-        break
-    fi
-    echo "  JLink 进程存在，等待绑定... (${i}s)"
+for attempt in 1 2 3; do
+    for i in $(seq 1 20); do
+        sleep 1
+        jpid=$(powershell.exe "Get-Process JLinkGDBServerCL -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id" 2>/dev/null | tr -d '\r')
+        if [ -z "$jpid" ]; then
+            echo "  等待 JLink 进程... (${i}s)"
+            continue
+        fi
+        if gdb_probe "$WINDOWS_IP" "$PORT" 1; then
+            echo "  GDB 握手成功 (${i}s)"
+            JLINK_READY=true
+            break 2
+        fi
+        echo "  JLink 进程在，但 GDB 无响应... (${i}s)"
+    done
+    echo "  JLink 未响应 GDB 握手，重启后重试 (${attempt}/3)"
+    powershell.exe "taskkill /F /IM JLinkGDBServerCL.exe" > /dev/null 2>&1 || true
+    sleep 2
+    start_jlink
 done
 
 if [ "$JLINK_READY" = false ]; then
@@ -104,18 +134,16 @@ socat TCP-LISTEN:$PORT,reuseaddr,fork TCP:$WINDOWS_IP:$PORT &
 SOCAT_PID=$!
 sleep 2
 
-# 最终验证: 用 /dev/tcp 做真实连接测试
-# nc -zv localhost 只能测 socat 的 listen fd 是否打开，
-# 不能测 socat fork 出的子进程能否连上下游（2026-09-25 §8.8 教训）。
-# /dev/tcp 是 bash 内建的 TCP 连接，模拟 GDB 的真实连接行为。
-if timeout 3 bash -c "echo >/dev/tcp/localhost/$PORT" 2>/dev/null; then
-    echo "  socat 运行中 (PID: $SOCAT_PID, localhost:$PORT -> $WINDOWS_IP:$PORT)"
+# 最终验证：走完整链路（localhost -> socat -> Windows JLink）做一次 GDB 握手。
+# `/dev/tcp` 只能证明 socat 在 listen，socat 即使上游连不上也会本地 accept
+# （2026-09-25 §8.8 / 2026-12-03 教训）。
+if gdb_probe 127.0.0.1 "$PORT" 3; then
+    echo "  链路验证通过 (PID: $SOCAT_PID, localhost:$PORT -> $WINDOWS_IP:$PORT)"
 else
-    echo "  socat 启动了但连接测试失败。请检查:"
+    echo "  ✗ 链路验证失败：socat 在听但到不了 JLink。请检查:"
     echo "     1. JLinkGDBServer 是否在 Windows 运行（带 -LocalHostOnly 0）"
-    echo "     2. WSL 到 Windows 网络: nc -zv $WINDOWS_IP $PORT"
-    echo "     3. 如不通，手动启动 socat 后按 F5:"
-    echo "        socat TCP-LISTEN:$PORT,reuseaddr,fork TCP:$WINDOWS_IP:$PORT &"
+    echo "     2. WSL 到 Windows 网络: timeout 3 bash -c 'echo >/dev/tcp/$WINDOWS_IP/$PORT'"
+    echo "     3. J-Link 若在 Windows 本机也连不上（127.0.0.1:$PORT 超时），重启 JLinkGDBServer"
 fi
 
 # ========== Step 4: 更新 launch.json ==========

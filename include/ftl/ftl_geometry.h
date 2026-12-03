@@ -205,20 +205,21 @@ static inline DWORD lba_to_global_region(DWORD glba)
 /**
  * @brief 全局 LBA → 所属分片实例编号（die）。
  *
- * 分片键 = **region 序号**（lba >> L2P_REGION_SHIFT），不是页号也不是条目号：
- * 一个 region（512 个 CW）整体落在同一个 die 上，region 的 flush 只碰一个实例。
- * 再把 region 序号按设备维度**分解**：
- * die = region % DIE_MAX
- * ch/ce/lun = g_die_table[die]
- * DIE_MAX = 1 时恒为 (0,0,0)。
+ * 数据条带键 = **page index**（lba 去掉 cw/plane 位）：
+ *   die = (lba >> (CW_WIDTH + PLANE_ADDR_WIDTH)) % DIE_MAX
+ * 主机顺序写先写同一 page 的所有 die，再推进 page；与 superblock/page-stripe 一致。
+ * L2P region 可以跨多个 data die；region 的 metadata owner 另由
+ * `l2p_region_owner_die()` 决定（C11：data_die ≠ owner_die）。
  *
  * @param lba 全局 LBA
- * @return 紧凑 die 号（region % DIE_MAX）
+ * @return 紧凑 die 号（page index % DIE_MAX）
  */
-static inline BYTE lba_2_die(QWORD lba)
+static inline BYTE lba_2_die(DWORD lba)
 {
     ASSERT(DIE_MAX != 0U);
-    return (((lba >> L2P_REGION_SHIFT) % DIE_MAX));
+    const DWORD page_index = lba >> (CW_WIDTH + PLANE_ADDR_WIDTH);
+
+    return (page_index % DIE_MAX);
 }
 
 /**
@@ -227,7 +228,7 @@ static inline BYTE lba_2_die(QWORD lba)
  * @param lba 全局 LBA
  * @return 通道号
  */
-static inline BYTE lba_2_ch(QWORD lba)
+static inline BYTE lba_2_ch(DWORD lba)
 {
     return die_2_ch(lba_2_die(lba));
 }
@@ -238,7 +239,7 @@ static inline BYTE lba_2_ch(QWORD lba)
  * @param lba 全局 LBA
  * @return 片选号
  */
-static inline BYTE lba_2_ce(QWORD lba)
+static inline BYTE lba_2_ce(DWORD lba)
 {
     return die_2_ce(lba_2_die(lba));
 }
@@ -249,7 +250,7 @@ static inline BYTE lba_2_ce(QWORD lba)
  * @param lba 全局 LBA
  * @return LUN 号
  */
-static inline BYTE lba_2_lun(QWORD lba)
+static inline BYTE lba_2_lun(DWORD lba)
 {
     return die_2_lun(lba_2_die(lba));
 }

@@ -30,9 +30,7 @@
 
 // 组 outstanding 下溢（重复完成 / 重复回滚）的 release 留痕：debug 由 ASSERT 拦住，
 // release 必须阻止 WORD 回绕（回绕 ⇒ 组永不完成 ⇒ host 写挂死）。
-static DWORD s_group_underflow_log_ms;
-
-static DWORD s_group_underflow_n;
+static log_ratelimit_s s_group_underflow_log;
 
 /* ── note ── */
 
@@ -44,7 +42,7 @@ static DWORD s_group_underflow_n;
  */
 static void pend_note_underflow(const char *who, WORD gi)
 {
-    LOGE_RATE(log_rate_due(&s_group_underflow_log_ms, &s_group_underflow_n, LOG_RATE_SLOW_INTERVAL_MS), s_group_underflow_n, LOG_TAG_FTL "group outstanding underflow (%s gi=%hu) — bookkeeping bug", who, gi);
+    LOGE_RL(&s_group_underflow_log, LOG_TAG_FTL "group outstanding underflow (%s gi=%hu) — bookkeeping bug", who, gi);
 }
 
 /* ── bind ── */
@@ -739,6 +737,7 @@ void pend_confirm_settle(pend_ctx_s *table, BYTE index, ssd_status_e status)
  */
 void pend_init(pend_ctx_s *table)
 {
+    log_ratelimit_init(&s_group_underflow_log, LOG_RATE_SLOW_INTERVAL_MS);
     memset(table->slots, 0, sizeof(table->slots));
     memset(table->groups, 0, sizeof(table->groups));
     memset(table->slot_of, 0xFF, sizeof(table->slot_of));

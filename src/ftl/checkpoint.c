@@ -19,9 +19,10 @@
 #include "checkpoint.h"
 
 #include "assertion.h"
-#include "bbt.h"   /* bbt_medium_has_ftl_data（CP 缺失时的空片判定） */
-#include "crc.h"   /* crc_compute_iso_hdlc（块元数据快照跨页校验和） */
-#include "delay.h" /* delay_time_now_us（CP job 延迟直方图） */
+#include "bbt.h"     /* bbt_medium_has_ftl_data（CP 缺失时的空片判定） */
+#include "bit_ops.h" /* BIT / GENMASK（epoch die 位图） */
+#include "crc.h"     /* crc_compute_iso_hdlc（块元数据快照跨页校验和） */
+#include "delay.h"   /* delay_time_now_us（CP job 延迟直方图） */
 #include "fc_interface.h"
 #include "ftl.h"
 #include "ftl_fc_interface.h"
@@ -29,6 +30,7 @@
 #include "log.h"
 #include "metadata.h"
 #include "onfi_1_0.h"
+#include "platform.h"     /* platform_now_ms（epoch 存活上界） */
 #include "ssd_compiler.h" /* DTCM_DATA */
 #include "ssd_types.h"
 #include "timer.h"
@@ -59,6 +61,11 @@
 // T3 定时的最小 journal 增量：一条 CP record 是 21 页，加此门后轻载下不会每个
 // 定时拍都写一条 record（数值为本仓经验值）。
 #define CP_T3_MIN_JOURNAL_DELTA (64U)
+
+// 全局 CP epoch 的存活上界：单 die 单次 CP 通常 < 1 s（上板实测约 50~100 ms），
+// epoch 长时间停在 commit 之前说明某 die 的 CP 无法推进；必须中止本 epoch，
+// 否则所有 die 都等不到 Header 写权限。数值为本仓经验值。
+#define CP_EPOCH_TIMEOUT_MS (10000U)
 
 /* ── 内部定义（仅本编译单元使用）── */
 
@@ -308,8 +315,9 @@ static void cp_hdr_fill(cp_header_s *cp, const cp_handle_s *h, DWORD sequence, D
     cp->region_count = region_words;
 
     cp->magic            = CP_MAGIC;
-    cp->sequence         = sequence;    /* 本池自己的单调序号 */
-    cp->journal_sequence = journal_seq; /* 截断到此 seq（job 起点快照） */
+    cp->sequence         = sequence;       /* 本池自己的单调序号 */
+    cp->journal_sequence = journal_seq;    /* 截断到此 seq（job 起点快照） */
+    cp->barrier_wal      = h->barrier_wal; /* 全局 CP barrier（所有 die 共识） */
     cp->layout_version   = FTL_MEDIA_LAYOUT_VERSION;
     cp->block_word_count = FTL_BLOCK_TOTAL;
     cp->block_word_bytes = CP_BLOCK_WORD_BYTES;
@@ -321,7 +329,7 @@ static void cp_hdr_fill(cp_header_s *cp, const cp_handle_s *h, DWORD sequence, D
     memcpy(cp->wear_page_crc, h->hdr.wear_page_crc, sizeof(cp->wear_page_crc));
     cp->record_pages = CP_RECORD_PAGES;
 
-    const BYTE life_die = topo_2_die(h->topo);
+    const BYTE life_die = h->die;
 
     if (life_die != FTL_DIE_INVALID)
     {
@@ -350,6 +358,12 @@ static void cp_hdr_write_handle_callback(cp_handle_s *h, BOOL failed)
         return;
     }
     h->cp_state.last_journal_sequence = h->journal_seq; /* T3 空转门 / 增量判据 */
+    // 全局两阶段：记录本 die 的 Header 已 durable；所有 die 到齐后（CP_TRUNC_PREP
+    // 的门）才允许回收 journal 旧块。
+    if ((g_ftl_dev.cp_epoch_active != false) && (h->barrier_wal == g_ftl_dev.cp_epoch_barrier))
+    {
+        g_ftl_dev.cp_epoch_hdr_mask |= BIT(h->die);
+    }
     // Header 是 commit 页：此时快照的脏区都已落盘。若本次 CP 起点覆盖了
     // Journal 的持久性失败点，可清除 pending（见 jrn_write_failure_clear）。
     jrn_write_failure_clear(h->journal, h->journal_seq);
@@ -372,34 +386,32 @@ static void cp_hdr_write_handle_callback(cp_handle_s *h, BOOL failed)
  *
  * 拓扑取 alloc 的 ch/ce/lun（handle 先整体清零，再逐字段重绑）。
  *
- * @param h            checkpoint handle
- * @param cache        L2P cache
- * @param journal      Journal
- * @param metadata_dir Directory
- * @param alloc        allocator（同时作为本实例拓扑来源）
+ * @param h    checkpoint handle
+ * @param bind 窄上下文（die / cache / journal / metadata_dir / alloc）
  */
-void cp_init(cp_handle_s *h, l2p_cache_s *cache, l2p_jrn_s *journal, md_dir_cache_s *metadata_dir, alc_s *alloc)
+void cp_init(cp_handle_s *h, const cp_bind_s *bind)
 {
     ASSERT(h != NULL);
-    ASSERT(cache != NULL);
-    ASSERT(journal != NULL);
-    ASSERT(metadata_dir != NULL);
-    ASSERT(alloc != NULL);
+    ASSERT(bind != NULL);
+    ASSERT(bind->cache != NULL);
+    ASSERT(bind->journal != NULL);
+    ASSERT(bind->metadata_dir != NULL);
+    ASSERT(bind->alloc != NULL);
 
     memset(h, 0, sizeof(*h));
-    h->cache        = cache;
-    h->journal      = journal;
-    h->metadata_dir = metadata_dir;
-    h->alloc        = alloc;
-    h->topo         = alc_topo(alloc);
+    h->die          = bind->die;
+    h->cache        = bind->cache;
+    h->journal      = bind->journal;
+    h->metadata_dir = bind->metadata_dir;
+    h->alloc        = bind->alloc;
+    h->topo         = alc_topo(bind->alloc);
     log_ratelimit_init(&h->rl_abort, LOG_RATE_SLOW_INTERVAL_MS);
-    log_ratelimit_init(&h->rl_done, LOG_RATE_SLOW_INTERVAL_MS);
     log_heartbeat_end(&h->hb);
     h->cp_state.next_t3_ms = platform_now_ms() + CP_TIME_INTERVAL_MS;
 
 #if SSD_STATS_ENABLE
     {
-        const BYTE inst = topo_2_die(h->topo);
+        const BYTE inst = h->die;
 
         if (inst == FTL_DIE_INVALID)
         {
@@ -418,6 +430,47 @@ void cp_init(cp_handle_s *h, l2p_cache_s *cache, l2p_jrn_s *journal, md_dir_cach
 /* ── record ── */
 
 /**
+ * @brief 读一条 CP record 的 Header（镜像 plane 任一有效副本即可）。
+ *
+ * @param topo        record 所在实例拓扑
+ * @param ring        池几何
+ * @param record_idx  池内槽位
+ * @param any_version true = 只校验 magic / sequence（格式化判据探针放宽版本）
+ * @param out         输出：命中的 Header
+ * @return FTL_OK 命中；FTL_ERROR 无有效副本
+ */
+static ftl_status_e cp_record_hdr_read(const ftl_topo_s *topo, const md_ring_s *ring, WORD record_idx, BOOL any_version, cp_header_s *out)
+{
+    const BYTE plane_count = md_ring_plane_count(ring->plane_mask);
+
+    for (BYTE pi = 0U; pi < plane_count; pi++)
+    {
+        const BYTE  plane = md_ring_plane_at(ring->plane_mask, pi);
+        const DWORD addr  = md_ring_addr_plane(ring, topo, record_idx, 0U, plane);
+
+        if (ftl_sync_read_page(addr, out, sizeof(*out), FTL_PAGE_CFG_META()) != FTL_OK)
+        {
+            continue;
+        }
+        if (any_version != false)
+        {
+            // 格式化判据：版本不符也要能定位出来；其余校验与 cp_hdr_is_valid 同源。
+            if ((out->magic == CP_MAGIC) && (out->sequence != 0U) && (out->sequence != UINT32_MAX))
+            {
+                return FTL_OK;
+            }
+            continue;
+        }
+        if (cp_hdr_is_valid(out) != false)
+        {
+            return FTL_OK;
+        }
+    }
+
+    return FTL_ERROR;
+}
+
+/**
  * @brief Checkpoint record 探针（见 metadata_ring_probe_fn_t）。
  * full 与廉价探针等价（一条 record 只有一页），故忽略。
  *
@@ -433,33 +486,14 @@ static ftl_status_e cp_record_probe(void *ctx, WORD record_idx, BOOL full, DWORD
 
     SSD_DISCARD(full);
 
-    // 镜像池：任一 plane 的副本有效即可。
-    const BYTE plane_count = md_ring_plane_count(c->ring.plane_mask);
-
-    for (BYTE pi = 0U; pi < plane_count; pi++)
+    // 镜像池：任一 plane 的副本有效即可（读/校验与 boot 定位共用同一漏斗）。
+    if (cp_record_hdr_read(&c->topo, &c->ring, record_idx, c->any_version, &s_probe_hdr) != FTL_OK)
     {
-        const BYTE   plane = md_ring_plane_at(c->ring.plane_mask, pi);
-        DWORD        addr  = md_ring_addr_plane(&c->ring, &c->topo, record_idx, 0U, plane);
-        cp_header_s *hdr   = &s_probe_hdr;
-
-        if (ftl_sync_read_page(addr, hdr, sizeof(*hdr), FTL_PAGE_CFG_META()) != FTL_OK)
-        {
-            continue;
-        }
-        if ((hdr->magic != CP_MAGIC) || (hdr->sequence == 0U) || (hdr->sequence == UINT32_MAX))
-        {
-            continue; /* 0 = 未写；UINT32_MAX = 半编程（擦除态），见 cp_hdr_is_valid */
-        }
-        if ((c->any_version == false) && (hdr->layout_version != FTL_MEDIA_LAYOUT_VERSION))
-        {
-            continue; /* 正常定位只认当前版本；格式化判据探针放宽到任意版本 */
-        }
-
-        *out_sequence = hdr->sequence;
-        return FTL_OK;
+        return FTL_ERROR;
     }
 
-    return FTL_ERROR;
+    *out_sequence = s_probe_hdr.sequence;
+    return FTL_OK;
 }
 
 /* ── ring ── */
@@ -856,7 +890,7 @@ ftl_status_e cp_pool_find_latest(cp_handle_s *h, cp_header_s *cp, WORD *out_reco
     h->cp_state.last_journal_sequence = cp->journal_sequence;
 
     {
-        const BYTE life_die = topo_2_die(h->topo);
+        const BYTE life_die = h->die;
 
         if (life_die != FTL_DIE_INVALID)
         {
@@ -874,6 +908,77 @@ ftl_status_e cp_pool_find_latest(cp_handle_s *h, cp_header_s *cp, WORD *out_reco
 
     LOGI(LOG_TAG_CP "find latest seq=%lu idx=%hu jrn_seq=%lu\r\n", cp->sequence, loc.newest_idx, cp->journal_sequence);
     return FTL_OK;
+}
+
+/**
+ * @brief 在 CP 池中找「barrier ≤ limit 的最新一条」记录。
+ *
+ * @param h              Checkpoint handle
+ * @param limit          barrier 上界（含）
+ * @param cp             输出：命中 Header（调用者提供缓冲）
+ * @param out_record_idx 输出：池内槽位（可 NULL；未命中不写）
+ * @param out_barrier    输出：命中记录的 barrier（可 NULL；未命中不写）
+ * @return true = 找到；false = 池内无满足条件的有效记录
+ *
+ * @note 只读：不改 cp_state。写游标必须停在本 session 最新记录之后，
+ *       boot 共识回滚到旧记录时不能把后续 CP 写回旧槽。
+ * @note 同一 barrier 可能因重建复用出现多条，取 sequence 最大者。
+ */
+BOOL cp_pool_find_barrier_le(cp_handle_s *h, DWORD limit, cp_header_s *cp, WORD *out_record_idx, DWORD *out_barrier)
+{
+    ASSERT(h != NULL);
+    ASSERT(cp != NULL);
+
+    md_ring_s ring;
+    cp_ring_init(h->alloc, &ring);
+
+    const WORD total = md_ring_total_records(&ring);
+
+    DWORD best_seq     = 0U;
+    DWORD best_barrier = 0U;
+    WORD  best_idx     = 0U;
+    BOOL  found        = false;
+
+    for (WORD idx = 0U; idx < total; idx++)
+    {
+        // 单线程 boot 串行调用；复用探针 scratch，避免 2 KB 栈帧。
+        cp_header_s *cand = &s_probe_hdr;
+
+        if (cp_record_hdr_read(&h->topo, &ring, idx, false, cand) != FTL_OK)
+        {
+            continue;
+        }
+        if (cand->barrier_wal > limit)
+        {
+            continue;
+        }
+        if ((found != false) && (cand->sequence <= best_seq))
+        {
+            continue;
+        }
+
+        *cp          = *cand;
+        best_seq     = cand->sequence;
+        best_barrier = cand->barrier_wal;
+        best_idx     = idx;
+        found        = true;
+    }
+
+    if (found == false)
+    {
+        return false;
+    }
+    if (out_record_idx != NULL)
+    {
+        *out_record_idx = best_idx;
+    }
+    if (out_barrier != NULL)
+    {
+        *out_barrier = best_barrier;
+    }
+
+    LOGI(LOG_TAG_CP "find barrier<=%lu -> barrier=%lu seq=%lu idx=%hu\r\n", limit, best_barrier, best_seq, best_idx);
+    return true;
 }
 
 /* ── wear ── */
@@ -1045,7 +1150,7 @@ static BOOL cp_initial_record_write_checked(ftl_ctx_s *ftl, const md_ring_s *rin
 
     for (BYTE i = 0U; i < FTL_CHECKPOINT_WEAR_PAGES; i++)
     {
-        cp_wear_page_build(&ftl->alloc, i, wear_page);
+        cp_wear_page_build(ftl->alloc, i, wear_page);
 
         const DWORD addr = md_ring_addr(ring, &ftl->topo, slot, (1U + CP_BLOCK_PAGES + i));
 
@@ -1105,7 +1210,7 @@ ftl_status_e cp_initial_record_write(ftl_ctx_s *ftl)
     WORD        *words = cp_block_words_get(h);
 
     // 完整 per-block metadata snapshot：与 carve 后的池归属一致（由调用者先 carve）。
-    cp_block_snapshot(&ftl->alloc, ftl->metadata_dir, words);
+    cp_block_snapshot(ftl->alloc, ftl->metadata_dir, words);
 
     md_ring_s ring;
     cp_ring_init(h->alloc, &ring);
@@ -1115,7 +1220,7 @@ ftl_status_e cp_initial_record_write(ftl_ctx_s *ftl)
 
     for (BYTE i = 0U; i < FTL_CHECKPOINT_WEAR_PAGES; i++)
     {
-        cp_wear_page_build(&ftl->alloc, i, wear_page);
+        cp_wear_page_build(ftl->alloc, i, wear_page);
         h->hdr.wear_page_crc[i] = crc_compute_iso_hdlc(wear_page, PAGE_MAIN_SIZE);
     }
 
@@ -1158,7 +1263,7 @@ ftl_status_e cp_initial_record_write(ftl_ctx_s *ftl)
                 // H39：不写死 plane 下标。
                 for (BYTE p = 0U; p < PLANE_NUM; p++)
                 {
-                    bbt_mark_bad(&ftl->alloc, ftl_gblock(p, bad_block));
+                    bbt_mark_bad(ftl->alloc, ftl_gblock(p, bad_block));
                 }
             }
             return FTL_OK;
@@ -1356,7 +1461,7 @@ void ftl_checkpoint_op_callback(ftl_ctx_s *ftl, const fc_cmd_status_s *completio
  */
 static cp_flush_step_e cp_regions_flush(cp_handle_s *h)
 {
-    const BYTE die = topo_2_die(h->topo);
+    const BYTE die = h->die;
 
     if (h->sched == NULL)
     {
@@ -1388,7 +1493,7 @@ static cp_flush_step_e cp_regions_flush(cp_handle_s *h)
         }
     }
 
-    if (h->sched->l2p_flush_failed != false)
+    if (ftl_sched_l2p_flush_failed(h->die) != false)
     {
         return CP_FLUSH_FAILED;
     }
@@ -1407,7 +1512,7 @@ static cp_flush_step_e cp_regions_flush(cp_handle_s *h)
 
     // scheduler 仍有登记（含 md slot 等待/在飞 flush）。**有登记不等于有进展**：
     // 命令池被占满时 READY item 永远起不来，必须让 stall deadline 生效（CP-04）。
-    if (ftl_sched_l2p_flush_is_pending(h->sched) != false)
+    if (ftl_sched_l2p_flush_is_pending(h->sched, h->die) != false)
     {
         const BOOL progressing = (h->sched->credit[FTL_WORK_CLASS_L2P_FLUSH] > 0U) || l2p_cache_any_inflight(h->cache) || md_is_busy(h->metadata_dir) || (h->metadata_dir->handle.compact_wanted != false);
 
@@ -1445,6 +1550,90 @@ static cp_flush_step_e cp_regions_flush(cp_handle_s *h)
  * @param h       handle
  * @param trigger 本轮触发信息（非空）
  */
+BOOL ftl_cp_epoch_force(const ftl_ctx_s *ftl)
+{
+    ASSERT(ftl != NULL);
+
+    if (g_ftl_dev.cp_epoch_active == false)
+    {
+        return false;
+    }
+
+    const cp_handle_s *h = ftl->cp_handle;
+
+    return (h->active == false) && (h->barrier_wal != g_ftl_dev.cp_epoch_barrier);
+}
+
+void ftl_cp_device_step(void)
+{
+    if (g_ftl_dev.cp_epoch_active == false)
+    {
+        return;
+    }
+
+    // 存活上界：epoch 长期停在 commit 之前 ⇒ 中止本次 epoch，让下一轮重新发起。
+    // 没时钟（platform_now_ms() == 0）时无法判超时，保持等待。
+    const DWORD now_ms = platform_now_ms();
+
+    if ((now_ms != 0U) && (g_ftl_dev.cp_epoch_start_ms != 0U) && ((now_ms - g_ftl_dev.cp_epoch_start_ms) >= CP_EPOCH_TIMEOUT_MS))
+    {
+        LOGW(LOG_TAG_CP "epoch barrier=%lu timeout (commit=%d) — abort\r\n", g_ftl_dev.cp_epoch_barrier, g_ftl_dev.cp_epoch_commit);
+
+        for (BYTE die = 0U; die < DIE_MAX; die++)
+        {
+            cp_handle_s *h = ftl_ctx_get(die)->cp_handle;
+
+            if ((h->barrier_wal == g_ftl_dev.cp_epoch_barrier) && (h->active != false))
+            {
+                cp_job_abort(h);
+            }
+        }
+
+        g_ftl_dev.cp_epoch_active = false;
+        g_ftl_dev.cp_epoch_commit = false;
+        return;
+    }
+
+    BOOL all_prepared = true;
+    BOOL all_done     = true;
+
+    for (BYTE die = 0U; die < DIE_MAX; die++)
+    {
+        const cp_handle_s *h = ftl_ctx_get(die)->cp_handle;
+
+        if (h->barrier_wal != g_ftl_dev.cp_epoch_barrier)
+        {
+            all_prepared = false;
+            all_done     = false;
+            continue;
+        }
+
+        if (h->active != false)
+        {
+            all_done = false;
+
+            if (h->phase != CP_HDR_WRITE)
+            {
+                all_prepared = false;
+            }
+        }
+    }
+
+    if ((all_prepared != false) && (g_ftl_dev.cp_epoch_commit == false))
+    {
+        g_ftl_dev.cp_epoch_commit = true;
+    }
+
+    if (all_done != false)
+    {
+        g_ftl_dev.cp_epoch_active   = false;
+        g_ftl_dev.cp_epoch_commit   = false;
+        g_ftl_dev.cp_epoch_abort    = false;
+        g_ftl_dev.cp_epoch_hdr_mask = 0U;
+        g_ftl_dev.cp_epoch_start_ms = 0U;
+    }
+}
+
 void cp_handle(cp_handle_s *h, const cp_trigger_s *trigger)
 {
     if (h->active == true)
@@ -1507,7 +1696,7 @@ static BOOL cp_job_start_is_due(const cp_handle_s *h, const cp_trigger_s *trigge
     switch ((cp_reason_e)trigger->reason)
     {
         case CP_REASON_ADVANCE:
-            return false;
+            return trigger->force; /* 全局 epoch 强制启动；否则只推进在飞 job */
         case CP_REASON_EMERGENCY:
             return trigger->emergency;
         case CP_REASON_EXPLICIT:
@@ -1562,12 +1751,6 @@ static BOOL cp_job_start_is_due(const cp_handle_s *h, const cp_trigger_s *trigge
  * @param h  Checkpoint handle（读并更新 rl_abort）
  * @return true = 到点可打印；false = 仍在限流窗口内
  */
-static BOOL cp_job_abort_log_is_due(cp_handle_s *h)
-{
-    // 5s：CP 饥饿时每 10~25ms 重试一次，1s 一行仍偏密；卡死是持续状态，5s 足够可见。
-    return log_ratelimit_due(&h->rl_abort);
-}
-
 /**
  * @brief 中止本次 CP：记**首次**失败相位、转 CP_DONE（**不**写 Header / **不**截断 journal）。
  * ⚠ 幂等：cp_job_stall 内部已调用一次，cp_regions_flush 的 FAILED 返回路径会再调一次；
@@ -1577,6 +1760,13 @@ static BOOL cp_job_abort_log_is_due(cp_handle_s *h)
  */
 static void cp_job_abort(cp_handle_s *h)
 {
+    // 本 epoch 任一 die 失败 ⇒ 全体不得回收 journal 旧块：回滚到上一 barrier 时
+    // 需要本 epoch 起点之后的条目重建 valid_count（见 CP_TRUNC_PREP 的门）。
+    if ((g_ftl_dev.cp_epoch_active != false) && (h->barrier_wal == g_ftl_dev.cp_epoch_barrier))
+    {
+        g_ftl_dev.cp_epoch_abort = true;
+    }
+
     // 放弃本 job 可能持有的目录检查点单飞锁（prepare 之后没走到 commit）。
     md_dir_ckpt_write_abort(h->metadata_dir, &h->dir);
 
@@ -1618,16 +1808,16 @@ static BOOL cp_job_stall(cp_handle_s *h)
     }
     if (timer_deadline_expired(&h->submit_deadline, now_ms))
     {
-        if (cp_job_abort_log_is_due(h))
+        // 提交停滞 = 资源 starvation 的瞬态中止：预期等待，只在 debug 档留现场。
         {
             fc_resource_stats_s rs;
             WORD                opc[FTL_OP_COUNT];
 
             SSD_DISCARD(fc_resource_stats_get(&rs));
             ftl_op_req_counts(opc);
-            LOGW(LOG_TAG_CP "submit stalled %lums — abort phase=%d free=%hu cmd=%hu buf=%hu\r\n", (now_ms - h->submit_deadline.at) + FTL_SUBMIT_TIMEOUT_MS, h->phase, h->alloc->free_count, rs.command_used, rs.buffer_used);
-            LOGW(LOG_TAG_CP "held ops: host=%hu l2p=%hu cp=%hu md=%hu gc=%hu wl=%hu\r\n", opc[FTL_OP_HOST_IO], opc[FTL_OP_L2P], opc[FTL_OP_CHECKPOINT], opc[FTL_OP_METADATA], opc[FTL_OP_GC], opc[FTL_OP_WL]);
-            LOGW(LOG_TAG_CP "held ops: jrn=%hu pad=%hu bbt=%hu rr=%hu sync=%hu\r\n", opc[FTL_OP_JOURNAL], opc[FTL_OP_CACHE_PAD], opc[FTL_OP_BBT], opc[FTL_OP_READ_RECOVERY], opc[FTL_OP_SYNC_WAIT]);
+            LOGD(LOG_TAG_CP "submit stalled %lums — abort phase=%d free=%hu cmd=%hu buf=%hu\r\n", (now_ms - h->submit_deadline.at) + FTL_SUBMIT_TIMEOUT_MS, h->phase, h->alloc->free_count, rs.command_used, rs.buffer_used);
+            LOGD(LOG_TAG_CP "held ops: host=%hu l2p=%hu cp=%hu md=%hu gc=%hu wl=%hu\r\n", opc[FTL_OP_HOST_IO], opc[FTL_OP_L2P], opc[FTL_OP_CHECKPOINT], opc[FTL_OP_METADATA], opc[FTL_OP_GC], opc[FTL_OP_WL]);
+            LOGD(LOG_TAG_CP "held ops: jrn=%hu pad=%hu bbt=%hu rr=%hu sync=%hu\r\n", opc[FTL_OP_JOURNAL], opc[FTL_OP_CACHE_PAD], opc[FTL_OP_BBT], opc[FTL_OP_READ_RECOVERY], opc[FTL_OP_SYNC_WAIT]);
         }
         h->timed_out     = true;
         h->timeout_phase = h->phase;
@@ -1865,6 +2055,12 @@ static void cp_job_step(cp_handle_s *h)
 
             case CP_HDR_WRITE:
             {
+                // 全局两阶段：所有 die 的快照（块/磨损/目录/region）完成前不得写 Header。
+                if ((h->barrier_wal == g_ftl_dev.cp_epoch_barrier) && (g_ftl_dev.cp_epoch_commit == false))
+                {
+                    return; /* 等 ftl_cp_device_step 放行 */
+                }
+
                 // 2KB Header 页常驻 handle，避免运行期 CP 路径的 2KB 栈帧。
                 cp_header_s *cp = (cp_header_s *)h->hdr.hdr_buf;
 
@@ -1880,6 +2076,27 @@ static void cp_job_step(cp_handle_s *h)
 
             case CP_TRUNC_PREP:
             {
+                // 全局 truncate-all 门：本 epoch 所有 die 的 Header 都 durable 之后，
+                // 各 die 才允许回收 journal 旧块。否则掉电后共识回滚到更旧 barrier
+                // 时缺本 epoch 的条目 ⇒ valid_count 无法重建（静默漏账）。
+                // 本 epoch 任一 die 失败 ⇒ 全体跳过回收，只复位水位标志。
+                if (h->barrier_wal == g_ftl_dev.cp_epoch_barrier)
+                {
+                    if (g_ftl_dev.cp_epoch_abort != false)
+                    {
+                        jrn_truncate_commit(h->journal, JRN_BLOCK_NONE);
+                        h->phase = CP_DONE;
+                        break;
+                    }
+
+                    const DWORD all_die_mask = GENMASK(DIE_MAX - 1U, 0U);
+
+                    if (g_ftl_dev.cp_epoch_hdr_mask != all_die_mask)
+                    {
+                        return; /* 等其它 die 写完 Header；epoch 超时由 device_step 中止 */
+                    }
+                }
+
                 // ⑤ 截断 Journal：预擦环形最旧块（纯 RAM 判定 + 算址，不动介质）。
                 // ⚠ 无论 plan 返回 JRN_TRUNC_ALREADY（已预擦过）还是
                 // JRN_TRUNC_NO_TRUNCATE（水位不满足），本 CP 都已**完成**它承诺的事
@@ -1918,22 +2135,27 @@ static void cp_job_step(cp_handle_s *h)
 #endif
                 if (h->failed)
                 {
-                    LOGW_RATE(cp_job_abort_log_is_due(h), h->rl_abort.suppressed, LOG_TAG_CP "abort at phase=%d (不写 Header / 不截断，脏区与 journal 保留)", h->fail_phase);
+                    if (h->timed_out)
+                    {
+                        // 提交停滞已在 cp_job_stall 留痕：预期背压，不占 release W/E。
+                        LOGD(LOG_TAG_CP "abort (submit stalled) phase=%d\r\n", h->fail_phase);
+                    }
+                    else
+                    {
+                        LOGE_RATE(log_ratelimit_due(&h->rl_abort), h->rl_abort.suppressed, LOG_TAG_CP "abort at phase=%d (不写 Header / 不截断，脏区与 journal 保留)", h->fail_phase);
+                    }
                 }
                 else if (h->hdr.seq == 0U)
                 {
                     // sequence 0 = 本 Header 在开机被忽略（commit 页无效）。
                     // 这是缺陷状态：限流后以 ERR 暴露，不再每 CP 刷一行。
-                    LOGE_RATE(cp_job_abort_log_is_due(h), h->rl_abort.suppressed, LOG_TAG_CP "done with invalid seq=0 — header ignored at boot");
+                    LOGE_RATE(log_ratelimit_due(&h->rl_abort), h->rl_abort.suppressed, LOG_TAG_CP "done with invalid seq=0 — header ignored at boot");
                 }
                 else
                 {
-                    // 正常完成：INFO 是「Header 真的落盘」的唯一直接证据（`info` 的 cp=
-                    // 只反映 HDR_PREP 过的序号，不证明写成功）。
-                    // 限流 5 s：水位触发（1024 次写）可能快于 5 s，逐条打印会在
-                    // 115200 串口上刷屏（写满 4 KB TX 环后 usart_log_write 会等待）。
-                    // 被跳过的 CP 不影响判据——最新序号看 `info` 的 cp= 或下一条 done。
-                    LOGD_RATE(log_ratelimit_due(&h->rl_done), h->rl_done.suppressed, LOG_TAG_CP "done seq=%lu jrn_seq=%lu dir_ckpt=%s ms=%lu", h->hdr.seq, h->journal_seq, (h->dir.skip == true) ? "skip" : "written", log_heartbeat_age_ms(&h->hb));
+                    // 正常完成：INFO/DBG 是「Header 真的落盘」的唯一直接证据（`info` 的
+                    // cp= 只反映 HDR_PREP 过的序号，不证明写成功）。debug 档逐条保留。
+                    LOGD(LOG_TAG_CP "done seq=%lu jrn_seq=%lu dir_ckpt=%s ms=%lu\r\n", h->hdr.seq, h->journal_seq, (h->dir.skip == true) ? "skip" : "written", log_heartbeat_age_ms(&h->hb));
                 }
 
                 h->active  = false;
@@ -1976,7 +2198,6 @@ static ftl_status_e cp_job_begin(cp_handle_s *h)
     const ftl_topo_s      topo         = h->topo;
     const cp_state_s      cps          = h->cp_state;
     const log_ratelimit_s rl_abort     = h->rl_abort;
-    const log_ratelimit_s rl_done      = h->rl_done;
 
     memset(h, 0, sizeof(*h));
 
@@ -1988,21 +2209,32 @@ static ftl_status_e cp_job_begin(cp_handle_s *h)
     h->topo         = topo;
     h->cp_state     = cps;
     h->rl_abort     = rl_abort;
-    h->rl_done      = rl_done;
 
     // ① 起点快照（**必须早于任何 flush**，见文件头"快照点前移"的长注释）：
     // flush 成功会清 region 脏位 ⇒ 快照必须先行；journal 水位同理。
     // 共享 cache 的脏位图是全局的；本 job 只需要本 die 的局部 2048-bit 快照。
-    const BYTE die = topo_2_die(h->topo);
+    const BYTE die = h->die;
 
     // 新 CP job：清上一轮 scheduler 的 L2P flush 登记；本次 snapshot 重新登记。
     if (h->sched != NULL)
     {
-        ftl_sched_l2p_flush_reset(h->sched);
+        ftl_sched_l2p_flush_reset(h->sched, h->die);
     }
 
     l2p_owner_bitmap_snapshot(h->cache, die, h->region_bitmap);
     h->journal_seq = jrn_sequence_get(h->journal);
+
+    // 全局 CP epoch：任 die 起点开启；同一 epoch 内所有 die 共用 barrier。
+    if (g_ftl_dev.cp_epoch_active == false)
+    {
+        g_ftl_dev.cp_epoch_active   = true;
+        g_ftl_dev.cp_epoch_commit   = false;
+        g_ftl_dev.cp_epoch_abort    = false;
+        g_ftl_dev.cp_epoch_hdr_mask = 0U;
+        g_ftl_dev.cp_epoch_barrier  = ftl_cp_barrier_next();
+        g_ftl_dev.cp_epoch_start_ms = platform_now_ms();
+    }
+    h->barrier_wal = g_ftl_dev.cp_epoch_barrier;
 
     // 块元数据快照与 region_bitmap / journal_seq 在**同一个协作点**取定：
     // 单线程 superloop 里本函数不会被完成回调打断 ⇒ 三者是同一个 cut。

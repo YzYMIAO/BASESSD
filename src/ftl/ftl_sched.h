@@ -19,9 +19,10 @@
 #include "ssd_types.h"
 #include "stats.h"
 
-/* 本池只承载活动 item。容量 = 后台 job 预留 10 + L2P_FLUSH 64 + L2P_LOAD 8
- * + 预取 2 + host group 32 + 12 余量；CP snapshot 与 pending groups 仍是各自 backlog。 */
-#define FTL_SCHED_MAX_WORK (128U)
+/* 本池只承载活动 item，设备一份。容量 = 后台 job 预留（FTL_DIE_MAX × 10）
+ * + L2P_FLUSH 64 + L2P_LOAD 8 + 预取 2 + host group 32 + 余量；CP snapshot 与
+ * pending groups 仍是各自 backlog。静态断言在 ftl_sched.c 校验下界。 */
+#define FTL_SCHED_MAX_WORK (256U)
 
 /* demand load 的 class credit：与 CRIT 命令预留 8 对齐（含在飞重试余量）。
  * 只是本仓上限，不是行业值。 */
@@ -113,6 +114,7 @@ typedef struct FTL_WORK_ITEM_S
     ftl_work_class_e class_id;
     ftl_work_state_e state;
     BOOL             prefetch; /* true = 预取 L2P_LOAD（与 demand load 分开计 credit） */
+    BYTE             die;      /* 执行归属：bg/L2P item 的 die；填 padding，保持 20B */
     WORD             magic;    /* 分配时写 FTL_SCHED_ITEM_MAGIC；防越界/脏值 */
 } ftl_work_item_s;
 
@@ -131,7 +133,7 @@ typedef struct BG_LEVEL_CONFIGURATION_S
     DWORD task_mask;   /* 本档位允许的预算任务位集合（1U << job） */
 } bg_level_cfg_s;
 
-/* 每实例后台策略状态（任务表是共享只读，不逐实例复制）。 */
+/* 设备级后台策略状态（任务表是共享只读，不逐实例复制）。 */
 typedef struct FTL_SCHED_BG_S
 {
     const bg_task_s      *tasks;
@@ -161,15 +163,13 @@ typedef struct FTL_SCHED_STATISTICS_S
 
 typedef struct FTL_SCHEDULER_S
 {
-    ftl_work_item_s *items;                      /* 静态 workspace（SRAM3，按 die 一份） */
-    BYTE             die;                        /* 本 scheduler 的 die 号（workspace 行 / 日志） */
+    ftl_work_item_s *items;                      /* 静态 workspace（SRAM3，设备一份） */
     DWORD            credit[FTL_WORK_CLASS_NUM]; /* 只有 L2P_LOAD / L2P_FLUSH 使用；其余 class 仅观测 */
     WORD             host_items;                 /* 活动 host item 数（快速判空） */
     WORD             flush_items;                /* 普通 L2P_FLUSH item 数（不含后台 job） */
     WORD             prefetch_items;             /* 活动预取 L2P_LOAD item 数（独立 credit） */
     BOOL             host_running;               /* host 补发重入保护（完成回调可重入 submit） */
-    BOOL             l2p_flush_failed;
-    ftl_sched_bg_s   bg; /* 后台策略：任务表 / 档位 / token bucket */
+    ftl_sched_bg_s   bg;                         /* 后台策略：任务表 / 档位 / token bucket */
 #if SSD_STATS_ENABLE
     ftl_sched_stats_s stats;
 #endif
@@ -177,8 +177,11 @@ typedef struct FTL_SCHEDULER_S
 
 /* ── 查询 / 谓词 ── */
 
-/** @brief 是否仍有活动 L2P flush item。 */
-BOOL ftl_sched_l2p_flush_is_pending(const ftl_sched_s *sched);
+/** @brief 指定 die 是否仍有活动 L2P flush item。 */
+BOOL ftl_sched_l2p_flush_is_pending(const ftl_sched_s *sched, BYTE die);
+
+/** @brief 指定 die 的 L2P flush 是否失败过（CP 读取；标记本身按 die 存在 scheduler 内）。 */
+BOOL ftl_sched_l2p_flush_failed(BYTE die);
 
 /**
  * @brief host 写启动许可（读路径不调用）。
@@ -201,11 +204,11 @@ BOOL ftl_sched_l2p_flush_request(ftl_sched_s *sched, DWORD region);
 void ftl_sched_l2p_load_finish(ftl_sched_s *sched, DWORD region, BOOL prefetch);
 
 /**
- * @brief 清空 L2P_FLUSH 登记（新 CP job 起点）。
+ * @brief 清空指定 die 的 L2P_FLUSH 登记（新 CP job 起点）。
  *
- * @note 保留在飞 L2P_LOAD。
+ * @note 保留在飞 L2P_LOAD；只释放 owner die 匹配的 item。
  */
-void ftl_sched_l2p_flush_reset(ftl_sched_s *sched);
+void ftl_sched_l2p_flush_reset(ftl_sched_s *sched, BYTE die);
 
 /* ── host 组 ── */
 
@@ -225,9 +228,9 @@ void ftl_sched_host_reap(ftl_ctx_s *ftl);
 /**
  * @brief 提交一个后台 job 请求（幂等；后台策略只提交请求）。
  *
- * @note 后台 job 使用预留 item，不会因池满失败。
+ * @note 后台 job 使用预留 item，不会因池满失败；每个 die 有独立预留槽。
  */
-void ftl_sched_bg_request(ftl_sched_s *sched, ftl_bg_job_e job);
+void ftl_sched_bg_request(ftl_sched_s *sched, BYTE die, ftl_bg_job_e job);
 
 /**
  * @brief FC 完成通知：回收已完成 item 并唤醒 MD_SLOT 依赖。
@@ -277,7 +280,23 @@ void ftl_sched_debug_dump(const ftl_ctx_s *ftl, BYTE die);
  */
 void ftl_sched_dispatch(ftl_ctx_s *ftl);
 
+/** @brief 是否由 main 的全局 host 阶段统一派发。 */
+BOOL ftl_sched_global_dispatch(void);
+
+/**
+ * @brief 全局 host 阶段派发：所有 die 的 READ → 所有 die 的 WRITE → 后台 job。
+ *
+ * @note 只有 main 主循环使用；UT / boot_mbr 仍用 per-die `ftl_sched_dispatch`。
+ */
+void ftl_sched_dispatch_all(void);
+
+/** @brief 切换全局 host 阶段派发（main 启动后开启）。 */
+void ftl_sched_set_global_dispatch(BOOL enabled);
+
 /* ── 入口 ── */
+
+/** @brief 取设备唯一的 scheduler（所有 die 共享）。 */
+ftl_sched_s *ftl_sched_get(void);
 
 /**
  * @brief 登记一个 L2P_LOAD（已由 L2P 层启动）。
@@ -296,7 +315,6 @@ BOOL ftl_sched_host_begin(ftl_sched_s *sched, WORD group, BOOL is_read);
  */
 void ftl_sched_bg_init(ftl_sched_s *sched);
 
-/** @brief 初始化本 die 的调度器（绑定 workspace、清空 item / credit）。 */
-void ftl_sched_init(ftl_sched_s *sched, BYTE die);
+void ftl_sched_init(ftl_sched_s *sched);
 
 #endif /* FTL_SCHED_H */

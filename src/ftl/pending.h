@@ -97,15 +97,14 @@ typedef enum PENDING_CACHE_ROLE_E
 typedef struct PENDING_REQUEST_S
 {
     /* ── 4B 对齐 ── */
-    DWORD owners;   /* ★ 贡献本子操作的**组位掩码**（bit gi = ftl_group_bit(gi)）。读恒单组；
-                     *   写页打包下一页可能由多个组拼成 ⇒ 完成时逐组递减（见
-                     *   pend_group_subop_finish_multi）。 */
-    DWORD lba;      /* 子操作起始 **全局** host LBA（CW 级：1 LBA = 1 CW = 512B）。
-                     * ⚠ 写页打包：lba = **窗口基址**，逐 CW 的 LBA = lba + bit（bit 同 cw_bitmap） */
-    void *buffer;   /* 子操作缓冲（读=写回处，= 组基缓冲 + LBA 偏移 × FTL_IU_BYTES；
-                     *   写页打包后恒 NULL——数据在 ftl->wbuf.data，完成时不读它） */
-    DWORD new_pba;  /* 新分配的 **plane0 页** PBA（本页未覆盖 plane0 ⇒ NAND_PBA_INVALID） */
-    DWORD new_pba1; /* 新分配的 **plane1 页** PBA（未覆盖 plane1 ⇒ NAND_PBA_INVALID） */
+    DWORD owners;             /* ★ 贡献本子操作的**组位掩码**（bit gi = ftl_group_bit(gi)）。读恒单组；
+                               *   写页打包下一页可能由多个组拼成 ⇒ 完成时逐组递减（见
+                               *   pend_group_subop_finish_multi）。 */
+    DWORD lba;                /* 子操作起始 **全局** host LBA（CW 级：1 LBA = 1 CW = 512B）。
+                               * ⚠ 写页打包：lba = **窗口基址**，逐 CW 的 LBA = lba + bit（bit 同 cw_bitmap） */
+    void *buffer;             /* 子操作缓冲（读=写回处，= 组基缓冲 + LBA 偏移 × FTL_IU_BYTES；
+                               *   写页打包后恒 NULL——数据在 ftl->wbuf.data，完成时不读它） */
+    DWORD new_pba[PLANE_NUM]; /* [plane] 新分配的页 PBA（本页未覆盖该 plane ⇒ NAND_PBA_INVALID） */
     /* ⚠ **不存 old_pba**：完成时按 LBA 重查 L2P 得到"此刻被替换的映射"。这比提交时快照
      *   更正确——同一 LBA 的两次写在飞时，先完成的先改 L2P，后完成的重查即得前者，
      *   提交时快照会让两条 journal 都指向最初映射（链断）。 */
@@ -158,18 +157,24 @@ typedef struct PENDING_COMPLETION_S
     pending_cb_fn_t        on_complete;     /* 全部子操作完成后调用一次 */
     void                  *on_complete_ctx; /* 回调上下文 */
     /* 读页就绪（可选）：读 subop 数据已拷进 buffer 后逐页回调（HIL 流式读用）。 */
-    void (*read_ready)(void *ctx, QWORD lba, DWORD count);
+    void (*read_ready)(void *ctx, DWORD lba, DWORD count);
     void *read_ready_ctx;
 } pend_comp_s;
 
 typedef struct PENDING_GROUP_S
 {
-    QWORD       lba;        /* host 起始 LBA */
+    DWORD       lba;        /* host 起始 LBA（DWORD） */
     pend_comp_s completion; /* 完成时交付的缓冲/标志/回调 */
 
     DWORD total;         /* 本请求（run）LBA 总数 */
-    DWORD next;          /* 已下发到的 LBA 偏移 */
+    DWORD next;          /* 已处理 LBA 数（die-major 进度计数） */
     DWORD cmd_remaining; /* 同一 host 命令在本请求之后还剩的 LBA 数 */
+
+    /* die-major page run 游标（设备级 drain 统一使用） */
+    DWORD run_page;  /* 当前 die 的下一页 index */
+    DWORD run_lba;   /* 当前 die 的下一 LBA */
+    BYTE  run_die;   /* 当前处理到哪个 die */
+    BOOL  run_valid; /* true = run_page/run_lba 已初始化 */
 
     WORD         outstanding;      /* 已下发、未完成的子操作数 */
     BYTE         stalls;           /* 连续无进展 drain 轮数 */
@@ -209,13 +214,10 @@ typedef struct PENDING_OPERATION_VIEW_S
     BYTE  n_cw;   /* 子操作覆盖的 CW 数 */
 } pend_op_view_s;
 
+/* new_pba 按 plane 展开为 [PLANE_NUM]；plane 维度变化只改数组宽度，不改结构布局。 */
 _Static_assert(sizeof(pend_req_s) == 40, "pend_req_s 布局漂移（期望 40B）");
 
-/* pending 只有 new_pba/new_pba1 两个 plane 字段：维度一旦 >2，必须显式改结构，
- * 不能靠 `pba[0]/pba[1]` 静默漏掉新增 plane（H39）。 */
-_Static_assert(PLANE_NUM == 2U, "pend_req_s 固定两 plane 字段；PLANE_NUM>2 需扩展结构");
-
-_Static_assert(sizeof(pend_group_s) == 56, "pend_group_s 布局漂移（期望 56B）");
+_Static_assert(sizeof(pend_group_s) == 60, "pend_group_s 布局漂移（期望 60B）");
 
 /**
  * @brief 组 gi 在 owners 位掩码里的位（pend_req_s.owners / pend_group_s 的约定）。
@@ -385,10 +387,10 @@ void pend_bind(pend_ctx_s *table, pend_req_s *req, WORD cmd_id);
  */
 void pend_detach_command(pend_ctx_s *table, pend_req_s *req);
 
-/** @brief 按 cmd_id 直接索引本实例 pending 项。 */
+/** @brief 按 cmd_id 直接索引本表 pending 项。 */
 pend_req_s *pend_find(pend_ctx_s *table, WORD cmd_id);
 
-/** @brief 移除本实例中已完成的 pending 项。 */
+/** @brief 移除本表中已完成的 pending 项。 */
 void pend_remove(pend_ctx_s *table, WORD cmd_id);
 
 /**
@@ -414,7 +416,7 @@ BOOL pend_op_view_get(const pend_ctx_s *table, pend_op_e op, pend_op_view_s *out
  */
 void pend_release_index(pend_ctx_s *table, BYTE index);
 
-/** @brief 本实例当前未决（占用）的 pending 项数。 */
+/** @brief 本表当前未决（占用）的 pending 项数。 */
 WORD pend_slot_count(const pend_ctx_s *table);
 
 /* ── 完成组 API（pend_group_s）── */
@@ -504,7 +506,7 @@ WORD pend_confirm_count(const pend_ctx_s *table);
 
 /* ── 入口 ── */
 
-/** @brief 清空 pending / group 两张表（per-instance）。 */
+/** @brief 清空 pending / group 两张表（设备级）。 */
 void pend_init(pend_ctx_s *table);
 
 #endif /* FTL_PENDING_H */

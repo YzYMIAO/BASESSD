@@ -81,6 +81,17 @@ typedef enum FTL_CACHE_WRITE_RESULT_E
     FTL_CACHE_WRITE_ERROR    = 3, /* 永久错误：组报 IO_ERROR */
 } ftl_cache_write_result_e;
 
+/* cache 读写尝试的公共请求（读 / 写共用字段；方向由入口区分）。 */
+typedef struct FTL_CACHE_IO_REQ_S
+{
+    ftl_ctx_s *ftl;      /* 实例（数据所在 die 的后端） */
+    WORD       gi;       /* 组下标 */
+    DWORD      lba;      /* 起始 LBA（pair 对齐） */
+    void      *buffer;   /* 读 = 输出缓冲；写 = 源缓冲 */
+    DWORD      remain;   /* 本组剩余 LBA 数 */
+    DWORD      lba_step; /* 同一 die 相邻页的 LBA 步长（单 die = FTL_LBA_PER_PAIR） */
+} ftl_cache_io_req_s;
+
 /* ── 序列状态查询 / 控制（跨模块只走这里，不直接读 cache_stream.seq 字段）──
  *
  * `cache_stream.seq` 的写者是序列模块（本文件 + ftl.c 的状态机）；ftl_op.c 等
@@ -125,7 +136,7 @@ BOOL ftl_cache_demand_window_check(ftl_ctx_s *ftl);
  * @note DECLINED = 条件不满足、调用者回退普通读（不计数为错误）；
  *       其余返回值见 ftl_cache_read_result_e。
  */
-ftl_cache_read_result_e ftl_cache_read_try(ftl_ctx_s *ftl, WORD gi, DWORD lba, void *buffer, DWORD remain, DWORD *used);
+ftl_cache_read_result_e ftl_cache_read_try(const ftl_cache_io_req_s *req, DWORD *used);
 
 /**
  * @brief 尝试为当前写组提交一个 cache program 窗口（序列状态跨调用 / chunk 保留）。
@@ -136,7 +147,7 @@ ftl_cache_read_result_e ftl_cache_read_try(ftl_ctx_s *ftl, WORD gi, DWORD lba, v
  *       命令、物理 block 边界都不是断点**（44/48h 每条自带地址）；无数据页可 END
  *       时由 service 的 padding END 收尾（ftl.c）。
  */
-ftl_cache_write_result_e ftl_cache_write_try(ftl_ctx_s *ftl, WORD gi, DWORD lba, void *buffer, DWORD remain, DWORD *used);
+ftl_cache_write_result_e ftl_cache_write_try(const ftl_cache_io_req_s *req, DWORD *used);
 
 /* ── 异步页拷贝流水（cache program 写窗口）── */
 
@@ -150,15 +161,15 @@ ftl_cache_write_result_e ftl_cache_write_try(ftl_ctx_s *ftl, WORD gi, DWORD lba,
  * @param src    host 页源（8×512B 连续；由宿主槽保证在 FTL 完成前有效）
  * @return true 已入队；false 队列满（调用者回退 CPU 拷贝）
  */
-BOOL cache_batch_copy_enqueue(ftl_ctx_s *ftl, DWORD batch, fc_cmd_id_t cmd_id, const fc_buf_id_t ids[], const void *src);
+BOOL cache_batch_copy_enqueue(ftl_ctx_s *owner, DWORD batch, fc_cmd_id_t cmd_id, const fc_buf_id_t ids[], const void *src);
 
 /** @brief 取消某批次的全部拷贝（在飞的中止），用于 build/submit 失败回滚。 */
-void cache_batch_copy_cancel(ftl_ctx_s *ftl, DWORD batch);
+void cache_batch_copy_cancel(DWORD batch);
 
 /** @brief 开一个新的拷贝批次；返回批次号（写窗口 build 用，非 0）。 */
-DWORD cache_batch_copy_begin(ftl_ctx_s *ftl);
+DWORD cache_batch_copy_begin(void);
 
 /** @brief 推进异步拷贝：启动队头 / 处理完成与错误。由 ftl_service 每轮调用。 */
-void cache_batch_copy_step(ftl_ctx_s *ftl);
+void cache_batch_copy_step(void);
 
 #endif /* FTL_CACHE_BATCH_H */

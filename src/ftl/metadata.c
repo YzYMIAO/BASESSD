@@ -28,7 +28,7 @@
 #include "crc.h" /* crc_compute_iso_hdlc：拓扑 fingerprint */
 #include "fc_interface.h"
 #include "field_mask.h"
-#include "ftl.h" /* ftl_ctx_s（服务函数要从实例取 &ftl->alloc） */
+#include "ftl.h" /* ftl_ctx_s（服务函数要从实例取 ftl->alloc） */
 #include "ftl_fc_interface.h"
 #include "ftl_op.h" /* ftl_op_submit / FTL_OP_METADATA */
 #include "journal.h"
@@ -691,7 +691,7 @@ SSD_CODE_FAST DWORD md_ring_addr_plane(const md_ring_s *ring, const ftl_topo_s *
     ASSERT(page_in_record < ring->pages_per_record);
     ASSERT(plane < PLANE_NUM);
 
-    return pba_make(topo->ch, topo->ce, topo->lun, block, plane, page, 0U);
+    return pba_make(topo_2_die(*topo), block, plane, page, 0U);
 }
 
 /**
@@ -1241,11 +1241,11 @@ BOOL md_pool_build_all(alc_s *alloc)
  */
 void md_pool_service(ftl_ctx_s *ftl)
 {
-    alc_s          *alloc   = &ftl->alloc;
+    alc_s          *alloc   = ftl->alloc;
     md_dir_cache_s *dir     = ftl->metadata_dir;
     l2p_jrn_s      *journal = ftl->journal;
 
-    if ((alloc->pools == NULL) || (alloc->pools->dirty == false) || ftl->flags.bg_suspend)
+    if ((alloc->pools == NULL) || (alloc->pools->dirty == false) || ftl->dev->flags.bg_suspend)
     {
         return; /* bg_suspend：bbt --erase / format 期间 RAM 状态已不可信，不重建 */
     }
@@ -1871,7 +1871,7 @@ SSD_CODE_FAST void md_slot_reset(md_dir_cache_s *dir)
  */
 SSD_CODE_FAST BOOL md_slot_pair_append(md_dir_cache_s *dir, alc_s *alloc, DWORD out[L2P_REGION_COPIES])
 {
-    // 前置条件：调用者传 ftl->metadata_dir / &ftl->alloc / 栈上数组（调用链已保证）。
+    // 前置条件：调用者传 ftl->metadata_dir / ftl->alloc / 栈上数组（调用链已保证）。
     if (md_handle_is_idle(dir) == false)
     {
         return false; /* 整理 job 在飞：背压语义（见 md_log_rotate 的 job 让路说明） */
@@ -2499,11 +2499,12 @@ md_dir_cache_s *md_workspace_get(BYTE die)
  */
 void md_init(md_dir_cache_s *dir, alc_s *alloc, const DWORD *total_writes)
 {
-    // 前置条件：唯一调用点 ftl_init 传 &ftl->alloc / &ftl->stats.total_writes（调用链已保证）。
+    // 前置条件：唯一调用点 ftl_init 传 ftl->alloc / &ftl->dev->stats.total_writes（调用链已保证）。
     dir->alloc        = alloc;
     dir->total_writes = total_writes;
 
     s_pool_rebuilt_logged = 0U; /* DTCM NOLOAD：文件级静态必须显式复位 */
+    md_job_log_init();
 
     dir->ckpt.sequence       = 0U;
     dir->ckpt.busy           = false;
@@ -2644,7 +2645,7 @@ static SSD_CODE_FAST void md_load_assemble(md_dir_cache_s *dir, const md_ring_s 
  */
 ftl_status_e md_load(md_dir_cache_s *dir, alc_s *alloc, const DWORD *total_writes)
 {
-    // 前置条件：唯一调用点传 ftl->metadata_dir / &ftl->alloc / &ftl->stats.total_writes。
+    // 前置条件：唯一调用点传 ftl->metadata_dir / ftl->alloc / &ftl->dev->stats.total_writes。
     dir->alloc        = alloc;
     dir->total_writes = total_writes;
 

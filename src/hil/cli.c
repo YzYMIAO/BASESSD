@@ -165,16 +165,16 @@ typedef struct CLI_PENDING_S
     BYTE          busy;    /* 1=有未决 CLI 请求 */
     ssd_host_io_s io;      /* entry + host mutex 的唯一所有者 */
     BYTE          compare; /* rd: 1=compare 模式，0=hex dump */
-    QWORD         lba;     /* 本次请求起始 LBA（结果打印用） */
+    DWORD         lba;     /* 本次请求起始 LBA（结果打印用） */
     DWORD         nblocks; /* 本次请求块数 */
 } cli_pend_s;
 
 /*
- * QWORD（host LBA）一律用 %llu；DWORD 用 %lu。完整 newlib 支持标准长度修饰符。
- * ssd_ctl_s.host_lba_max 仍是 DWORD（32-bit LBA × 512B = 2 TiB 上限），
- * 故仍用 _Static_assert 钉住 FTL_LBA_MAX 装得进 32 位。
+ * host LBA 与 block 数一律用 DWORD（%lu）；QWORD 只用于解析后的范围检查与统计。
+ * ssd_ctl_s.host_lba_max 是 DWORD（32-bit LBA × 512B = 2 TiB 上限），
+ * 故用 _Static_assert 钉住静态几何上界装得进 32 位。
  */
-_Static_assert(FTL_LBA_MAX_AT_MAX <= UINT32_MAX, "FTL_LBA_MAX 超出 32 位，host_lba_max 装不下");
+_Static_assert(FTL_LBA_MAX_AT_MAX_QWORD <= (QWORD)UINT32_MAX, "FTL_LBA_MAX 超出 32 位，host_lba_max 装不下");
 
 /* 行编辑状态：g_cli_line 累积当前行（不含行尾 '\n'），g_cli_length 是已收字节数。
  * 行超过 CLI_LINE_CAPACITY-1 时置 g_cli_discarding 并丢弃到下一个 '\n'
@@ -282,18 +282,6 @@ static void uart_print_status(void)
 static DWORD cli_expect_word(DWORD byte_offset)
 {
     return (byte_offset < (FTL_READ_USER_SIZE * CW_NUM)) ? CLI_PATTERN_LO : CLI_PATTERN_HI;
-}
-
-/**
- * @brief 按 LBA 选出所属 FTL 实例（分片 / 归属）
- *
- * @param lba 起始 LBA
- * @return 实例指针；NULL = 未就绪
- * @note 唯一分片实现是 ssd_controller_route；CLI 不得再自己按 lba_2_die 选实例。
- */
-static ftl_ctx_s *cli_ftl_for_lba(QWORD lba)
-{
-    return ssd_controller_route(&g_ctrl, lba);
 }
 
 /**
@@ -433,16 +421,14 @@ static BOOL cli_parse_dword(const char *text, DWORD *out)
  * ssd_host_io_begin / cli_pending_release 配对完成。
  * 参数已由各命令校验；失败时由 host_io_end 归还 entry + mutex。
  *
- * @param op 请求类型
- * @param lba 起始 LBA
- * @param count LBA 数
- * @param buffer 数据缓冲
- * @param buffer_size 缓冲容量
- * @param compare compare 模式标志
+ * @param req     公共提交请求（复用 ssd_req_s 的提交字段）
+ * @param compare compare 模式标志（CLI 侧语义，不属于 SSD 请求契约）
  * @return true = controller 已受理
  */
-static BOOL cli_host_submit(ssd_req_opcode_e op, QWORD lba, DWORD count, void *buffer, size_t buffer_size, BYTE compare)
+static BOOL cli_host_submit(const ssd_req_s *req, BYTE compare)
 {
+    ASSERT(req != NULL);
+
     if (ssd_host_io_begin(&g_cli_pending.io, &g_ctrl, SSD_HOST_OWNER_CLI) != SSD_STATUS_OK)
     {
         ssd_host_io_end(&g_cli_pending.io);
@@ -453,19 +439,19 @@ static BOOL cli_host_submit(ssd_req_opcode_e op, QWORD lba, DWORD count, void *b
     g_cli_pending.busy = 1U;
 
     g_cli_pending.compare = compare;
-    g_cli_pending.lba     = lba;
-    g_cli_pending.nblocks = count;
+    g_cli_pending.lba     = req->start_lba;
+    g_cli_pending.nblocks = req->block_count;
 
-    ssd_req_s *request = ssd_host_io_request(&g_cli_pending.io);
+    ssd_req_s *request = &g_cli_pending.io.entry->request;
 
     memset(request, 0, sizeof(*request));
-    request->opcode      = op;
-    request->start_lba   = lba;
-    request->block_count = count;
-    request->buffer      = buffer;
-    request->buffer_size = buffer_size;
+    request->opcode      = req->opcode;
+    request->start_lba   = req->start_lba;
+    request->block_count = req->block_count;
+    request->buffer      = req->buffer;
+    request->buffer_size = req->buffer_size;
 
-    if (ssd_host_io_submit(&g_cli_pending.io) != SSD_STATUS_OK)
+    if (ssd_controller_submit(g_cli_pending.io.ctl, request) != SSD_STATUS_OK)
     {
         cli_pending_release();
         CLI_WRITE("error: submit failed\r\n");
@@ -482,13 +468,13 @@ static BOOL cli_host_submit(ssd_req_opcode_e op, QWORD lba, DWORD count, void *b
  */
 static void cli_wr(int argc, char *argv[])
 {
-    QWORD lba;
+    DWORD lba;
     QWORD n_parsed;
     DWORD n;
 
     SSD_DISCARD(argc);
 
-    if ((!cli_parse_uint(argv[1], &lba)) || (!cli_parse_uint(argv[2], &n_parsed)) || (n_parsed == 0U) || (n_parsed > UINT32_MAX))
+    if ((!cli_parse_dword(argv[1], &lba)) || (!cli_parse_uint(argv[2], &n_parsed)) || (n_parsed == 0U) || (n_parsed > UINT32_MAX))
     {
         CLI_WRITE("error: invalid lba/n\r\n");
         return;
@@ -510,12 +496,21 @@ static void cli_wr(int argc, char *argv[])
      * 表现为「写成功但内容不对」。每次 wr 重新预填，保证命令语义是「写固定 pattern」。 */
     cli_pattern_init();
 
-    if (cli_host_submit(SSD_REQUEST_WRITE, lba, n, g_wr_buf, sizeof(g_wr_buf), 0U) == false)
+    ssd_req_s host_req;
+
+    memset(&host_req, 0, sizeof(host_req));
+    host_req.opcode      = SSD_REQUEST_WRITE;
+    host_req.start_lba   = lba;
+    host_req.block_count = n;
+    host_req.buffer      = g_wr_buf;
+    host_req.buffer_size = sizeof(g_wr_buf);
+
+    if (cli_host_submit(&host_req, 0U) == false)
     {
         return;
     }
 
-    LOGI("wr submit ok lba=%llu n=%lu, waiting...\r\n", lba, n);
+    LOGI("wr submit ok lba=%lu n=%lu, waiting...\r\n", lba, n);
     cli_wait_host();
     return;
 }
@@ -528,12 +523,12 @@ static void cli_wr(int argc, char *argv[])
  */
 static void cli_rd(int argc, char *argv[])
 {
-    QWORD lba;
+    DWORD lba;
     QWORD n_parsed;
     DWORD n;
     BYTE  compare = 0U;
 
-    if ((!cli_parse_uint(argv[1], &lba)) || (!cli_parse_uint(argv[2], &n_parsed)) || (n_parsed == 0U) || (n_parsed > UINT32_MAX))
+    if ((!cli_parse_dword(argv[1], &lba)) || (!cli_parse_uint(argv[2], &n_parsed)) || (n_parsed == 0U) || (n_parsed > UINT32_MAX))
     {
         CLI_WRITE("error: invalid lba/n\r\n");
         return;
@@ -563,12 +558,21 @@ static void cli_rd(int argc, char *argv[])
     }
 
     /* 读数据覆盖 pattern；`wr` 每次会重新预填（见 cli_wr），所以 rd→wr 相邻也安全。 */
-    if (cli_host_submit(SSD_REQUEST_READ, lba, n, g_wr_buf, sizeof(g_wr_buf), compare) == false)
+    ssd_req_s host_req;
+
+    memset(&host_req, 0, sizeof(host_req));
+    host_req.opcode      = SSD_REQUEST_READ;
+    host_req.start_lba   = lba;
+    host_req.block_count = n;
+    host_req.buffer      = g_wr_buf;
+    host_req.buffer_size = sizeof(g_wr_buf);
+
+    if (cli_host_submit(&host_req, compare) == false)
     {
         return;
     }
 
-    LOGI("rd submit ok lba=%llu n=%lu%s, waiting...\r\n", lba, n, (compare != 0U) ? " --compare" : "");
+    LOGI("rd submit ok lba=%lu n=%lu%s, waiting...\r\n", lba, n, (compare != 0U) ? " --compare" : "");
     cli_wait_host();
     return;
 }
@@ -581,11 +585,11 @@ static void cli_rd(int argc, char *argv[])
  */
 static void cli_tr(int argc, char *argv[])
 {
-    QWORD lba;
+    DWORD lba;
 
     SSD_DISCARD(argc);
 
-    if (!cli_parse_uint(argv[1], &lba))
+    if (!cli_parse_dword(argv[1], &lba))
     {
         CLI_WRITE("error: invalid lba\r\n");
         return;
@@ -595,7 +599,16 @@ static void cli_tr(int argc, char *argv[])
         CLI_WRITE("error: lba range exceeds lba_max\r\n");
         return;
     }
-    if (cli_host_submit(SSD_REQUEST_TRIM, lba, 1U, g_wr_buf, sizeof(g_wr_buf), 0U) == false)
+    ssd_req_s host_req;
+
+    memset(&host_req, 0, sizeof(host_req));
+    host_req.opcode      = SSD_REQUEST_TRIM;
+    host_req.start_lba   = lba;
+    host_req.block_count = 1U;
+    host_req.buffer      = g_wr_buf;
+    host_req.buffer_size = sizeof(g_wr_buf);
+
+    if (cli_host_submit(&host_req, 0U) == false)
     {
         return;
     }
@@ -624,28 +637,27 @@ static void cli_tr(int argc, char *argv[])
  */
 static void cli_wp(int argc, char *argv[])
 {
-    QWORD      lba;
-    QWORD      n_parsed;
-    QWORD      k_parsed;
-    DWORD      n;
-    DWORD      k;
-    DWORD      i;
-    DWORD      j;
-    BOOL       failed = false;
-    ftl_ctx_s *ftl;
+    DWORD lba;
+    QWORD n_parsed;
+    QWORD k_parsed;
+    DWORD n;
+    DWORD k;
+    DWORD i;
+    DWORD j;
+    BOOL  failed = false;
 
     SSD_DISCARD(argc);
 
     /* wp 要绕过的只是「单条 pending entry」（要在飞多组），跨前端 host mutex 仍
      * 独占：USB 或其他 CLI 请求在飞、或上一批 wp 未走完（g_wp_buf 仍被未下发的
      * 写段持有）时整批拒绝。 */
-    if (ssd_host_mutex_is_held(&g_ctrl.host_req_table) != false)
+    if (g_ctrl.host_req_table.mutex_owner != SSD_HOST_OWNER_NONE)
     {
         CLI_WRITE("error: busy (USB host request / previous wp in flight)\r\n");
         return;
     }
 
-    if ((!cli_parse_uint(argv[1], &lba)) || (!cli_parse_uint(argv[2], &n_parsed)) || (!cli_parse_uint(argv[3], &k_parsed)) || (n_parsed == 0U) || (k_parsed < 2U) || (n_parsed > UINT32_MAX) || (k_parsed > UINT32_MAX))
+    if ((!cli_parse_dword(argv[1], &lba)) || (!cli_parse_uint(argv[2], &n_parsed)) || (!cli_parse_uint(argv[3], &k_parsed)) || (n_parsed == 0U) || (k_parsed < 2U) || (n_parsed > UINT32_MAX) || (k_parsed > UINT32_MAX))
     {
         CLI_WRITE("error: invalid lba/n/k (need n>=1, k>=2)\r\n");
         return;
@@ -670,17 +682,9 @@ static void cli_wp(int argc, char *argv[])
         return;
     }
 
-    /* 按窗口基址选出所属实例（分片 / 归属；与 controller/FTL 的分片规则一致）。 */
-    ftl = cli_ftl_for_lba(lba);
-    if (ftl == NULL)
-    {
-        CLI_WRITE("error: ftl instance not ready\r\n");
-        return;
-    }
-
     /* wp 直接向 FTL 提交、不经 controller，但仍占用 host mutex 直到全部组完成，
      * 防止 USB 前端在 wp 组持有 g_wp_buf 时插队。 */
-    if (ssd_host_mutex_try_acquire(&g_ctrl.host_req_table, SSD_HOST_OWNER_CLI) == false)
+    if (ssd_host_io_mutex_try_acquire(&g_ctrl.host_req_table, SSD_HOST_OWNER_CLI) == false)
     {
         CLI_WRITE("error: busy — host request in flight\r\n");
         return;
@@ -707,7 +711,9 @@ static void cli_wp(int argc, char *argv[])
         ftl_io_req_s req;
 
         memset(&req, 0, sizeof(req));
-        req.lba             = lba + ((QWORD)i * (QWORD)n);
+        const DWORD off = i * n;
+
+        req.lba             = lba + off;
         req.buffer          = &g_wp_buf[(i * n) * FTL_IU_BYTES];
         req.count           = n;
         req.complete_flag   = &g_wp_done[i];
@@ -716,7 +722,7 @@ static void cli_wp(int argc, char *argv[])
         req.on_complete_ctx = NULL;
 
         g_wp_inflight++;
-        if (ftl_submit_write(ftl, &req) != FTL_OK)
+        if (ftl_submit_write(&req) != FTL_OK)
         {
             g_wp_inflight--; /* 本组未建组；此前各组仍会在完成时各自递减 */
             LOGE("wp: group %lu submit failed\r\n", i);
@@ -727,14 +733,14 @@ static void cli_wp(int argc, char *argv[])
 
     /* 失败也要等已提交的组走完：它们仍持有 g_wp_buf 的切片。 */
     cli_wait_wp();
-    ssd_host_mutex_release(&g_ctrl.host_req_table, SSD_HOST_OWNER_CLI);
+    ssd_host_io_mutex_release(&g_ctrl.host_req_table, SSD_HOST_OWNER_CLI);
 
     if (failed)
     {
         return;
     }
 
-    LOGI("wp done lba=%llu n=%lu k=%lu (expect 1 program on flush)\r\n", lba, n, k);
+    LOGI("wp done lba=%lu n=%lu k=%lu (expect 1 program on flush)\r\n", lba, n, k);
     return;
 }
 
@@ -749,7 +755,16 @@ static void cli_fl(int argc, char *argv[])
     SSD_DISCARD(argc);
     SSD_DISCARD(argv);
 
-    if (cli_host_submit(SSD_REQUEST_FLUSH, 0U, 1U, g_wr_buf, sizeof(g_wr_buf), 0U) == false)
+    ssd_req_s host_req;
+
+    memset(&host_req, 0, sizeof(host_req));
+    host_req.opcode      = SSD_REQUEST_FLUSH;
+    host_req.start_lba   = 0U;
+    host_req.block_count = 1U;
+    host_req.buffer      = g_wr_buf;
+    host_req.buffer_size = sizeof(g_wr_buf);
+
+    if (cli_host_submit(&host_req, 0U) == false)
     {
         return;
     }
@@ -784,7 +799,7 @@ static void cli_info(int argc, char *argv[])
         ce  = die_2_ce(die);
         lun = die_2_lun(die);
 
-        const ftl_ctx_s *ftl = g_ctrl.ftl[die];
+        const ftl_ctx_s *ftl = ftl_ctx_get(die);
 
         if (ftl == NULL)
         {
@@ -804,7 +819,7 @@ static void cli_info(int argc, char *argv[])
             SSD_DISCARD(snprintf(mode_text, sizeof(mode_text), "?"));
         }
 
-        LOGI("ftl[%hhu][%hhu][%hhu] mode=%s free=%hu op=%hu/%hu spare=%hu/%hu bad=%hu closed=%hu live=%hu thrash=%d miss=%hhu%% cp=%lu cpa=%d jrn=%lu wr=%lu\r\n", ch, ce, lun, mode_text, ftl->alloc.free_count, alc_op_get_count(&ftl->alloc, 0U), alc_op_get_count(&ftl->alloc, 1U), alc_spare_get_count(&ftl->alloc, 0U), alc_spare_get_count(&ftl->alloc, 1U), ftl->alloc.bad_count, ftl->alloc.closed_sb_count, md_live_block_count(ftl->metadata_dir), ftl->cache->thrash.thrashing, ftl->cache->thrash.miss_pct, ftl->cp_handle->cp_state.sequence, ftl->cp_handle->active, ftl->journal->handle.state.sequence_counter, ftl->stats.total_writes);
+        LOGI("ftl[%hhu][%hhu][%hhu] mode=%s free=%hu op=%hu/%hu spare=%hu/%hu bad=%hu closed=%hu live=%hu thrash=%d miss=%hhu%% cp=%lu cpa=%d jrn=%lu wr=%lu\r\n", ch, ce, lun, mode_text, ftl->alloc->free_count, alc_op_get_count(ftl->alloc, 0U), alc_op_get_count(ftl->alloc, 1U), alc_spare_get_count(ftl->alloc, 0U), alc_spare_get_count(ftl->alloc, 1U), ftl->alloc->bad_count, ftl->alloc->closed_sb_count, md_live_block_count(ftl->metadata_dir), ftl->cache->thrash.thrashing, ftl->cache->thrash.miss_pct, ftl->cp_handle->cp_state.sequence, ftl->cp_handle->active, ftl->journal->handle.state.sequence_counter, ftl->dev->stats.total_writes);
 
         /* 计数类诊断（见 `stat`）：info 只保留身份/状态，避免两套计数视图。 */
 
@@ -843,12 +858,12 @@ static void cli_map(int argc, char *argv[])
     ftl_ctx_s         *ftl;
     const bst_block_s *b;
     DWORD              pba;
-    QWORD              lba;
+    DWORD              lba;
     WORD               g;
 
     SSD_DISCARD(argc);
 
-    if (!cli_parse_uint(argv[1], &lba))
+    if (!cli_parse_dword(argv[1], &lba))
     {
         CLI_WRITE("error: invalid lba\r\n");
         return;
@@ -859,7 +874,7 @@ static void cli_map(int argc, char *argv[])
         return;
     }
 
-    ftl = cli_ftl_for_lba(lba);
+    ftl = ftl_ctx_get(ftl_lba_region_owner_die(lba));
     if (ftl == NULL)
     {
         CLI_WRITE("error: ftl instance not ready\r\n");
@@ -875,20 +890,25 @@ static void cli_map(int argc, char *argv[])
     }
     if (pba == NAND_PBA_INVALID)
     {
-        LOGI("map lba=%llu -> INVALID (未映射)\r\n", lba);
+        LOGI("map lba=%lu -> INVALID (未映射)\r\n", lba);
         return;
     }
     // L2P 条目是介质读回（H29）：非 INVALID 也要合法，否则下面的 BST 摘要会指向
     // 另一块、给出误导性结论（掩码字段保证下标不越界，但语义已错）。
     if (pba_is_valid(pba) == false)
     {
-        LOGE("map lba=%llu -> invalid PBA 0x%08lx (L2P entry corrupt)\r\n", lba, pba);
+        LOGE("map lba=%lu -> invalid PBA 0x%08lx (L2P entry corrupt)\r\n", lba, pba);
         return;
     }
 
+    const BYTE die = pba_to_die(pba);
+    const BYTE ch  = die_2_ch(die);
+    const BYTE ce  = die_2_ce(die);
+    const BYTE lun = die_2_lun(die);
+
     g = ftl_pba_gblock(pba);
-    b = &ftl->alloc.blocks[g];
-    LOGI("map lba=%llu pba=%08lx paa=%08lx ch=%hhu ce=%hhu lun=%hhu plane=%hhu blk=%hu pg=%hhu cw=%hhu g=%hu\r\n", lba, pba, pba_to_paa(pba), pba_to_ch(pba), pba_to_ce(pba), pba_to_lun(pba), pba_to_plane(pba), pba_to_block(pba), pba_to_page(pba), pba_to_cw(pba), g);
+    b = &ftl->alloc->blocks[g];
+    LOGI("map lba=%lu pba=%08lx paa=%08lx die=%hhu ch=%hhu ce=%hhu lun=%hhu plane=%hhu blk=%hu pg=%hhu cw=%hhu g=%hu\r\n", lba, pba, pba_to_paa(pba), die, ch, ce, lun, pba_to_plane(pba), pba_to_block(pba), pba_to_page(pba), pba_to_cw(pba), g);
     LOGI("    block g=%hu state=%s valid=%hu sb=%hu ec=%lu\r\n", g, ftl_block_state_name(ftl_block_state(b)), b->valid_count, b->sb_id, b->erase_count);
 
     if (b->valid_count == 0U)
@@ -933,7 +953,9 @@ static void cli_addr(int argc, char *argv[])
             return;
         }
 
-        LOGI("addr pba=0x%08lx paa=0x%08lx ch=%hhu ce=%hhu lun=%hhu g=%hu plane=%hhu blk=%hu pg=%hhu cw=%hhu\r\n", value, pba_to_paa(value), pba_to_ch(value), pba_to_ce(value), pba_to_lun(value), ftl_pba_gblock(value), pba_to_plane(value), pba_to_block(value), pba_to_page(value), pba_to_cw(value));
+        const BYTE die = pba_to_die(value);
+
+        LOGI("addr pba=0x%08lx paa=0x%08lx die=%hhu ch=%hhu ce=%hhu lun=%hhu g=%hu plane=%hhu blk=%hu pg=%hhu cw=%hhu\r\n", value, pba_to_paa(value), die, die_2_ch(die), die_2_ce(die), die_2_lun(die), ftl_pba_gblock(value), pba_to_plane(value), pba_to_block(value), pba_to_page(value), pba_to_cw(value));
         return;
     }
 
@@ -963,7 +985,9 @@ static void cli_addr(int argc, char *argv[])
 
         const DWORD pba = paa_to_pba(ch, ce, value);
 
-        LOGI("addr paa=0x%08lx pba=0x%08lx ch=%hhu ce=%hhu lun=%hhu g=%hu plane=%hhu blk=%hu pg=%hhu cw=%hhu\r\n", value, pba, pba_to_ch(pba), pba_to_ce(pba), pba_to_lun(pba), ftl_pba_gblock(pba), pba_to_plane(pba), pba_to_block(pba), pba_to_page(pba), pba_to_cw(pba));
+        const BYTE die = pba_to_die(pba);
+
+        LOGI("addr paa=0x%08lx pba=0x%08lx die=%hhu ch=%hhu ce=%hhu lun=%hhu g=%hu plane=%hhu blk=%hu pg=%hhu cw=%hhu\r\n", value, pba, die, die_2_ch(die), die_2_ce(die), die_2_lun(die), ftl_pba_gblock(pba), pba_to_plane(pba), pba_to_block(pba), pba_to_page(pba), pba_to_cw(pba));
         return;
     }
 
@@ -993,7 +1017,7 @@ static void cli_addr(int argc, char *argv[])
         }
 
         const BYTE         die = chcelun_2_die((BYTE)ch, (BYTE)ce, (BYTE)lun);
-        const ftl_ctx_s   *ftl = ((die == FTL_DIE_INVALID) || (die >= DIE_MAX)) ? NULL : g_ctrl.ftl[die];
+        const ftl_ctx_s   *ftl = ((die == FTL_DIE_INVALID) || (die >= DIE_MAX)) ? NULL : ftl_ctx_get(die);
         const bst_block_s *b;
 
         if (ftl == NULL)
@@ -1001,7 +1025,7 @@ static void cli_addr(int argc, char *argv[])
             LOGE("addr: ftl instance not ready\r\n");
             return;
         }
-        b = &ftl->alloc.blocks[value];
+        b = &ftl->alloc->blocks[value];
         LOGI("addr g=%lu plane=%hhu blk=%hu state=%s valid=%hu sb=%hu ec=%lu\r\n", value, ftl_gblock_plane(value), ftl_gblock_block(value), ftl_block_state_name(ftl_block_state(b)), b->valid_count, b->sb_id, b->erase_count);
         return;
     }
@@ -1322,7 +1346,7 @@ static void cli_bbt(int argc, char *argv[])
                 return;
             }
 
-            ftl_ctx_s *ftl = g_ctrl.ftl[0];
+            ftl_ctx_s *ftl = ftl_ctx_get(0);
 
             if (ftl == NULL)
             {
@@ -1345,10 +1369,10 @@ static void cli_bbt(int argc, char *argv[])
 
             LOGW("bbt fault: mark gblock=%hu (plane=%hhu block=%hu) BAD (debug injection)\r\n", gblock, plane, block);
 
-            SSD_DISCARD(bbt_mark_bad(&ftl->alloc, gblock));
+            SSD_DISCARD(bbt_mark_bad(ftl->alloc, gblock));
             md_pool_service(ftl); /* 元数据 job 忙时会顺延到下一轮 ftl_service */
 
-            LOGW_IF(ftl->alloc.pools->dirty, "bbt fault: pool rebuild deferred (metadata job busy) — run 'pool' again\r\n");
+            LOGW_IF(ftl->alloc->pools->dirty, "bbt fault: pool rebuild deferred (metadata job busy) — run 'pool' again\r\n");
 
             md_pool_print(ftl->metadata_dir);
             return;
@@ -1369,7 +1393,7 @@ static void cli_bbt(int argc, char *argv[])
      * 正在擦/重写的介质上。 */
     if (do_erase == true)
     {
-        if (ssd_host_mutex_is_held(&g_ctrl.host_req_table) != false)
+        if (g_ctrl.host_req_table.mutex_owner != SSD_HOST_OWNER_NONE)
         {
             CLI_WRITE("error: busy — wait for the host request to finish\r\n");
             return;
@@ -1378,7 +1402,7 @@ static void cli_bbt(int argc, char *argv[])
 
     for (BYTE die = 0U; die < DIE_MAX; die++)
     {
-        ftl_ctx_s *ftl = g_ctrl.ftl[die];
+        ftl_ctx_s *ftl = ftl_ctx_get(die);
 
         if (ftl == NULL)
         {
@@ -1389,7 +1413,7 @@ static void cli_bbt(int argc, char *argv[])
          * 用户就永远看不到"擦干净"）。置位后 ftl_service 跳过后台调度步，无清除路径。 */
         if (do_erase == true)
         {
-            ftl->flags.bg_suspend = 1U;
+            ftl->dev->flags.bg_suspend = 1U;
             /* 页打包写缓冲里可能还攒着未编程的 CW——它们若在擦净后被 flush，
              * 会把数据编到刚擦空的芯片上（介质状态与 RAM 描述不再一致）。
              * 走 wbuf 的复位接口（不是裸 memset）：它会一并结算那些写组的在飞数，
@@ -1405,12 +1429,12 @@ static void cli_bbt(int argc, char *argv[])
 
             /* 全片擦除会抹掉 BBT 池：先等在飞的 BBT 异步写完成，避免它在擦净后
              * 又把一条 record 写回已擦空的块（同类重叠）。 */
-            for (WORD spin = 0U; (ftl->alloc.bbt.handle.waiting == true) && (spin < 1000U); spin++)
+            for (WORD spin = 0U; (ftl->alloc->bbt.handle.waiting == true) && (spin < 1000U); spin++)
             {
                 ftl_service_pump();
             }
         }
-        bbt_print_bad_map(&ftl->alloc, do_erase);
+        bbt_print_bad_map(ftl->alloc, do_erase);
     }
 
     LOGW_IF(do_erase == true, "bbt erase: done. POWER-CYCLE NOW — the running FTL rewrites metadata if left idle.\r\n");
@@ -1464,7 +1488,7 @@ static void cli_format(int argc, char *argv[])
         ce  = die_2_ce(die);
         lun = die_2_lun(die);
 
-        ftl_ctx_s *ftl = g_ctrl.ftl[die];
+        ftl_ctx_s *ftl = ftl_ctx_get(die);
 
         if (ftl == NULL)
         {
@@ -1472,7 +1496,7 @@ static void cli_format(int argc, char *argv[])
         }
 
         /* 格式化期间禁止后台写；与 bbt erase 同口径。 */
-        ftl->flags.bg_suspend = 1U;
+        ftl->dev->flags.bg_suspend = 1U;
         {
             wb_trigger_s trigger;
             wb_status_s  status;
@@ -1485,7 +1509,7 @@ static void cli_format(int argc, char *argv[])
         /* 格式化会重写 BBT 池：先等在飞的 BBT 异步写完成，避免 sync save 与它
          * 二次编程同一槽（bbt_store 也会拒绝这种重叠，这里把正常
          * 路径等干净，而不是让 format 直接失败）。泵是全局的，顺便推进其它实例。 */
-        for (WORD spin = 0U; (ftl->alloc.bbt.handle.waiting == true) && (spin < 1000U); spin++)
+        for (WORD spin = 0U; (ftl->alloc->bbt.handle.waiting == true) && (spin < 1000U); spin++)
         {
             ftl_service_pump();
         }
@@ -1536,7 +1560,7 @@ static void cli_pool(int argc, char *argv[])
         const BYTE ce  = die_2_ce(die);
         const BYTE lun = die_2_lun(die);
 
-        const ftl_ctx_s *ftl = g_ctrl.ftl[die];
+        const ftl_ctx_s *ftl = ftl_ctx_get(die);
 
         if (ftl == NULL)
         {
@@ -1579,7 +1603,7 @@ static void cli_q(int argc, char *argv[])
 
     for (BYTE die = 0U; die < DIE_MAX; die++)
     {
-        const ftl_ctx_s *ftl = g_ctrl.ftl[die];
+        const ftl_ctx_s *ftl = ftl_ctx_get(die);
         const BYTE       ch  = die_2_ch(die);
         const BYTE       ce  = die_2_ce(die);
         const BYTE       lun = die_2_lun(die);
@@ -1589,7 +1613,7 @@ static void cli_q(int argc, char *argv[])
             continue;
         }
 
-        LOGI("q[%hhu][%hhu][%hhu] pend_slot=%hu pend_group=%hu ftl_op=%hu l2p_load=%hhu l2p_flush=%hhu mig=%hu wb_busy=%d\r\n", ch, ce, lun, pend_slot_count(&ftl->pending), pend_group_count(&ftl->pending), ftl_op_req_count(), ftl->cache->inflight.load, ftl->cache->inflight.flush, ftl->mig_handle->state.inflight, (wb_is_idle(ftl->wbuf) == false));
+        LOGI("q[%hhu][%hhu][%hhu] pend_slot=%hu pend_group=%hu ftl_op=%hu l2p_load=%hhu l2p_flush=%hhu mig=%hu wb_busy=%d\r\n", ch, ce, lun, pend_slot_count(ftl->dev->pending), pend_group_count(ftl->dev->pending), ftl_op_req_count(), ftl->cache->inflight.load, ftl->cache->inflight.flush, ftl->mig_handle->state.inflight, (wb_is_idle(ftl->wbuf) == false));
     }
 }
 
@@ -1611,7 +1635,7 @@ static void cli_cp(int argc, char *argv[])
 
     for (BYTE die = 0U; die < DIE_MAX; die++)
     {
-        const ftl_ctx_s   *ftl = g_ctrl.ftl[die];
+        const ftl_ctx_s   *ftl = ftl_ctx_get(die);
         const cp_handle_s *cp;
         BYTE               ch;
         BYTE               ce;
@@ -1648,7 +1672,7 @@ static void cli_jrn(int argc, char *argv[])
 
     for (BYTE die = 0U; die < DIE_MAX; die++)
     {
-        const ftl_ctx_s   *ftl = g_ctrl.ftl[die];
+        const ftl_ctx_s   *ftl = ftl_ctx_get(die);
         const l2p_jrn_s   *jrn;
         const jrn_state_s *state;
         const jrn_job_s   *job;
@@ -1720,7 +1744,7 @@ static void cli_stat(int argc, char *argv[])
 
     for (BYTE die = 0U; die < DIE_MAX; die++)
     {
-        const ftl_ctx_s *ftl = g_ctrl.ftl[die];
+        const ftl_ctx_s *ftl = ftl_ctx_get(die);
         const BYTE       ch  = die_2_ch(die);
         const BYTE       ce  = die_2_ce(die);
         const BYTE       lun = die_2_lun(die);
@@ -1730,11 +1754,11 @@ static void cli_stat(int argc, char *argv[])
             continue;
         }
 
-        LOGI("diag[%hhu][%hhu][%hhu] dng=%lu rrab=%lu mig=%u/%u rec=%lu mv=%lu nop=%lu nov=%lu erased=%hu streak=%hhu gcm=%d ng=%lu fpmin=%hu\r\n", ch, ce, lun, ftl->stats.dangling_total, ftl->read_recovery_handle.already_bad_reads, ((ftl->mig_handle->job.active != 0U) ? 1U : 0U), ((ftl->mig_handle->state.failure.paused != 0U) ? 1U : 0U), ftl->mig_handle->state.counters.reclaimed, ftl->mig_handle->state.counters.moved, ftl->mig_handle->state.counters.noop, ftl->mig_handle->state.counters.novictim, ftl->mig_handle->job.erased, ftl->mig_handle->state.failure.read_fail_streak, ftl->mig_handle->state.benefit.last_mode, ftl->mig_handle->state.counters.nogain, alc_free_min_plane_count(&ftl->alloc));
+        LOGI("diag[%hhu][%hhu][%hhu] dng=%lu rrab=%lu mig=%u/%u rec=%lu mv=%lu nop=%lu nov=%lu erased=%hu streak=%hhu gcm=%d ng=%lu fpmin=%hu\r\n", ch, ce, lun, ftl->dev->stats.dangling_total, ftl->read_recovery_handle.already_bad_reads, ((ftl->mig_handle->job.active != 0U) ? 1U : 0U), ((ftl->mig_handle->state.failure.paused != 0U) ? 1U : 0U), ftl->mig_handle->state.counters.reclaimed, ftl->mig_handle->state.counters.moved, ftl->mig_handle->state.counters.noop, ftl->mig_handle->state.counters.novictim, ftl->mig_handle->job.erased, ftl->mig_handle->state.failure.read_fail_streak, ftl->mig_handle->state.benefit.last_mode, ftl->mig_handle->state.counters.nogain, alc_free_min_plane_count(ftl->alloc));
         /* 顺序读预取 / cache read 观测（只读计数，不逐事件打日志）。
          * 拆两行：单行最坏值会超过 log_vprintf 的 192 B 缓冲。 */
-        LOGI("l2p[%hhu][%hhu][%hhu] seq=%lu/%lu pf=%lu/%lu/%lu/%lu/%lu cr=%lu/%lu/%lu/%lu/%lu\r\n", ch, ce, lun, ftl->cache_stream.prefetch_run, ftl->cache_stream.prefetch_run_max, ftl->cache->prefetch.calls, ftl->cache->prefetch.started, ftl->cache->prefetch.skipped, ftl->cache->prefetch.resident, ftl->cache->prefetch.hits, ftl->cache_stream.read_batches, ftl->cache_stream.read_pairs, ftl->cache_stream.read_starts, ftl->cache_stream.read_declines, ftl->cache_stream.read_fallbacks);
-        LOGI("l2p[%hhu][%hhu][%hhu] cw=%lu/%lu/%lu/%lu sw=%lu/%lu pc=%lu jf=%lu mb=%lu/%lu/%lu d4=%lu wd=%lu\r\n", ch, ce, lun, ftl->cache_stream.wb_batches, ftl->cache_stream.wb_pages, ftl->cache_stream.wb_declines, ftl->cache_stream.wb_aborts, ftl->cache_stream.wb_starts, ftl->cache_stream.wb_page_ends, ftl->cache_stream.wb_pad_closes, jrn_page_writes(ftl->journal), ftl->mig_handle->state.counters.batch_jobs, ftl->mig_handle->state.counters.batch_pages, ftl->mig_handle->state.counters.batch_aborts, ftl->cache_stream.seq_breaks, ftl->cache->stats.wal_defer_count);
+        LOGI("l2p[%hhu][%hhu][%hhu] seq=%lu/%lu pf=%lu/%lu/%lu/%lu/%lu cr=%lu/%lu/%lu/%lu/%lu\r\n", ch, ce, lun, ftl->dev->cache_stream.prefetch_run, ftl->dev->cache_stream.prefetch_run_max, ftl->cache->prefetch.calls, ftl->cache->prefetch.started, ftl->cache->prefetch.skipped, ftl->cache->prefetch.resident, ftl->cache->prefetch.hits, ftl->dev->cache_stream.read_batches, ftl->dev->cache_stream.read_pairs, ftl->dev->cache_stream.read_starts, ftl->dev->cache_stream.read_declines, ftl->dev->cache_stream.read_fallbacks);
+        LOGI("l2p[%hhu][%hhu][%hhu] cw=%lu/%lu/%lu/%lu sw=%lu/%lu pc=%lu jf=%lu mb=%lu/%lu/%lu d4=%lu wd=%lu\r\n", ch, ce, lun, ftl->dev->cache_stream.wb_batches, ftl->dev->cache_stream.wb_pages, ftl->dev->cache_stream.wb_declines, ftl->dev->cache_stream.wb_aborts, ftl->dev->cache_stream.wb_starts, ftl->dev->cache_stream.wb_page_ends, ftl->dev->cache_stream.wb_pad_closes, jrn_page_writes(ftl->journal), ftl->mig_handle->state.counters.batch_jobs, ftl->mig_handle->state.counters.batch_pages, ftl->mig_handle->state.counters.batch_aborts, ftl->dev->cache_stream.seq_breaks, ftl->cache->stats.wal_defer_count);
 
         /* entry 级 CMT：读/写命中率 + dirty 写回压力。 */
         LOGI("l2p[%hhu][%hhu][%hhu] cmt hit=%lu/%lu wr=%lu/%lu dirty=%lu wb=%lu ev=%lu/%lu defer=%lu\r\n", ch, ce, lun, ftl->cache->stats.cmt_hits, ftl->cache->stats.cmt_misses, ftl->cache->stats.cmt_wr_hits, ftl->cache->stats.cmt_wr_misses, ftl->cache->stats.cmt_dirty, ftl->cache->stats.cmt_writebacks, ftl->cache->stats.cmt_evict_clean, ftl->cache->stats.cmt_evict_dirty, ftl->cache->stats.cmt_wb_defer);
@@ -1862,7 +1886,7 @@ static void cli_id(int argc, char *argv[])
     state_name = (g_ctrl.state <= SSD_CONTROLLER_FAILED) ? g_controller_state_names[g_ctrl.state] : "?";
 
     LOGI("id geometry ch=%u ce=%u lun=%u dies=%u plane=%u blk/plane=%u pages/blk=%u cw=%u iu=%u\r\n", CH_NUM, CE_NUM, LUN_NUM, DIE_MAX, PLANE_NUM, BLOCKS_PER_PLANE, PAGES_PER_BLOCK, CW_NUM, FTL_IU_BYTES);
-    LOGI("id capacity host_lba=%lu host_mib=%llu (static lba_max=%llu / %lluMiB, iu_total=%llu)\r\n", host_lba, host_mib, FTL_LBA_MAX, static_mib, FTL_IU_TOTAL);
+    LOGI("id capacity host_lba=%lu host_mib=%llu (static lba_max=%lu / %lluMiB, iu_total=%llu)\r\n", host_lba, host_mib, FTL_LBA_MAX, static_mib, FTL_IU_TOTAL);
     LOGI("id ftl pair=%u blk_total=%u group_max=%u op_pool=%u spare/plane=%u cmt=%u\r\n", FTL_LBA_PER_PAIR, FTL_BLOCK_TOTAL, FTL_GROUP_MAX, FTL_OP_POOL_CAP, FTL_SPARE_POOL_PER_PLANE, L2P_CMT_SIZE);
 
     BYTE                timing_mode = 0U;
@@ -1899,7 +1923,7 @@ static void cli_ecc(int argc, char *argv[])
 
     for (BYTE die = 0U; die < DIE_MAX; die++)
     {
-        const ftl_ctx_s *ftl                               = g_ctrl.ftl[die];
+        const ftl_ctx_s *ftl                               = ftl_ctx_get(die);
         const BYTE       ch                                = die_2_ch(die);
         const BYTE       ce                                = die_2_ce(die);
         const BYTE       lun                               = die_2_lun(die);
@@ -1926,7 +1950,7 @@ static void cli_ecc(int argc, char *argv[])
 
         for (WORD g = 0U; g < FTL_BLOCK_TOTAL; g++)
         {
-            const bst_block_s      *b      = &ftl->alloc.blocks[g];
+            const bst_block_s      *b      = &ftl->alloc->blocks[g];
             const rr_block_health_e health = rr_get_health(&b->rr);
             BYTE                    hidx   = (BYTE)health;
             BYTE                    bin;
@@ -2024,7 +2048,7 @@ static void cli_wear(int argc, char *argv[])
 
     for (BYTE die = 0U; die < DIE_MAX; die++)
     {
-        const ftl_ctx_s *ftl                   = g_ctrl.ftl[die];
+        const ftl_ctx_s *ftl                   = ftl_ctx_get(die);
         const BYTE       ch                    = die_2_ch(die);
         const BYTE       ce                    = die_2_ce(die);
         const BYTE       lun                   = die_2_lun(die);
@@ -2054,13 +2078,13 @@ static void cli_wear(int argc, char *argv[])
             continue;
         }
 
-        wl_valid = wl_ec_spread_get(&ftl->alloc, ftl->stats.total_writes, &max_free, &min_used);
-        wl_trig  = wl_trigger_is_due(&ftl->alloc, ftl->stats.total_writes);
+        wl_valid = wl_ec_spread_get(ftl->alloc, ftl->dev->stats.total_writes, &max_free, &min_used);
+        wl_trig  = wl_trigger_is_due(ftl->alloc, ftl->dev->stats.total_writes);
         spread   = (wl_valid && (max_free > min_used)) ? (max_free - min_used) : 0U;
 
         for (WORD g = 0U; g < FTL_BLOCK_TOTAL; g++)
         {
-            const bst_block_s *b = &ftl->alloc.blocks[g];
+            const bst_block_s *b = &ftl->alloc->blocks[g];
             BYTE               bin;
 
             if (ftl_block_state(b) == FTL_BLOCK_STATE_BAD)
@@ -2118,7 +2142,7 @@ static void cli_wear(int argc, char *argv[])
 
         const DWORD ec_avg = (good != 0U) ? (ec_sum / good) : 0U;
 
-        LOGI("wear[%hhu][%hhu][%hhu] good=%hu ec min/max/avg=%lu/%lu/%lu read_max=%hu rd_high=%hu writes=%lu\r\n", ch, ce, lun, good, (ec_min == UINT32_MAX) ? 0U : ec_min, ec_max, ec_avg, read_max, rd_high, ftl->stats.total_writes);
+        LOGI("wear[%hhu][%hhu][%hhu] good=%hu ec min/max/avg=%lu/%lu/%lu read_max=%hu rd_high=%hu writes=%lu\r\n", ch, ce, lun, good, (ec_min == UINT32_MAX) ? 0U : ec_min, ec_max, ec_avg, read_max, rd_high, ftl->dev->stats.total_writes);
         LOGI("wear[%hhu][%hhu][%hhu] ec [0,10)=%hu [10,50)=%hu [50,100)=%hu [100,200)=%hu [200,500)=%hu [500,1000)=%hu [1000+)=%hu\r\n", ch, ce, lun, bins[0], bins[1], bins[2], bins[3], bins[4], bins[5], bins[6]);
         LOGI("wear[%hhu][%hhu][%hhu] wl_trig=%d valid=%d max_free=%lu min_used=%lu spread=%lu thr=%u\r\n", ch, ce, lun, wl_trig, wl_valid, max_free, min_used, spread, WL_THRESHOLD);
 
@@ -2264,12 +2288,12 @@ static void cli_pending_release(void)
  */
 static void cli_pending_poll(void)
 {
-    if ((g_cli_pending.busy == 0U) || (ssd_host_io_active(&g_cli_pending.io) == false))
+    if ((g_cli_pending.busy == 0U) || (g_cli_pending.io.entry == NULL))
     {
         return;
     }
 
-    ssd_req_s *request  = ssd_host_io_request(&g_cli_pending.io);
+    ssd_req_s *request  = &g_cli_pending.io.entry->request;
     const BOOL complete = ssd_controller_is_complete(request);
 
     /* 请求级 deadline：只对未完成、未超时的请求判超时。 */
@@ -2286,7 +2310,7 @@ static void cli_pending_poll(void)
             ssd_controller_cancel_flush(&g_ctrl);
         }
 
-        LOGW("cli: host request timeout op=%d lba=%llu n=%lu; waiting for FTL drain\r\n", request->opcode, g_cli_pending.lba, g_cli_pending.nblocks);
+        LOGW("cli: host request timeout op=%d lba=%lu n=%lu; waiting for FTL drain\r\n", request->opcode, g_cli_pending.lba, g_cli_pending.nblocks);
     }
 
     if (request->timed_out != false)
@@ -2309,13 +2333,13 @@ static void cli_pending_poll(void)
     switch (request->opcode)
     {
         case SSD_REQUEST_WRITE:
-            LOGI("wr done lba=%llu n=%lu status=%d\r\n", g_cli_pending.lba, g_cli_pending.nblocks, request->completion_status);
+            LOGI("wr done lba=%lu n=%lu status=%d\r\n", g_cli_pending.lba, g_cli_pending.nblocks, request->completion_status);
             break;
         case SSD_REQUEST_READ:
             cli_rd_report(request->completion_status);
             break;
         case SSD_REQUEST_TRIM:
-            LOGI("tr done lba=%llu status=%d\r\n", g_cli_pending.lba, request->completion_status);
+            LOGI("tr done lba=%lu status=%d\r\n", g_cli_pending.lba, request->completion_status);
             break;
         case SSD_REQUEST_FLUSH:
             LOGI("fl done status=%d\r\n", request->completion_status);
@@ -2342,7 +2366,7 @@ static void cli_wait_host(void)
 
         /* 超时后不再同步等待 FTL 排空：host 侧已经拿到错误；entry 由后台
          * poll 在 can_release 后释放，期间 host mutex 仍由本请求占用。 */
-        if ((ssd_host_io_active(&g_cli_pending.io) != false) && (ssd_host_io_request(&g_cli_pending.io)->timed_out != false))
+        if ((g_cli_pending.io.entry != NULL) && (g_cli_pending.io.entry->request.timed_out != false))
         {
             break;
         }
@@ -2574,7 +2598,7 @@ static void cli_test(int argc, char *argv[])
     // UT 假定宿主与后台都静止：host 在飞请求会插进 FC 队列，pure teardown 的
     // `ftl_op_req_count()==0` 断言必红（现场 sq_head_op=0x31 是 host 的 cache 读）。
     // 运行前要求操作者拔 USB；这里至少拦住「请求正在飞」这一种。
-    if (ssd_host_mutex_is_held(&g_ctrl.host_req_table) != false)
+    if (g_ctrl.host_req_table.mutex_owner != SSD_HOST_OWNER_NONE)
     {
         CLI_WRITE("error: host I/O in flight — unplug USB / stop host access before 'test'\r\n");
         return;
@@ -2687,7 +2711,7 @@ static void cli_execute_command(char *line)
 
     /* 命令级 host 冲突的早拒点（wr/rd/tr/fl/rdpaa/format）；权威占用在
      * cli_host_submit / cli_wp 里 acquire host mutex。 */
-    if (CLI_CMD_HAS_FLAG(command, CLI_FLAG_BUSY) && (ssd_host_mutex_is_held(&g_ctrl.host_req_table) != false))
+    if (CLI_CMD_HAS_FLAG(command, CLI_FLAG_BUSY) && (g_ctrl.host_req_table.mutex_owner != SSD_HOST_OWNER_NONE))
     {
         CLI_WRITE("error: busy, pending request\r\n");
         return;

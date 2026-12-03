@@ -9,9 +9,8 @@
  * 单一定义，避免两套口径（C9）。 */
 typedef struct FTL_PAGE_DESCRIPTOR_S
 {
-    DWORD lba;      /* 页基址（pair 对齐） */
-    DWORD new_pba;  /* plane0 页 PBA */
-    DWORD new_pba1; /* plane1 页 PBA */
+    DWORD lba;                /* 页基址（pair 对齐） */
+    DWORD new_pba[PLANE_NUM]; /* [plane] 页 PBA */
     BYTE  cw_bitmap;
     BOOL  seq_page; /* 顺序页（cache program）⇒ Journal 走 jrn_append_seq */
 } ftl_page_desc_s;

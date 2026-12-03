@@ -36,9 +36,28 @@
 
 #define FTL_TRIM_TIMEOUT_MS (1000U) /* 无进展上限：Journal ring_full / L2P 加载卡死时让 TRIM 失败 */
 
-static log_ratelimit_s s_flush_log; /* flush 正常耗时（5 s） */
+/* flush 连续失败：首次失败打详细行，后续只计数；恢复时补一行。 */
+static BOOL s_flush_fail_active;
 
-static log_ratelimit_s s_flush_err_log; /* flush 失败 / 超时（5 s） */
+static DWORD s_flush_fail_count;
+
+/**
+ * @brief 本次失败的 flush 是否应打详细行（同一失败 streak 只打首次）。
+ *
+ * @return true = 首次失败，调用者打详细行；false = 已计数
+ */
+static BOOL flush_fail_log_due(void)
+{
+    if (s_flush_fail_active != false)
+    {
+        s_flush_fail_count++;
+        return false;
+    }
+
+    s_flush_fail_active = true;
+    s_flush_fail_count  = 1U; /* 含本次首次失败 */
+    return true;
+}
 
 /* ── cp ── */
 
@@ -55,7 +74,7 @@ cp_trigger_s ftl_cp_trigger_build(const ftl_ctx_s *ftl, cp_reason_e reason, BOOL
     cp_trigger_s trigger;
 
     trigger.now_ms            = platform_now_ms();
-    trigger.total_writes      = ftl->stats.total_writes;
+    trigger.total_writes      = ftl->dev->stats.total_writes;
     trigger.journal_seq       = jrn_sequence_get(ftl->journal);
     trigger.journal_watermark = jrn_watermark_get(ftl->journal);
     trigger.emergency         = jrn_is_emergency(ftl->journal);
@@ -145,7 +164,7 @@ BOOL ftl_flush_step(ftl_ctx_s *ftl)
         return true; /* 没有在飞的 flush：对调用者而言就是"已完成" */
     }
 
-    const BYTE die = topo_2_die(ftl->topo);
+    const BYTE die = ftl->die;
 
     // ① wbuf：把打开的窗口推下去，并取当前状态。
     wb_trigger_s wb_trigger;
@@ -165,14 +184,14 @@ BOOL ftl_flush_step(ftl_ctx_s *ftl)
 
     // ④ 完成判据：四类在飞数据全部落定。待入账中的写确认也必须先完成——它对应的
     // L2P 脏行还没出现，否则 flush 会「提前完成」。
-    const BOOL confirm_pending    = pend_find_op(&ftl->pending, PENDING_OP_WRITE_CONFIRM, NULL);
+    const BOOL confirm_pending    = pend_find_op(ftl->dev->pending, PENDING_OP_WRITE_CONFIRM, NULL);
     // 早回执后 cache 页的等待对象变了：组早已完成，flush 要等**已编程页表**排空
     // （每页都已被后继/收尾证明、且已确认进 L2P），否则 SYNCHRONIZE CACHE 会在
     // 「未证明」窗口里提前回执（屏障语义）。
     // 页在**完成时**才进页表 ⇒ 屏障必须同时看「在飞成员」：控制器可能已对写段
     // 提前回执（BOT 串行下 SYNCHRONIZE CACHE 紧接着到来），此时命令还在 NAND 里编程。
-    const BOOL cache_wb_pending   = (ftl->cache_stream.seq.write.count != 0U) || (ftl->cache_stream.seq.write_inflight != 0U);
-    const BOOL cache_write_active = (ftl->cache_stream.seq.active == true) && (ftl->cache_stream.seq.kind == FTL_CACHE_SEQ_WRITE);
+    const BOOL cache_wb_pending   = (ftl->dev->cache_stream.seq.write.count != 0U) || (ftl->dev->cache_stream.seq.write_inflight != 0U);
+    const BOOL cache_write_active = (ftl->dev->cache_stream.seq.active == true) && (ftl->dev->cache_stream.seq.kind == FTL_CACHE_SEQ_WRITE);
     const BOOL wb_done            = (wb_status.state == WBUF_STATE_IDLE) && (wb_status.occupied == 0U);
     const BOOL l2p_done           = l2p_flush_owner_idle(ftl->cache, die);
     const BOOL jrn_done           = jrn_is_idle(ftl->journal) && (jrn_has_pending_entries(ftl->journal) == false);
@@ -182,8 +201,8 @@ BOOL ftl_flush_step(ftl_ctx_s *ftl)
     // 无进展上限：wbuf / L2P / journal / 写确认任一项在推进就续期；连续 1 s 没有任何
     // 推进才判超时（满盘 flush 的正常时长可以超过 1 s，见 FTL_FLUSH_TIMEOUT_MS）。
     const DWORD now_ms = platform_now_ms();
-    DWORD       sig    = ftl->cache_stream.seq.write.count |
-                (ftl->cache_stream.seq.write_inflight << 4U) |
+    DWORD       sig    = ftl->dev->cache_stream.seq.write.count |
+                (ftl->dev->cache_stream.seq.write_inflight << 4U) |
                 (wb_status.occupied << 8U) |
                 (wb_status.state << 12U) |
                 ((l2p_done ? 1U : 0U) << 16U) |
@@ -211,53 +230,68 @@ BOOL ftl_flush_step(ftl_ctx_s *ftl)
 
     ftl->flush.active = false;
 
+    const BOOL failed_flush = (fail != false) || (timeout != false);
+    const BOOL log_fail_now = (failed_flush != false) ? flush_fail_log_due() : false;
+
     if (fail)
     {
         // best-effort：journal 页写/擦持续失败。CP 成功后
         // jrn_write_failure_clear 清 journal 标志。
-        LOGW_RL(&s_flush_err_log, LOG_TAG_FTL "flush: journal write failure pending — complete best-effort");
+        if (log_fail_now != false)
+        {
+            LOGW(LOG_TAG_FTL "flush: journal write failure pending — complete best-effort\r\n");
+        }
     }
     else if (timeout)
     {
-        const BOOL wr_pending = (ftl->cache_stream.seq.write.count != 0U) || (ftl->cache_stream.seq.write_inflight != 0U);
+        const BOOL wr_pending = (ftl->dev->cache_stream.seq.write.count != 0U) || (ftl->dev->cache_stream.seq.write_inflight != 0U);
 
         // 已回执的写映射未确认时，不能让 host 把这次 FLUSH 当成成功（H14）：置 deferred_error，由下一条命令如实上报 IO_ERROR。
         if (wr_pending == true)
         {
-            ftl->flags.deferred_error = true;
+            ftl->dev->flags.deferred_error = true;
         }
 
-        // dirty CMT / 未确认写页 / 其它：三选一打印，共用限流器，不刷屏。
-        if (ftl->cache->cmt_dirty_owner[die] != 0U)
+        // dirty CMT / 未确认写页 / 其它：三选一打印；同一失败 streak 只打首次。
+        if (log_fail_now != false)
         {
-            LOGE_RL(&s_flush_err_log, LOG_TAG_FTL "flush stalled %lums (no progress %lums) with %lu dirty CMT entr(ies) — mappings not persisted", flush_ms, idle_ms, ftl->cache->cmt_dirty_owner[die]);
+            if (ftl->cache->cmt_dirty_owner[die] != 0U)
+            {
+                LOGE(LOG_TAG_FTL "flush stalled %lums (no progress %lums) with %lu dirty CMT entr(ies) — mappings not persisted\r\n", flush_ms, idle_ms, ftl->cache->cmt_dirty_owner[die]);
+            }
+            else if (wr_pending == true)
+            {
+                LOGE(LOG_TAG_FTL "flush stalled %lums (no progress %lums) with %hhu unconfirmed write page(s) — deferred IO_ERROR\r\n", flush_ms, idle_ms, ftl->dev->cache_stream.seq.write.count);
+            }
+            else
+            {
+                LOGW(LOG_TAG_FTL "flush stalled %lums (no progress %lums) (wb=%d l2p=%d jrn=%d) — best-effort complete\r\n", flush_ms, idle_ms, wb_done, l2p_done, jrn_done);
+            }
         }
-        else if (wr_pending == true)
-        {
-            LOGE_RL(&s_flush_err_log, LOG_TAG_FTL "flush stalled %lums (no progress %lums) with %hhu unconfirmed write page(s) — deferred IO_ERROR", flush_ms, idle_ms, ftl->cache_stream.seq.write.count);
-        }
-        else
-        {
-            LOGW_RL(&s_flush_err_log, LOG_TAG_FTL "flush stalled %lums (no progress %lums) (wb=%d l2p=%d jrn=%d) — best-effort complete", flush_ms, idle_ms, wb_done, l2p_done, jrn_done);
-        }
+    }
+    else if (s_flush_fail_active != false)
+    {
+        // 失败 streak 结束：给一行恢复结论，之后正常 flush 保持静默。
+        LOGI(LOG_TAG_FTL "flush recovered after %lu failed attempt(s)\r\n", s_flush_fail_count);
+        s_flush_fail_active = false;
+        s_flush_fail_count  = 0U;
     }
 
     ftl_flush_kick_cp(ftl);
 
-    // 耗时日志限流 5 s（单线程 superloop；多实例共享一个时间戳即可）。host 若
-    // 频繁 fsync，逐次打印会刷屏。
-    LOGW_RATE((ftl->flush.start_ms != 0U) && (flush_ms >= FTL_FLUSH_SLOW_LOG_MS) && (timeout == false) && log_ratelimit_due(&s_flush_log), s_flush_log.suppressed, LOG_TAG_FTL "flush took %lums (async job)", flush_ms);
+    // 慢 flush 是观测数据（非异常）；阈值门已过滤正常路径，每次慢 flush 都保留样本。
+    LOGI_IF((ftl->flush.start_ms != 0U) && (flush_ms >= FTL_FLUSH_SLOW_LOG_MS) && (timeout == false), LOG_TAG_FTL "flush took %lums (async job)\r\n", flush_ms);
 
     return true;
 }
 
 /**
- * @brief 初始化 flush/trim 的日志限流对象（NOLOAD，显式复位）。
+ * @brief 复位 flush/trim 的日志状态（NOLOAD，显式复位）。
  */
 void ftl_flush_trim_init(void)
 {
-    log_ratelimit_init(&s_flush_log, LOG_RATE_SLOW_INTERVAL_MS);
-    log_ratelimit_init(&s_flush_err_log, LOG_RATE_SLOW_INTERVAL_MS);
+    s_flush_fail_active = false;
+    s_flush_fail_count  = 0U;
 }
 
 /* ── trim ── */
@@ -276,7 +310,11 @@ static ftl_status_e ftl_trim_wait(ftl_ctx_s *ftl, BYTE processed)
     if (processed != 0U)
     {
         timer_deadline_clear(&ftl->trim.deadline);
-        jrn_watermark_update(ftl->journal);
+
+        const DWORD cursor    = (ftl->trim.lba < ftl->trim.end) ? ftl->trim.lba : (ftl->trim.end - 1U);
+        const BYTE  owner_die = l2p_region_owner_die(lba_to_global_region(cursor));
+
+        jrn_watermark_update(ftl_ctx_get(owner_die)->journal);
         return FTL_AGAIN;
     }
 
@@ -387,14 +425,21 @@ ftl_status_e ftl_trim_step(ftl_ctx_s *ftl)
         {
             return ftl_trim_wait(ftl, processed); /* 已起异步加载：游标不动 */
         }
-        if (jrn_reserve(ftl->journal, 1U) == false)
+
+        /* L2P region 的 WAL 落在 region owner 的 Journal（与写确认同一条漏斗）；
+         * data die 只提供 allocator / 物理 PBA。 */
+        const BYTE owner_die = l2p_region_owner_die(lba_to_global_region(l));
+        ftl_ctx_s *jftl      = ftl_ctx_get(owner_die);
+        l2p_jrn_s *jrn       = jftl->journal;
+
+        if (jrn_reserve(jrn, 1U) == false)
         {
             return ftl_trim_wait(ftl, processed); /* 已起异步刷页：游标不动 */
         }
 
         DWORD old_pba;
 
-        const ftl_status_e rst = l2p_read(ftl->cache, l, &old_pba);
+        const ftl_status_e rst = l2p_read_owner(l, &old_pba);
         if (rst == FTL_AGAIN)
         {
             return ftl_trim_wait(ftl, processed);
@@ -406,8 +451,15 @@ ftl_status_e ftl_trim_step(ftl_ctx_s *ftl)
             return FTL_ERROR;
         }
 
+        // 旧映射若跨 die，只可能是旧介质 / bit rot；不让有效计数减到另一个 die 的账本。
+        if ((old_pba != NAND_PBA_INVALID) && (pba_to_die(old_pba) != ftl->die))
+        {
+            LOGE(LOG_TAG_FTL "trim lba=%lu: old pba 0x%08lx die %hhu != data die %hhu — treat unmapped\r\n", l, old_pba, pba_to_die(old_pba), ftl->die);
+            old_pba = NAND_PBA_INVALID;
+        }
+
         // Journal 先于 L2P（同 host 写确认）；预留已保证 append 不触发页满分支。
-        SSD_DISCARD(jrn_append(ftl->journal, l, old_pba, NAND_PBA_INVALID));
+        SSD_DISCARD(jrn_append(jrn, l, old_pba, NAND_PBA_INVALID));
 
         const ftl_status_e wst = l2p_write(ftl->cache, l, NAND_PBA_INVALID);
 
@@ -421,7 +473,7 @@ ftl_status_e ftl_trim_step(ftl_ctx_s *ftl)
 
             // 同写确认路径：BAD / count 已清时跳过，避免断言或 `WORD` 回绕。
             ftl_dangling_check(ftl, l, old_pba, FTL_GBLOCK_INVALID);
-            ftl_block_sub_valid_if_live(&ftl->alloc.blocks[gblock]);
+            ftl_block_sub_valid_if_live(&ftl->alloc->blocks[gblock]);
         }
 
         ftl->trim.lba++;
@@ -431,7 +483,11 @@ ftl_status_e ftl_trim_step(ftl_ctx_s *ftl)
     if (processed != 0U)
     {
         timer_deadline_clear(&ftl->trim.deadline);
-        jrn_watermark_update(ftl->journal);
+
+        const DWORD cursor    = (ftl->trim.lba < ftl->trim.end) ? ftl->trim.lba : (ftl->trim.end - 1U);
+        const BYTE  owner_die = l2p_region_owner_die(lba_to_global_region(cursor));
+
+        jrn_watermark_update(ftl_ctx_get(owner_die)->journal);
     }
 
     if (ftl->trim.lba >= ftl->trim.end)

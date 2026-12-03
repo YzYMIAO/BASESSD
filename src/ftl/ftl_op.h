@@ -13,11 +13,11 @@
  *
  * 本模块是固件唯一的完成派发面：
  *   - request 表    cmd_id → {ctx, op}（按命令池槽位直接索引）；
- *   - 实例归属表    (ch,ce,lun) → die → ftl_ctx_s（全局 CQ 到 per-instance 的桥）；
+ *   - 实例归属表    (ch,ce,lun) → die → ftl_ctx_s（全局 CQ 到 per-die 后端 的桥）；
  *   - op 回调表     request.op → 完成服务函数；
  *   - CQ 排空       ftl_op_drain（ftl_service_pump 的完成泵步）。
  *
- * 约束：这些表都是全局单例（非 per-instance）。cmd_id 由 FC 全局池分配，
+ * 约束：这些表都是全局单例（非 per-die 后端）。cmd_id 由 FC 全局池分配，
  * CQ 是全局的，所以完成必须先按坐标归属到实例再派发。ftl_op_init / ftl_op_route_set 必须在
  * 所有实例 boot 之前调用（见 main.c 的启动顺序）。
  *
@@ -170,7 +170,7 @@ void ftl_op_req_remove(WORD cmd_id);
 /**
  * @brief 设置实例归属表。
  *
- * @note 本函数在 main.c 填完 g_ftl_ptrs 后调用一次，必须早于逐实例 boot：
+ * @note 本函数在 main.c 填完 g_lun_ptrs 后调用一次，必须早于逐 LUN 后端 boot：
  *       boot 期的 full metadata rebuild 就会经 l2p_read_sync 抽完成表。
  */
 void ftl_op_route_set(ftl_ctx_s *const *route);
@@ -195,7 +195,7 @@ void ftl_op_drain(void);
 void ftl_host_io_op_callback(ftl_ctx_s *ftl, const fc_cmd_status_s *completion, void *ctx);
 
 /** @brief cache 写序列 padding END（本仓自拟）的完成服务函数（定义在 ftl_cache.c）。
- *  @note 挂 g_op_callbacks[FTL_OP_CACHE_PAD]；ctx 恒 NULL（序列状态在 ftl->cache_stream.seq）。 */
+ *  @note 挂 g_op_callbacks[FTL_OP_CACHE_PAD]；ctx 恒 NULL（序列状态在 ftl->dev->cache_stream.seq）。 */
 void ftl_cache_pad_op_callback(ftl_ctx_s *ftl, const fc_cmd_status_s *completion, void *ctx);
 
 /** @brief Journal 刷页 job 的完成服务函数（定义在 journal.c）。
@@ -219,7 +219,7 @@ void ftl_l2p_op_callback(ftl_ctx_s *ftl, const fc_cmd_status_s *completion, void
 void ftl_checkpoint_op_callback(ftl_ctx_s *ftl, const fc_cmd_status_s *completion, void *ctx);
 
 /** @brief BBT 持久化 job 的完成服务函数（定义在 bbt.c）。
- *  @note 挂 g_op_callbacks[FTL_OP_BBT]；ctx = `alc_s *`（= &ftl->alloc）。 */
+ *  @note 挂 g_op_callbacks[FTL_OP_BBT]；ctx = `alc_s *`（= ftl->alloc）。 */
 void ftl_bbt_op_callback(ftl_ctx_s *ftl, const fc_cmd_status_s *completion, void *ctx);
 
 /** @brief L2P 日志块整理 job（回收 / 抗碎片压缩）的完成服务函数（定义在 metadata_job.c）。

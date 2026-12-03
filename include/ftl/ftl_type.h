@@ -5,8 +5,11 @@
 
 #include <stdint.h>
 
-/* FTL 实例句柄的不透明类型（完整定义在 ftl.h）。模块头用它声明形参指针，
- * 避免反向 include ftl.h 形成头文件环（ftl.h 会 include 全部模块头）。 */
+/* FTL 对象句柄的不透明类型（完整定义在 ftl.h）。模块头用它们声明形参指针，
+ * 避免反向 include ftl.h 形成头文件环（ftl.h 会 include 全部模块头）。
+ *   ftl_ctx_s  — 单个 LUN 的执行后端（拓扑 / 块池 / 执行队列）
+ *   ftl_ctx_s  — 设备级 FTL 对象（当前持有全部 LUN 后端；全局映射/控制状态按阶段上收） */
+typedef struct FTL_CONTEXT_S ftl_ctx_s;
 typedef struct FTL_CONTEXT_S ftl_ctx_s;
 
 /*
@@ -102,7 +105,7 @@ typedef struct FTL_TOPOLOGY_S
  * （原 include/common/ftl_types.h，并入本文件：内容全是 FTL 概念，放 common/ 会让
  *   依赖图底层的目录反向 include ftl/ftl_type.h；且两文件名只差一个 s，易混。）
  *
- * 聚合对外接口的高频参数，减少形参数（如 ftl_submit_read/write 只收 2 个实参）。
+ * 聚合对外接口的高频参数，减少形参数（如 ftl_submit_read/write 只收 1 个实参）。
  * 五张表由 HIL 独立定义、FTL 只收引用（`ftl_table_refs_s`，定义于
  * include/ftl/allocator.h —— 因其依赖 super_block_s，放此处会形成循环 include）：
  *   pending_cb_fn_t      — pending 完成回调（Step 3 从 pending.h 迁入，打破循环 include）
@@ -125,13 +128,13 @@ typedef void (*pending_cb_fn_t)(void *ctx);
  * ftl_io_req_s — 一次 FTL 读写请求的完整参数。
  *
  * 由 Controller 层构造后整体传入 ftl_submit_read / ftl_submit_write
- * （形参 (ftl, req) 共 2 个）。
- * pending 表按值嵌入本结构体（ftl->pending[i].io = *req），submit 调用期间
+ * （只有 req 1 个形参；设备级入口按全局 LBA 自行解析 die）。
+ * pending 表按值嵌入本结构体（ftl->dev->pending[i].io = *req），submit 调用期间
  * 只要求 req 有效，之后完成处理用 pending 表中的拷贝。
  */
 typedef struct FTL_IO_REQUEST_S
 {
-    QWORD lba;                              /* Host 逻辑地址（NVMe 协议宽度） */
+    DWORD lba;                              /* Host 逻辑地址（DWORD；512 B IU ⇒ 2 TiB 地址空间） */
     void *buffer;                           /* 读：caller 数据 buffer（数据写回处）；写：数据源 */
     DWORD count;                            /* ★ 连续 LBA 数（= 上层 block_count）；FTL 自行决定单/双 plane 拆分 */
     DWORD cmd_remaining;                    /* 同一 host 命令在本请求之后还剩的 LBA 数（0 = 本请求是命令末尾）。
@@ -142,11 +145,11 @@ typedef struct FTL_IO_REQUEST_S
                                              * 也**不是**开启顺序读写的开关。 */
     volatile BYTE         *complete_flag;   /* 非 NULL 时全部子操作完成后置 1（异步跟踪） */
     volatile ssd_status_e *status_out;      /* 非 NULL 时组完成后写入 SSD_STATUS_OK/IO_ERROR */
-    pending_cb_fn_t        on_complete;     /* 组完成后回调（可选，Controller 子请求聚合） */
+    pending_cb_fn_t        on_complete;     /* 组完成后回调（可选，HIL 组完成闸门） */
     void                  *on_complete_ctx; /* 回调上下文（ssd_req_s*） */
     /* 读页就绪（可选）：某个读 subop 的数据已拷进 buffer 后调用一次。
      * lba/count = 该 subop 的全局 LBA 与 LBA 数；失败不在此回调（由组完成报）。 */
-    void (*read_ready)(void *ctx, QWORD lba, DWORD count);
+    void (*read_ready)(void *ctx, DWORD lba, DWORD count);
     void *read_ready_ctx;
 } ftl_io_req_s;
 

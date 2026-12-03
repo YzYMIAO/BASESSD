@@ -41,6 +41,7 @@ typedef struct FTL_CACHE_COPY_JOB_S
     fc_buf_id_t ids[FTL_LBA_PER_PAIR];
     const BYTE *src;
     DWORD       batch;
+    const void *owner; /* DMA 完成 cookie：构建该窗口的 FTL 后端（按 die 区分） */
 } ftl_cache_copy_job_s;
 
 /* 写序列的「已编程页表」（读序列不用）。
@@ -61,13 +62,12 @@ typedef enum FTL_CACHE_PAGE_STATE_E
 
 typedef struct FTL_CACHE_PAGE_S
 {
-    DWORD lba;       /* 页基址 */
-    DWORD pba0;      /* plane0 的真实 PBA（Policy B 下两 plane 块号不同，不可用
-                      * pba_with_plane 从 plane0 推导） */
-    DWORD pba1;      /* plane1 的真实 PBA */
-    BYTE  cw_bitmap; /* 本页覆盖的 CW（通常 FTL_CACHE_FULL_CW） */
-    BYTE  state;     /* ftl_cache_page_state_e */
-    BOOL  proven;    /* 后继命令的 FAIL 结论已到、且成功（END 由自身 STATUS 证明） */
+    DWORD lba;            /* 页基址 */
+    DWORD pba[PLANE_NUM]; /* [plane] 真实 PBA（Policy B 下各 plane 块号不同，
+                           * 不可用 pba_with_plane 从 plane0 推导） */
+    BYTE cw_bitmap;       /* 本页覆盖的 CW（通常 FTL_CACHE_FULL_CW） */
+    BYTE state;           /* ftl_cache_page_state_e */
+    BOOL proven;          /* 后继命令的 FAIL 结论已到、且成功（END 由自身 STATUS 证明） */
 } ftl_cache_page_s;
 
 /* cache 写序列的「待落结论」：FAIL_CACHE 按**页 LBA** 绑定，不依赖完成顺序。
@@ -94,6 +94,7 @@ typedef struct FTL_CACHE_WRITE_S
 typedef struct FTL_CACHE_SEQ_S
 {
     ftl_cache_seq_kind_e kind;
+    BYTE                 die; /* 序列数据所在 die（page 条带下 cache 命令只作用于一个 die） */
     BYTE                 gen; /* 写序列代号：**中止时**递增。cache 成员的完成带自己的
                                * 代号，与当前代号不一致 ⇒ 迟到完成（序列已死），只结算
                                * 组、不碰页表。正常开新序列不递增：迟到的 END 页
@@ -128,6 +129,7 @@ typedef struct FTL_CACHE_SEQ_S
                                           * 的分配重新置位（新 SB 的 page0 同样由本序列写）。 */
     WORD  owner_gi;                      /* 最近持有序列的组（窗口记账 / 门控归因） */
     DWORD next_lba;                      /* 续序列的判据：下一个 host 数据段必须从这里开始 */
+    DWORD lba_step;                      /* 本序列同一 die 相邻页的 LBA 步长（单 die = 8） */
     DWORD idle_ms;                       /* 所有者组已释放/已发完后等待下一段的起点 */
     DWORD run_pairs;                     /* 读序列本段已提交的 pair 数（跨 block 续接的让步上限，
                                           * 见 cache_batch.h 的 FTL_CACHE_READ_MAX_RUN_PAIRS） */

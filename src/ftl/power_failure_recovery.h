@@ -77,6 +77,39 @@ ftl_status_e pfr_media_format(ftl_ctx_s *ftl, BOOL verify);
 ftl_status_e pfr_boot_recovery(ftl_ctx_s *ftl, pfr_boot_result_s *result);
 
 /**
+ * @brief 恢复第一阶段：扫描 CP / 加载块表，不 replay Journal。
+ *
+ * @note 启动编排对全部 die 先 prepare，再统一 replay；避免跨 die CP 快照覆盖
+ *       owner Journal 的 valid_count 增量。
+ */
+ftl_status_e pfr_boot_prepare(ftl_ctx_s *ftl);
+
+/**
+ * @brief 恢复第一阶段（扫描）：只扫 CP / Journal 并判型，不加载块表。
+ *
+ * @note 多 die 启动编排：全部 die 先 scan → pfr_boot_barrier_consensus →
+ *       全部 die load，共识回滚才能发生在加载块表之前。
+ */
+ftl_status_e pfr_boot_prepare_scan(ftl_ctx_s *ftl);
+
+/** @brief 恢复第一阶段（加载）：按扫描结果加载块元数据快照。 */
+ftl_status_e pfr_boot_prepare_load(ftl_ctx_s *ftl);
+
+/**
+ * @brief 设备级 CP barrier 共识：全部 die 只认「所有 die 都写过」的最新 barrier。
+ *
+ * @return true = 共识成立且各 die 已回滚到共识记录；false = 无法达成（拒绝启动）
+ *
+ * @note 调用时机：全部 die 的 pfr_boot_prepare_scan 之后、pfr_boot_prepare_load 之前。
+ */
+BOOL pfr_boot_barrier_consensus(void);
+
+/**
+ * @brief 恢复第二阶段：按 prepare 结果 replay Journal / 建池 / 收尾。
+ */
+ftl_status_e pfr_boot_replay(ftl_ctx_s *ftl, pfr_boot_result_s *result);
+
+/**
  * @brief 按固定分区统计 BAD 块（只读 BST，不碰介质）。
  *
  * @note 开机基线：运行期新增 BAD 不在此行体现（下一次开机才计入）。

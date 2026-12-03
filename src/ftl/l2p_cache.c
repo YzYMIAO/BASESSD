@@ -70,10 +70,6 @@ _Static_assert(MD_SLOT_RESV_MAX >= (L2P_FLUSH_MAX_INFLIGHT * L2P_REGION_COPIES),
 /* 后台每轮最多启动的 CMT 整页写回数：避免一次扫描把 FC 资源/行都占满。 */
 #define L2P_CMT_WB_MAX (2U)
 
-/* 预期 gate / submit 背压的日志节拍：10 s 一行；`suppressed=N` 携带被跳过的量级。
- * 满盘读校验时 gate 失败可持续数分钟，5 s 一行会让该行占日志主体。 */
-#define L2P_LOAD_FAIL_LOG_INTERVAL_MS (10000U)
-
 /* 加载启动失败原因：与 `load_fail_*` 计数同源，日志按 gate / submit / 建链分因。 */
 typedef enum L2P_LOAD_FAIL_E
 {
@@ -85,17 +81,10 @@ typedef enum L2P_LOAD_FAIL_E
     L2P_LOAD_FAIL_INVALID_BACKUP
 } l2p_load_fail_e;
 
-// 设备级共享 L2P cache：一个**实际存在的 target** 一份，同 target 的多个 LUN 共用。
-// 槽位按 (ch,ce) 扫描顺序紧凑编号；NAND_BOARD_TARGET_MAX 是板级上界，
-// 稀疏板卡用它把常驻 cache 从 CH×CE 矩形收紧到实际 target 数。
+// 设备级 L2P cache：**每 die 一份**（映射页 owner die 的本地 cache）。
+// 全局 region 命名空间不变；cache 行按 owner die 分片，行内 PBA 可指向任意 data die。
 // 定义与放置（普通 .bss → AXI）都归本模块；`owner` 端口按 die 登记。
-static l2p_cache_s s_l2p_cache[NAND_BOARD_TARGET_MAX];
-
-static BYTE s_target_ch[NAND_BOARD_TARGET_MAX];
-
-static BYTE s_target_ce[NAND_BOARD_TARGET_MAX];
-
-static BYTE s_target_count;
+static l2p_cache_s s_l2p_cache[FTL_DIE_MAX];
 
 static l2p_owner_s s_l2p_owner[FTL_DIE_MAX];
 
@@ -173,30 +162,22 @@ STATS_CHECK_HIST_FIELD(l2p_cache_stats_s, load_lat_us);
 // CLOCK 选行：跳过 LOADING/FLUSHING；access_count>0 递减后看下一行；INVALID 直接占用；
 // DIRTY 先 kick 异步写回再跳过；access_count==0 的 CLEAN 可占用。
 // 返回 NULL 是设计内行为（引用位全 1 时先递减），持续 NULL 才是写回通道堵死。
-static DWORD s_evict_fail_ms;
+static log_ratelimit_s s_evict_fail_log;
 
-static DWORD s_evict_fail_n;
-
-// load 启动失败的限流日志（单线程 superloop；多实例共享一个时间戳即可）。
+// load 启动失败的日志（单线程 superloop；多实例共享一个时间戳即可）。
 //
-// 覆盖「拿不到命令 / 提交背压」两种失败（"无行可驱逐"由 l2p_evict_fail_log
-// 带现场计数打印）。持续失败时 confirm park 会超时并让 host 写失败，没有日志
-// 就没有线索。1 s 一行；时钟缺失时 64 次一行，避免刷屏。
+// 资源背压（no_command / build / gate / submit）是预期等待 ⇒ 只在 debug 档可见；
+// 副本 PBA 损坏（INVALID_PRIMARY/BACKUP）是元数据真错误 ⇒ LOGE + 限流，避免同一
+// region 被反复读时刷屏。持续失败时 confirm park 会超时并让 host 写失败。
 /* ══════════════════════════════════════════════════════════
  * 4. 加载
  * ══════════════════════════════════════════════════════════ */
-
-static DWORD s_load_fail_ms;
-
-static DWORD s_load_fail_n;
 
 // region 降级日志的限流。
 //
 // 一次 full metadata rebuild 可能让大量 region 同时降级；逐 region 打 LOGE 会
 // 写满 UART TX 环并拖慢重建。5 s 一行 + suppressed 计数；时钟缺失时 64 次一行。
-static DWORD s_degrade_log_ms;
-
-static DWORD s_degrade_n;
+static log_ratelimit_s s_degrade_log;
 
 // 档位 → 每轮主动 flush 条数上界（模块内 static const 策略表）。
 static const BYTE s_l2p_flush_max[BG_LEVEL_NUM] = {
@@ -316,7 +297,7 @@ static void l2p_hit_note(l2p_cache_s *cache, l2p_cache_line_s *line)
  */
 static SSD_CODE_FAST void l2p_degrade_log(DWORD region_id, BYTE fail_count)
 {
-    LOGE_RATE(log_rate_due(&s_degrade_log_ms, &s_degrade_n, LOG_RATE_SLOW_INTERVAL_MS), s_degrade_n, LOG_TAG_L2P "region %lu load failed %hu times — degrade to unmapped", region_id, fail_count);
+    LOGE_RL(&s_degrade_log, LOG_TAG_L2P "region %lu load failed %hu times — degrade to unmapped", region_id, fail_count);
 }
 
 /* ── evict ── */
@@ -330,9 +311,9 @@ static SSD_CODE_FAST void l2p_degrade_log(DWORD region_id, BYTE fail_count)
 static SSD_CODE_FAST void l2p_evict_fail_log(const l2p_cache_s *cache, DWORD region_id)
 {
     // 先判限流再扫行状态：抑制时不做 O(L2P_CACHE_SIZE) 统计，所以保留 early-return。
-    const DWORD suppressed = s_evict_fail_n;
+    const DWORD suppressed = s_evict_fail_log.suppressed;
 
-    if (log_rate_due(&s_evict_fail_ms, &s_evict_fail_n, LOG_RATE_SLOW_INTERVAL_MS) == false)
+    if (log_ratelimit_due(&s_evict_fail_log) == false)
     {
         return;
     }
@@ -431,25 +412,19 @@ static void l2p_stats_register(l2p_cache_s *cache, BYTE inst)
 /* ── cache ── */
 
 /**
- * @brief 取 (ch,ce) 对应的共享 cache（定义在 l2p_cache.c）
+ * @brief 取指定 die 的 L2P cache（定义在 l2p_cache.c）
  *
- * @param topo 本实例拓扑（ch/ce 必须在范围内）
- * @return 共享 cache；该 (ch,ce) 不存在 / 无 present LUN 时返回 NULL
+ * @param die 紧凑 die 号（< DIE_MAX）
+ * @return 本 die 的 owner cache；越界返回 NULL
  */
-l2p_cache_s *l2p_cache_workspace_get(ftl_topo_s topo)
+l2p_cache_s *l2p_cache_workspace_get(BYTE die)
 {
-    ASSERT(topo.ch < CH_NUM);
-    ASSERT(topo.ce < CE_NUM);
-
-    for (BYTE i = 0U; i < s_target_count; i++)
+    if (die >= DIE_MAX)
     {
-        if ((s_target_ch[i] == topo.ch) && (s_target_ce[i] == topo.ce))
-        {
-            return &s_l2p_cache[i];
-        }
+        return NULL;
     }
 
-    return NULL;
+    return &s_l2p_cache[die];
 }
 
 /* ── cmt ── */
@@ -491,7 +466,7 @@ static void l2p_cmt_touch(l2p_cache_s *cache, l2p_cmt_entry_s *e)
  */
 static void l2p_cmt_dirty_release(l2p_cache_s *cache, DWORD lba)
 {
-    const BYTE owner = lba_2_die(lba);
+    const BYTE owner = l2p_region_owner_die(lba_to_global_region(lba));
 
     ASSERT(cache->cmt_dirty_owner[owner] > 0U);
     ASSERT(cache->stats.cmt_dirty > 0U);
@@ -882,7 +857,7 @@ static SSD_CODE_FAST void l2p_cmt_invalidate_owner(l2p_cache_s *cache, BYTE owne
         {
             l2p_cmt_entry_s *e = &cache->cmt[set][way];
 
-            if ((e->lba != FTL_LBA_INVALID) && (lba_2_die(e->lba) == owner_die))
+            if ((e->lba != FTL_LBA_INVALID) && (l2p_region_owner_die(lba_to_global_region(e->lba)) == owner_die))
             {
                 l2p_cmt_drop(cache, e);
             }
@@ -917,7 +892,7 @@ static BOOL l2p_cmt_install_dirty(l2p_cache_s *cache, DWORD lba, DWORD pba, DWOR
 
     if (e->state != L2P_CMT_DIRTY)
     {
-        const BYTE owner = lba_2_die(lba);
+        const BYTE owner = l2p_region_owner_die(lba_to_global_region(lba));
 
         cache->cmt_dirty_owner[owner]++;
         cache->stats.cmt_dirty++;
@@ -1322,7 +1297,7 @@ static const l2p_owner_s *s_owner_of_region(void *ctx, DWORD global_region)
 }
 
 /**
- * @brief 登记某个 die 的 owner 端口（boot 时由 ftl_instance_init 调用）
+ * @brief 登记某个 die 的 owner 端口（boot 时由 ftl_ctx_init 调用）
  *
  * @param die   紧凑 die 号（< FTL_DIE_MAX）
  * @param owner owner 端口内容（非空；按值拷贝）
@@ -1600,15 +1575,23 @@ static void l2p_load_fail_settle(l2p_cache_s *cache, l2p_cache_line_s *line)
  * @param region_id 加载失败的全局 region
  * @param cause     失败原因（枚举，打印名见 `l2p_load_fail_name`）
  */
-static SSD_CODE_FAST void l2p_load_fail_log(DWORD region_id, l2p_load_fail_e cause)
+static SSD_CODE_FAST void l2p_load_fail_log(DWORD region_id, l2p_load_fail_e cause, BYTE fail_count)
 {
-    // gate / submit 背压是**预期**等待：统一 10 s 一行的慢节拍，避免 host 大顺序读写
-    // + GC 期间刷屏；其余失败（含 no_command）仍按 1 s，便于把真正的资源耗尽与
-    // 序列门控分开看。
-    const BOOL  backpressure = (cause == L2P_LOAD_FAIL_GATE) || (cause == L2P_LOAD_FAIL_SUBMIT);
-    const DWORD interval     = (backpressure != false) ? L2P_LOAD_FAIL_LOG_INTERVAL_MS : LOG_RATE_INTERVAL_MS;
-
-    LOGW_RATE(log_rate_due(&s_load_fail_ms, &s_load_fail_n, interval), s_load_fail_n, LOG_TAG_L2P "load start failed region=%lu cause=%s", region_id, l2p_load_fail_name(cause));
+    // 枚举顺序：INVALID_PRIMARY / INVALID_BACKUP 是最后的「元数据真错误」；
+    // 其余（no_command / build / gate / submit）是资源背压，**预期**等待 ⇒ 只在 debug 可见。
+    if (cause >= L2P_LOAD_FAIL_INVALID_PRIMARY)
+    {
+        // 实体去重：同一 region 的连续失败只在第一次打 E；重试计数由
+        // load_fail_count 携带，达到阈值后由 l2p_degrade_log 给结论。
+        if (fail_count == 0U)
+        {
+            LOGE(LOG_TAG_L2P "load start failed region=%lu cause=%s — retrying (retry=0)\r\n", region_id, l2p_load_fail_name(cause));
+        }
+    }
+    else
+    {
+        LOGD(LOG_TAG_L2P "load start failed region=%lu cause=%s\r\n", region_id, l2p_load_fail_name(cause));
+    }
 }
 
 /**
@@ -1674,7 +1657,7 @@ static BOOL l2p_load_submit(l2p_cache_s *cache, l2p_cache_line_s *line, DWORD pb
         line->prefetch              = false;
         if (log_failure)
         {
-            l2p_load_fail_log(L2P_TAG(cache, line)->region_id, reason);
+            l2p_load_fail_log(L2P_TAG(cache, line)->region_id, reason, line->load_fail_count);
         }
         return false;
     }
@@ -1701,7 +1684,7 @@ static BOOL l2p_load_submit(l2p_cache_s *cache, l2p_cache_line_s *line, DWORD pb
         line->prefetch              = false;
         if (log_failure)
         {
-            l2p_load_fail_log(L2P_TAG(cache, line)->region_id, (gate_blocked != false) ? L2P_LOAD_FAIL_GATE : L2P_LOAD_FAIL_SUBMIT);
+            l2p_load_fail_log(L2P_TAG(cache, line)->region_id, (gate_blocked != false) ? L2P_LOAD_FAIL_GATE : L2P_LOAD_FAIL_SUBMIT, line->load_fail_count);
         }
         return false;
     }
@@ -1765,17 +1748,17 @@ static BOOL l2p_load_begin(l2p_cache_s *cache, l2p_cache_line_s *line, DWORD reg
     BOOL  corrupt = false;
 
     // Directory 是介质读回（H29）：非 INVALID 也必须过 pba_is_valid 才能进 FC
-    // （PBA 字段越界 ⇒ pba_to_ch/ce/lun 造出越界归属字段 ⇒ FC 的 suspended[][]
+    // （PBA 字段越界 ⇒ pba_to_die 造出越界 die 字段 ⇒ FC 的 suspended[][]
     // 越界）。损坏的副本按缺失处理，并记住「曾损坏」以区分合法未映射。
     if ((primary != NAND_PBA_INVALID) && (pba_is_valid(primary) == false))
     {
-        l2p_load_fail_log(region_id, L2P_LOAD_FAIL_INVALID_PRIMARY);
+        l2p_load_fail_log(region_id, L2P_LOAD_FAIL_INVALID_PRIMARY, line->load_fail_count);
         primary = NAND_PBA_INVALID;
         corrupt = true;
     }
     if ((backup != NAND_PBA_INVALID) && (pba_is_valid(backup) == false))
     {
-        l2p_load_fail_log(region_id, L2P_LOAD_FAIL_INVALID_BACKUP);
+        l2p_load_fail_log(region_id, L2P_LOAD_FAIL_INVALID_BACKUP, line->load_fail_count);
         backup  = NAND_PBA_INVALID;
         corrupt = true;
     }
@@ -2904,7 +2887,7 @@ void l2p_flush_resume(l2p_cache_s *cache, BYTE die)
 BOOL l2p_is_ready(l2p_cache_s *cache, DWORD lba)
 {
     // lba 是 host 输入：越界按数据错误处理（write no-op / read FTL_ERROR），不做断言。
-    if ((QWORD)lba >= L2P_GLOBAL_LBA_MAX)
+    if (lba >= L2P_GLOBAL_LBA_MAX)
     {
         return true; /* 越界：调用者的 write 会是 no-op、read 会返 FTL_ERROR ⇒ 无需就绪 */
     }
@@ -2966,7 +2949,7 @@ BOOL l2p_is_resident(l2p_cache_s *cache, DWORD lba)
 {
     ASSERT(cache != NULL);
 
-    if ((QWORD)lba >= L2P_GLOBAL_LBA_MAX)
+    if (lba >= L2P_GLOBAL_LBA_MAX)
     {
         return false;
     }
@@ -3034,7 +3017,7 @@ BOOL l2p_is_region_degraded(const l2p_cache_s *cache, DWORD global_region)
  */
 ftl_status_e l2p_read(l2p_cache_s *cache, DWORD lba, DWORD *out)
 {
-    if ((QWORD)lba >= L2P_GLOBAL_LBA_MAX)
+    if (lba >= L2P_GLOBAL_LBA_MAX)
     {
         // ⚠ **必须**回填 out：三态化后 FTL_ERROR 的调用者仍会读 *out（"读得 INVALID
         // 与未映射同义"是调用点的既有口径，如 TRIM job / rr_select_plane）。
@@ -3109,7 +3092,7 @@ SSD_CODE_FAST ftl_status_e l2p_read_sync(l2p_cache_s *cache, DWORD lba, DWORD *o
     DWORD              guard = L2P_SYNC_GUARD_MAX;
     const l2p_owner_s *owner = NULL;
 
-    if ((QWORD)lba < L2P_GLOBAL_LBA_MAX)
+    if (lba < L2P_GLOBAL_LBA_MAX)
     {
         owner = l2p_owner_get(cache, lba_to_global_region(lba));
     }
@@ -3145,7 +3128,7 @@ SSD_CODE_FAST ftl_status_e l2p_read_sync(l2p_cache_s *cache, DWORD lba, DWORD *o
 ftl_status_e l2p_write(l2p_cache_s *cache, DWORD lba, DWORD pba)
 {
     // lba 是 host 输入：越界按数据错误处理（no-op），不做断言。
-    if ((QWORD)lba >= L2P_GLOBAL_LBA_MAX)
+    if (lba >= L2P_GLOBAL_LBA_MAX)
     {
         return FTL_OK; /* 越界 no-op：数据通路的调用点都自带范围检查 */
     }
@@ -3247,7 +3230,7 @@ SSD_CODE_FAST ftl_status_e l2p_write_sync(l2p_cache_s *cache, DWORD lba, DWORD p
     DWORD              guard = L2P_SYNC_GUARD_MAX;
     const l2p_owner_s *owner = NULL;
 
-    if ((QWORD)lba < L2P_GLOBAL_LBA_MAX)
+    if (lba < L2P_GLOBAL_LBA_MAX)
     {
         owner = l2p_owner_get(cache, lba_to_global_region(lba));
     }
@@ -3385,53 +3368,118 @@ SSD_CODE_FAST void l2p_init(l2p_cache_s *cache, BYTE ch, BYTE ce, l2p_owner_fn_t
     cache->thrash.thrashing     = false;
 }
 
+/* ── owner accessors（L2P 归属 = region owner；data die 可任意）── */
+
+BYTE ftl_lba_region_owner_die(DWORD lba)
+{
+    return l2p_region_owner_die(lba_to_global_region(lba));
+}
+
+l2p_cache_s *l2p_cache_owner(DWORD lba)
+{
+    if (lba >= L2P_GLOBAL_LBA_MAX)
+    {
+        return NULL;
+    }
+
+    const BYTE owner = l2p_region_owner_die(lba_to_global_region(lba));
+
+    return l2p_cache_workspace_get(owner);
+}
+
+ftl_status_e l2p_read_owner(DWORD lba, DWORD *out)
+{
+    l2p_cache_s *cache = l2p_cache_owner(lba);
+
+    if (cache == NULL)
+    {
+        return FTL_ERROR;
+    }
+
+    return l2p_read(cache, lba, out);
+}
+
+ftl_status_e l2p_write_owner(DWORD lba, DWORD pba)
+{
+    l2p_cache_s *cache = l2p_cache_owner(lba);
+
+    if (cache == NULL)
+    {
+        return FTL_ERROR;
+    }
+
+    return l2p_write(cache, lba, pba);
+}
+
+BOOL l2p_is_ready_owner(DWORD lba)
+{
+    l2p_cache_s *cache = l2p_cache_owner(lba);
+
+    if (cache == NULL)
+    {
+        return false;
+    }
+
+    return l2p_is_ready(cache, lba);
+}
+
+ftl_status_e l2p_entries_read_owner(DWORD lba, DWORD mask, DWORD out[])
+{
+    l2p_cache_s *cache = l2p_cache_owner(lba);
+
+    if (cache == NULL)
+    {
+        return FTL_ERROR;
+    }
+
+    return l2p_entries_read(cache, lba, mask, out);
+}
+
+ftl_status_e l2p_entries_write_owner(DWORD lba, DWORD mask, const DWORD pba[])
+{
+    l2p_cache_s *cache = l2p_cache_owner(lba);
+
+    if (cache == NULL)
+    {
+        return FTL_ERROR;
+    }
+
+    return l2p_entries_write(cache, lba, mask, pba);
+}
+
+BOOL l2p_entries_is_ready_owner(DWORD lba, DWORD mask)
+{
+    l2p_cache_s *cache = l2p_cache_owner(lba);
+
+    if (cache == NULL)
+    {
+        return false;
+    }
+
+    return l2p_entries_is_ready(cache, lba, mask);
+}
+
 /* ── device ── */
 
 /**
- * @brief 设备级初始化实际存在的 target 共享 cache（一次）
+ * @brief 设备级初始化每个 present die 的 L2P cache（一次）
  *
- * 只给「至少有一个 present LUN」的 (ch,ce) 分配 cache 槽；稀疏拓扑下不为
- * 不存在的 target 付 200 KiB 常驻内存与启动 memset。
+ * 每 die 一份 owner cache；`DIE_MAX` 已由拓扑扫描限定为 present die 数。
  */
 void l2p_device_init(void)
 {
-    s_target_count = 0U;
+    log_ratelimit_init(&s_evict_fail_log, LOG_RATE_SLOW_INTERVAL_MS);
+    log_ratelimit_init(&s_degrade_log, LOG_RATE_SLOW_INTERVAL_MS);
 
-    for (BYTE ch = 0U; ch < CH_NUM; ch++)
+    for (BYTE die = 0U; die < DIE_MAX; die++)
     {
-        for (BYTE ce = 0U; ce < CE_NUM; ce++)
-        {
-            BOOL present = false;
+        const BYTE ch = die_2_ch(die);
+        const BYTE ce = die_2_ce(die);
 
-            for (BYTE lun = 0U; lun < LUN_NUM; lun++)
-            {
-                if (g_chcelun_table[ch][ce][lun] != FTL_DIE_INVALID)
-                {
-                    present = true;
-                    break;
-                }
-            }
-
-            if (present == false)
-            {
-                continue;
-            }
-
-            if (s_target_count >= NAND_BOARD_TARGET_MAX)
-            {
-                /* 板级上界配错：该 target 无 cache 槽，实例 boot 会因取不到 cache 失败。 */
-                LOGE("[L2P ] target count exceeds board max; ch=%hhu ce=%hhu skipped\r\n", ch, ce);
-                continue;
-            }
-
-            s_target_ch[s_target_count] = ch;
-            s_target_ce[s_target_count] = ce;
-            l2p_init(&s_l2p_cache[s_target_count], ch, ce, s_owner_of_region, NULL);
+        l2p_init(&s_l2p_cache[die], ch, ce, s_owner_of_region, NULL);
 #if SSD_STATS_ENABLE
-            l2p_stats_register(&s_l2p_cache[s_target_count], s_target_count);
+        l2p_stats_register(&s_l2p_cache[die], die);
 #endif
-            s_target_count++;
-        }
     }
 }
 
@@ -3488,8 +3536,8 @@ void ftl_l2p_op_callback(ftl_ctx_s *ftl, const fc_cmd_status_s *completion, void
     ASSERT(line < &ftl->cache->lines[L2P_CACHE_SIZE]);
 
     // 命令按 PBA 的 ch/ce/lun 归属回 owner；line 的全局 region 必须属于同一个 owner。
-    ASSERT(topo_2_die(ftl->topo) == (L2P_TAG(cache, line)->region_id % DIE_MAX));
-    ASSERT(l2p_owner_get(ftl->cache, L2P_TAG(cache, line)->region_id)->die == topo_2_die(ftl->topo));
+    ASSERT(ftl->die == (L2P_TAG(cache, line)->region_id % DIE_MAX));
+    ASSERT(l2p_owner_get(ftl->cache, L2P_TAG(cache, line)->region_id)->die == ftl->die);
 
     // 完成只可能属于一次在飞的 load/flush；行在这期间不可驱逐、不可改写状态。
     ASSERT((L2P_TAG(cache, line)->state == L2P_CACHE_LOADING) || (L2P_TAG(cache, line)->state == L2P_CACHE_FLUSHING));
@@ -3652,7 +3700,7 @@ void ftl_l2p_op_callback(ftl_ctx_s *ftl, const fc_cmd_status_s *completion, void
                 {
                     // 序列门控：命令与数据已备好，保留到下一轮 resume 重试；
                     // 主副本已编程，不能作废整对。
-                    const BYTE owner_die = topo_2_die(ftl->topo);
+                    const BYTE owner_die = ftl->die;
 
                     ASSERT(cache->inflight.flush_pending[owner_die] < L2P_FLUSH_MAX_INFLIGHT);
                     line->flush_backup_deferred = true;

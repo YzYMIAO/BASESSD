@@ -1,7 +1,7 @@
 /*
- * controller.c — HIL Controller：生命周期、入口校验、分片（选实例）与 FLUSH/TRIM 异步命令
+ * controller.c — HIL Controller：生命周期、入口校验与 FLUSH/TRIM 异步命令
  *
- * 职责：维护 controller 状态机；校验 host 请求并按分片选出 FTL 实例；
+ * 职责：维护 controller 状态机；校验 host 请求并交给设备级 FTL 受理；
  * FLUSH/TRIM 作为单飞行异步 job 每轮推进；不实现 FTL 映射 / GC 策略。
  */
 #include "controller.h"
@@ -13,6 +13,8 @@
 
 #include <stddef.h>
 #include <string.h>
+
+static DWORD ssd_controller_die_run_end(DWORD lba, DWORD lba_limit);
 
 /**
  * @brief 推进全部 present die 的 FLUSH job；全部完成时回执 flush_req。
@@ -28,11 +30,11 @@ static void ssd_controller_flush_service(ssd_ctl_s *controller)
 
     BOOL all_done = true;
 
-    /* 先推进**全部** present die 再判完成：某一实例未完成时直接 return 会让后面的实例
-     * 永远得不到推进（多实例下 FLUSH 卡死）。 */
+    /* 先推进**全部** present die 再判完成：某一 LUN 后端未完成时直接 return 会让后面的后端
+     * 永远得不到推进（多 LUN 后端下 FLUSH 卡死）。 */
     for (BYTE die = 0U; die < DIE_MAX; die++)
     {
-        ftl_ctx_s *fftl = controller->ftl[die];
+        ftl_ctx_s *fftl = ftl_ctx_get(die);
 
         ASSERT(fftl != NULL);
 
@@ -44,10 +46,10 @@ static void ssd_controller_flush_service(ssd_ctl_s *controller)
 
     if (!all_done)
     {
-        return; /* 还有实例没落定：下一轮继续 */
+        return; /* 还有 LUN 后端没落定：下一轮继续 */
     }
 
-    /* 全部实例完成：按 HIL 完成通道回执（complete_flag / status_out）。
+    /* 全部 LUN 后端完成：按 HIL 完成通道回执（complete_flag / status_out）。
      * 已超时的请求保留 host 侧 TIMEOUT，不被迟到完成覆盖。 */
     if (controller->flush_req->timed_out == false)
     {
@@ -91,7 +93,7 @@ static void ssd_controller_trim_complete(ssd_ctl_s *controller, ssd_status_e sta
 }
 
 /**
- * @brief 按子请求推进在飞 TRIM（begin/step），全部完成时回执 trim_req。
+ * @brief 按 die 段推进在飞 TRIM（begin/step），全部完成时回执 trim_req。
  *
  * @param controller Controller 上下文
  */
@@ -102,7 +104,7 @@ static void ssd_controller_trim_service(ssd_ctl_s *controller)
         return;
     }
 
-    const QWORD end = controller->trim_req->start_lba + controller->trim_req->block_count;
+    const DWORD end = controller->trim_req->start_lba + controller->trim_req->block_count;
 
     if (controller->trim_lba >= end)
     {
@@ -110,21 +112,18 @@ static void ssd_controller_trim_service(ssd_ctl_s *controller)
         return;
     }
 
-    const QWORD sub_request_end = ssd_controller_sub_request_end(controller, controller->trim_lba, end);
-    ftl_ctx_s  *tftl            = ssd_controller_route(controller, controller->trim_lba);
-
-    /* 分片只可能因宏配置错误失败；正常配置下恒非 NULL */
-    ASSERT(tftl != NULL);
+    const DWORD run_end = ssd_controller_die_run_end(controller->trim_lba, end);
+    ftl_ctx_s  *tftl    = ftl_ctx_get(ftl_lba_region_owner_die(controller->trim_lba));
 
     if (!controller->trim_started)
     {
-        const DWORD        lba   = (DWORD)controller->trim_lba;
-        const DWORD        count = (DWORD)(sub_request_end - controller->trim_lba);
+        const DWORD        lba   = controller->trim_lba;
+        const DWORD        count = run_end - controller->trim_lba;
         const ftl_status_e bst   = ftl_trim_begin(tftl, lba, count);
 
         if (bst == FTL_AGAIN)
         {
-            return; /* 实例上已有 job：下一轮重试 */
+            return; /* 该 LUN 后端已有 job：下一轮重试 */
         }
         if (bst != FTL_OK)
         {
@@ -147,7 +146,7 @@ static void ssd_controller_trim_service(ssd_ctl_s *controller)
     }
 
     controller->trim_started = false;
-    controller->trim_lba     = sub_request_end;
+    controller->trim_lba     = run_end;
 
     if (controller->trim_lba >= end)
     {
@@ -156,95 +155,42 @@ static void ssd_controller_trim_service(ssd_ctl_s *controller)
 }
 
 /**
- * @brief 按全局 LBA 选出所属 FTL 实例（分片 / 归属；region 粒度）。
+ * @brief 从 lba 起、同一 die 内最长连续 LBA 段的结束（TRIM 分步用）。
  *
- * 唯一实现：controller submit 与 request split 共用；换分片策略只改这里。
- *
- * @param controller Controller 上下文（调用者保证非 NULL）
- * @param lba        host 全局 LBA
- * @return 所属 FTL 实例
+ * @param lba       起点（全局 LBA）
+ * @param lba_limit 上界（开区间）
+ * @return 本段结束（> lba，<= lba_limit）
  */
-ftl_ctx_s *ssd_controller_route(const ssd_ctl_s *controller, QWORD lba)
-{
-    /* 调用者：submit / ssd_request_split / sub_request_end / host_write_admit / trim_service。
-     * route 只保证 controller 非空；ftl[die] 的绑定由 init 契约保证。 */
-    ASSERT(controller != NULL);
-
-    const BYTE die = lba_2_die(lba);
-
-    /* 分片取模结果本应在 [0,DIE_MAX) 内 */
-    ASSERT(die < DIE_MAX);
-
-    return controller->ftl[die];
-}
-
-/**
- * @brief 从 lba 起、同一 FTL 实例内最长连续子请求 的结束 LBA。
- *
- * 用于把 host 请求按实例边界切成子请求（FTL 一次提交只作用一个实例）。
- *
- * @param controller Controller 上下文（调用者保证非 NULL）
- * @param lba        起点（全局 LBA）
- * @param lba_limit  上界（开区间）
- * @return 本子请求的结束 LBA（> lba，<= lba_limit）
- */
-QWORD ssd_controller_sub_request_end(const ssd_ctl_s *controller, QWORD lba, QWORD lba_limit)
+static DWORD ssd_controller_die_run_end(DWORD lba, DWORD lba_limit)
 {
     ASSERT(lba < lba_limit);
 
-    ftl_ctx_s *ftl = ssd_controller_route(controller, lba);
-    QWORD      end = lba + 1U;
+    // TRIM 按 **L2P region owner** 分段（映射落点），不是 data die；data die 来自 PBA。
+    const BYTE owner = ftl_lba_region_owner_die(lba);
+    DWORD      end   = lba + 1U;
 
-    /* 分片只可能因宏配置错误失败；正常配置下恒非 NULL */
-    ASSERT(ftl != NULL);
-
-    /* 一个 region 固定属于一个实例：DIE_MAX=1 时相邻 region 同实例，循环把它们
-     * 合并到 lba_limit；DIE_MAX>1 时相邻 region 属于不同 die，循环在第一个
-     * region 边界结束。end 同时是「当前探测点」和「已确认的结束 LBA」。 */
-    while (end < lba_limit)
+    while ((end < lba_limit) && (ftl_lba_region_owner_die(end) == owner))
     {
-        QWORD boundary;
-
-        if (ssd_controller_route(controller, end) != ftl)
-        {
-            break; /* 进入另一实例 */
-        }
-
-        boundary = (((end >> L2P_REGION_SHIFT) + 1U) << L2P_REGION_SHIFT);
-        if (boundary > lba_limit)
-        {
-            boundary = lba_limit;
-        }
-        end = boundary;
+        end++;
     }
 
     return end;
 }
 
 /**
- * @brief host 写启动许可（按 LBA 选出所属 FTL 实例；分片 / 归属）
+ * @brief host 写是否允许启动（写背压）
  *
- * @param controller Controller 上下文
+ * @param controller Controller 上下文（必须 READY）
  * @param lba        写起始 LBA
- * @return true 允许启动；false 暂缓
+ * @return true 允许；false 暂缓
  */
-BOOL ssd_controller_host_write_admit(const ssd_ctl_s *controller, QWORD lba)
+BOOL ssd_controller_write_is_admitted(DWORD lba)
 {
-    if ((controller == NULL) || (controller->state != SSD_CONTROLLER_READY))
-    {
-        return false;
-    }
+    ftl_ctx_s *ftl = ftl_ctx_get(ftl_lba_region_owner_die(lba));
 
-    ftl_ctx_s *ftl = ssd_controller_route(controller, lba);
+    ASSERT(ftl != NULL);
 
-    if (ftl == NULL)
-    {
-        return false;
-    }
-
-    const BOOL admitted = (ftl_host_write_is_admitted(ftl) != false);
-
-    return admitted;
+    return ftl_host_write_is_admitted(ftl);
 }
 
 /**
@@ -266,10 +212,7 @@ void ssd_controller_state_transition(ssd_ctl_s *controller, ssd_ctrl_state_e nex
 {
     ssd_ctrl_state_e prev_state;
 
-    if (controller == NULL)
-    {
-        return;
-    }
+    ASSERT(controller != NULL);
 
     prev_state = controller->state;
 
@@ -310,22 +253,22 @@ void ssd_controller_state_transition(ssd_ctl_s *controller, ssd_ctrl_state_e nex
 }
 
 /**
- * @brief 初始化 Controller，按 compact die 号绑定 FTL 实例表。
+ * @brief 初始化 Controller，按 compact die 号校验 FTL 后端拓扑。
  *
- * 前 DIE_MAX 项 ftl_by_die[die] 必须非空，且实例 topo 必须与 die 表分解出的
- * (ch,ce,lun) 一致；同时清零 host 请求表。
+ * 前 DIE_MAX 项 lun_by_die[die] 必须非空，且后端 topo 必须与 die 表分解出的
+ * (ch,ce,lun) 一致；校验后不保存该表，同时清零 host 请求表。
  *
  * @param controller Controller 上下文
- * @param ftl_by_die die → 实例指针表（前 DIE_MAX 项有效）
+ * @param lun_by_die die → LUN 后端指针表（前 DIE_MAX 项有效）
  * @return SSD_STATUS_OK               成功
  *         SSD_STATUS_INVALID_ARGUMENT 入参非法 / 槽位缺失 / 拓扑不符
  */
-ssd_status_e ssd_controller_init(ssd_ctl_s *controller, ftl_ctx_s *const *ftl_by_die)
+ssd_status_e ssd_controller_init(ssd_ctl_s *controller, ftl_ctx_s *const *lun_by_die)
 {
-    if ((controller == NULL) || (ftl_by_die == NULL))
-    {
-        return SSD_STATUS_INVALID_ARGUMENT;
-    }
+    ASSERT(controller != NULL);
+    ASSERT(lun_by_die != NULL);
+
+    ssd_request_log_init();
 
 #if SSD_STATS_ENABLE
     ssd_request_stats_register();
@@ -335,16 +278,15 @@ ssd_status_e ssd_controller_init(ssd_ctl_s *controller, ftl_ctx_s *const *ftl_by
     controller->trim_req     = NULL;
     controller->trim_lba     = 0U;
     controller->trim_started = false;
-    controller->host_lba_max = (DWORD)FTL_LBA_MAX;
+    controller->host_lba_max = FTL_LBA_MAX;
 
-    ssd_host_req_table_init(&controller->host_req_table);
+    memset(&controller->host_req_table, 0, sizeof(controller->host_req_table));
 
-    /* 重复 init：状态机忽略 READY→INITIALIZING，成功时保持 READY；这里只重绑
-     * die 槽并清空请求表（供 UT / 设备重初始化使用）。 */
-    memset(controller->ftl, 0, sizeof(controller->ftl));
+    /* 重复 init：状态机忽略 READY→INITIALIZING，成功时保持 READY；这里只清空
+     * 请求表（供 UT / 设备重初始化使用）。 */
 
-    /* 逐个 die 校验并绑定 FTL 实例：当前实现要求每个 die 槽非空（稀疏拓扑尚未
-     * 实现；firmware 侧按 DIE_MAX 遍历 flush / trim，NULL 槽会断言失败）。
+    /* 逐个 die 校验 LUN 后端：当前实现要求每个 die 槽非空（稀疏拓扑尚未
+     * 实现；firmware 侧按 DIE_MAX 遍历 flush / trim）。
      * 状态机（C1）：入口 RESET → INITIALIZING，校验结果驱动 READY/FAILED。 */
     ssd_controller_state_transition(controller, SSD_CONTROLLER_INITIALIZING);
 
@@ -353,7 +295,7 @@ ssd_status_e ssd_controller_init(ssd_ctl_s *controller, ftl_ctx_s *const *ftl_by
         const BYTE ch   = die_2_ch(die);
         const BYTE ce   = die_2_ce(die);
         const BYTE lun  = die_2_lun(die);
-        ftl_ctx_s *slot = ftl_by_die[die];
+        ftl_ctx_s *slot = lun_by_die[die];
 
         if (slot == NULL)
         {
@@ -362,7 +304,7 @@ ssd_status_e ssd_controller_init(ssd_ctl_s *controller, ftl_ctx_s *const *ftl_by
             return SSD_STATUS_INVALID_ARGUMENT;
         }
 
-        /* die 索引必须等于实例绑定拓扑：保证 LBA 归属与芯片定位语义一致 */
+        /* die 索引必须等于后端绑定拓扑：保证 LBA 归属与芯片定位语义一致 */
         const ftl_topo_s *topo = ftl_topo_get(slot);
 
         if ((topo->ch != ch) || (topo->ce != ce) || (topo->lun != lun))
@@ -371,7 +313,6 @@ ssd_status_e ssd_controller_init(ssd_ctl_s *controller, ftl_ctx_s *const *ftl_by
             ssd_controller_state_transition(controller, SSD_CONTROLLER_FAILED);
             return SSD_STATUS_INVALID_ARGUMENT;
         }
-        controller->ftl[die] = slot;
     }
 
     ssd_controller_state_transition(controller, SSD_CONTROLLER_READY);
@@ -405,15 +346,15 @@ BOOL ssd_controller_request_can_release(const ssd_ctl_s *controller, const ssd_r
     ASSERT(controller != NULL);
     ASSERT(request != NULL);
 
-    const BOOL sub_requests_done = (request->sub_requests_remaining == 0U);
-    const BOOL flush_done        = (controller->flush_req != request);
-    const BOOL trim_done         = (controller->trim_req != request);
+    const BOOL group_done = (request->group_done != false);
+    const BOOL flush_done = (controller->flush_req != request);
+    const BOOL trim_done  = (controller->trim_req != request);
 
     switch (request->opcode)
     {
         case SSD_REQUEST_READ:
         case SSD_REQUEST_WRITE:
-            return sub_requests_done;
+            return group_done;
 
         case SSD_REQUEST_FLUSH:
             return flush_done;
@@ -455,10 +396,10 @@ BOOL ssd_controller_flush_is_inflight(const ssd_ctl_s *controller, const ssd_req
  * @param count      连续 LBA 数
  * @return true = 完整落在 [0, host_lba_max)；false = 非法/越界
  */
-BOOL ssd_controller_lba_range_ok(const ssd_ctl_s *controller, QWORD lba, DWORD count)
+BOOL ssd_controller_lba_range_ok(const ssd_ctl_s *controller, DWORD lba, DWORD count)
 {
     /* 容量口径 = 运行时 host_lba_max（已扣实际坏块），不是编译期 FTL_LBA_MAX。
-     * lba 与 count 的上界之和 < 2^33，`QWORD` 加法不会回绕；先判起点再判终点。 */
+     * 先判起点，再用减法判终点，避免 lba + count 在 DWORD 上回绕。 */
     const DWORD max = ssd_controller_host_lba_max(controller);
 
     if ((count == 0U) || (lba >= max))
@@ -475,12 +416,12 @@ BOOL ssd_controller_lba_range_ok(const ssd_ctl_s *controller, QWORD lba, DWORD c
 /**
  * @brief 提交一条 host 请求（READ/WRITE/FLUSH/TRIM）。
  *
- * READ/WRITE 按 FTL 实例拆子请求后异步提交；FLUSH/TRIM 只登记并启动异步 job。
+ * READ/WRITE 由设备级 FTL 一次受理；FLUSH/TRIM 只登记并启动异步 job。
  * 请求对象必须活到 complete_flag 置 1。
  *
  * @param controller Controller 上下文（必须 READY）
  * @param request    主机请求
- * @return SSD_STATUS_OK               已受理（部分子请求失败也以 OK 受理，错误异步回执）
+ * @return SSD_STATUS_OK               已受理（错误异步回执）
  *         SSD_STATUS_INVALID_ARGUMENT 状态/缓冲/长度非法
  *         SSD_STATUS_OUT_OF_RANGE     LBA 区间越界
  *         SSD_STATUS_BUSY             FLUSH/TRIM 单飞行冲突
@@ -488,12 +429,8 @@ BOOL ssd_controller_lba_range_ok(const ssd_ctl_s *controller, QWORD lba, DWORD c
  */
 ssd_status_e ssd_controller_submit(ssd_ctl_s *controller, ssd_req_s *request)
 {
-    ssd_status_e ret;
-
-    if ((controller == NULL) || (request == NULL))
-    {
-        return SSD_STATUS_INVALID_ARGUMENT;
-    }
+    ASSERT(controller != NULL);
+    ASSERT(request != NULL);
 
 #if SSD_STATS_ENABLE
     request->start_timed = delay_time_now_us(&request->start_us);
@@ -511,21 +448,21 @@ ssd_status_e ssd_controller_submit(ssd_ctl_s *controller, ssd_req_s *request)
     }
 
     /* 主机 IO 到来后的后台让归属 ftl_service 的档位判定（pending/groups → IDLE/
-     * NORMAL/BUSY）承担；Controller 只负责受理与拆分，不维护调度钩子。 */
+     * NORMAL/BUSY）承担；Controller 只负责受理，不维护调度钩子。 */
 
     /* 清零完成标志 / 状态聚合 / deadline */
-    request->complete_flag      = 0U;
-    request->completion_status  = SSD_STATUS_OK;
-    request->aggregate_status   = SSD_STATUS_OK;
-    request->sub_request_status = SSD_STATUS_OK;
-    request->start_ms           = delay_now_ms();
-    request->timed_out          = false;
+    request->complete_flag     = 0U;
+    request->completion_status = SSD_STATUS_OK;
+    request->group_status      = SSD_STATUS_OK;
+    request->group_done        = false;
+    request->start_ms          = delay_now_ms();
+    request->timed_out         = false;
 
     /* 组装 IO 请求模板（lba/buffer 由各路径覆盖）。
-     * status_out 是 FTL 组完成写入口；必须指向 sub_request_status，不能直接改 host 可见的
-     * completion_status（迟到完成会在超时终态之后把它覆盖成 OK）。 */
-    request->io.complete_flag   = &request->complete_flag;
-    request->io.status_out      = &request->sub_request_status;
+     * status_out 是 FTL 组完成写入口；指向 group_status，由 group_complete 回调在未超时时
+     * 转成 host 可见的 completion_status（迟到完成不得覆盖 TIMEOUT）。 */
+    request->io.complete_flag   = NULL;
+    request->io.status_out      = &request->group_status;
     request->io.on_complete     = NULL;
     request->io.on_complete_ctx = NULL;
 
@@ -567,38 +504,40 @@ ssd_status_e ssd_controller_submit(ssd_ctl_s *controller, ssd_req_s *request)
                 return SSD_STATUS_INVALID_ARGUMENT;
             }
 
-            /* 读/写统一走子请求拆分（含单块）：plane 配对在 FTL 内，HIL 只按实例切段 */
-            ret = ssd_request_split(controller, request);
-            if (ret != SSD_STATUS_OK)
-            {
-                if (request->sub_requests_remaining == 0U)
-                {
-                    /* 一个子请求都没在飞：同步失败，可以立即完成。 */
-                    ssd_request_complete_now(request, ret);
-                    return ret;
-                }
+            /* 设备级 FTL 一次受理整条 host 请求；HIL 不再按实例切子请求。
+             * 一个 host request = FTL 一个 group；完成回调写回 completion_status。 */
+            request->group_status       = SSD_STATUS_OK;
+            request->io.lba             = request->start_lba;
+            request->io.buffer          = request->buffer;
+            request->io.count           = request->block_count;
+            request->io.complete_flag   = NULL; /* 由 on_complete 统一置父请求 */
+            request->io.status_out      = &request->group_status;
+            request->io.on_complete     = ssd_request_group_complete;
+            request->io.on_complete_ctx = request;
+            // 读完成顺序在多 die 下是 die-major：USB 流式读按 ready_mask 只交付
+            // **全局 LBA 前缀**，乱序完成不会越过未就绪段。
+            request->io.read_ready      = request->on_page_ready;
+            request->io.read_ready_ctx  = request->on_page_ready_ctx;
 
-                /* 部分子请求已在飞：请求**已受理**，不能在这里置 complete_flag
-                 * （否则调用者会释放 bounce/请求对象，而在飞子请求仍持有它）。
-                 * 错误已锁存到 aggregate_status，等全部子请求完成后由 on_sub_request_complete 回执。 */
+            const ftl_status_e fst = (request->opcode == SSD_REQUEST_WRITE) ? ftl_submit_write(&request->io)
+                                                                            : ftl_submit_read(&request->io);
+
+            if (fst == FTL_OK)
+            {
 #if SSD_STATS_ENABLE
                 ssd_request_note_cmd(request->opcode);
 #endif
-                return SSD_STATUS_OK;
+                return SSD_STATUS_OK; /* 最终状态只经 complete_flag 异步回执 */
             }
 
-            /* 拆分成功 = 已受理。**不能**返回 request->completion_status：
-             * 同步完成的子请求可能已把它写成错误，而其他子请求仍在飞；前端若据此
-             * 判同步失败并释放请求，会让在飞子请求的 on_complete_ctx 悬垂。
-             * 最终状态只经 complete_flag 异步回执（与函数契约一致）。 */
-#if SSD_STATS_ENABLE
-            ssd_request_note_cmd(request->opcode);
-#endif
-            return SSD_STATUS_OK;
+            const ssd_status_e fail_status = (fst == FTL_AGAIN) ? SSD_STATUS_BUSY : SSD_STATUS_IO_ERROR;
+
+            ssd_request_complete_now(request, fail_status);
+            return fail_status;
 
         case SSD_REQUEST_TRIM:
             /* TRIM 是**异步命令**：submit 只登记范围，ssd_controller_service 每轮
-             * 按子请求调 ftl_trim_begin/step；完成后置 complete_flag。
+             * 按 die 段调 ftl_trim_begin/step；完成后置 complete_flag。
              * 单飞行：同类请求已有一条在飞时返回 BUSY。 */
             if (controller->trim_req != NULL)
             {
@@ -626,7 +565,7 @@ ssd_status_e ssd_controller_submit(ssd_ctl_s *controller, ssd_req_s *request)
             break;
 
         case SSD_REQUEST_FLUSH:
-            /* FLUSH 是**异步命令**：提交只登记请求并启动各实例的
+            /* FLUSH 是**异步命令**：提交只登记请求并启动各 LUN 后端的
              * flush job，立即返回；完成由 ssd_controller_service 每轮推进后置
              * complete_flag。这样 host 回调（tud_task 内）不再自旋，USB 事件
              * 队列不会被饿死。单飞行：同类请求已有一条在飞时返回 BUSY。 */
@@ -639,7 +578,7 @@ ssd_status_e ssd_controller_submit(ssd_ctl_s *controller, ssd_req_s *request)
             {
                 for (BYTE die = 0U; die < DIE_MAX; die++)
                 {
-                    ftl_ctx_s *fftl = controller->ftl[die];
+                    ftl_ctx_s *fftl = ftl_ctx_get(die);
 
                     /* present die 由 ssd_controller_init 绑满，恒非空 */
                     ASSERT(fftl != NULL);
@@ -671,13 +610,10 @@ ssd_status_e ssd_controller_submit(ssd_ctl_s *controller, ssd_req_s *request)
  */
 void ssd_controller_service(ssd_ctl_s *controller)
 {
-    if (controller == NULL)
-    {
-        return;
-    }
+    ASSERT(controller != NULL);
 
     /* 请求级 deadline：FLUSH 可撤销；TRIM 没有 host 侧 cancel 接口，超时后
-     * 中止该实例的 TRIM job 并立即摘掉 trim_req（前端据此 reclaim）。 */
+     * 中止该 LUN 后端的 TRIM job 并立即摘掉 trim_req（前端据此 reclaim）。 */
     const DWORD now_ms = delay_now_ms();
 
     if (controller->flush_req != NULL)
@@ -706,7 +642,7 @@ void ssd_controller_service(ssd_ctl_s *controller)
         {
             if (controller->trim_started != false)
             {
-                ftl_ctx_s *tftl = ssd_controller_route(controller, controller->trim_lba);
+                ftl_ctx_s *tftl = ftl_ctx_get(ftl_lba_region_owner_die(controller->trim_lba));
 
                 ASSERT(tftl != NULL);
                 ftl_trim_abort(tftl);
@@ -725,24 +661,21 @@ void ssd_controller_service(ssd_ctl_s *controller)
 /**
  * @brief 放弃在飞的 FLUSH 回执（host 复位 / 拔出）。
  *
- * 摘掉 flush_req 并清各实例的 flush job 标志；在飞数据操作不回滚。
+ * 摘掉 flush_req 并清各 LUN 后端的 flush job 标志；在飞数据操作不回滚。
  *
  * @param controller Controller 上下文
  */
 void ssd_controller_cancel_flush(ssd_ctl_s *controller)
 {
-    if (controller == NULL)
-    {
-        return;
-    }
+    ASSERT(controller != NULL);
 
-    /* 摘回执指针 + 清各实例的 job 标志：避免旧 job 在请求对象被复用后才完成，
+    /* 摘回执指针 + 清各 LUN 后端的 job 标志：避免旧 job 在请求对象被复用后才完成，
      * 把回执写到新请求上。在飞的数据操作有自己的服务路径，不需要回滚。 */
     controller->flush_req = NULL;
 
     for (BYTE die = 0U; die < DIE_MAX; die++)
     {
-        ftl_ctx_s *ftl = controller->ftl[die];
+        ftl_ctx_s *ftl = ftl_ctx_get(die);
 
         ASSERT(ftl != NULL);
         ftl_flush_abort(ftl);
