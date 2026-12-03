@@ -81,10 +81,10 @@
   不声称行业标准术语。
 - media 侧只保留一个 `e2e/` 子套件：用例共享一次 format 与 `s_media_ready` 状态，拆成
   l2p/md/cp/bbt 多个套件会让「哪条用例负责准备介质」变成跨套件隐式依赖。
-- 当前注册表规模：pure 60（mem 11 / md 15 / host 16 / io 18）、media 24、
-  negative pure 42、negative media 49（gc 12 / l2p 6 / meta 14 / boot 7 / if 10）、
-  `/bench/speed/ftl_rw` 1；合计 **180 条 FTL 用例**。`test_speed.c` 另注册
-  `/bench/speed/fc_nand_rw` 1 条，属 FC 基准，不计入 FTL 176。
+- 注册表规模以 `test --list` 为准，本文不维护静态计数（参数化后运行次数会变）。
+  最近一次上板规模（2026-12-04 release 全量）：`/ftl/` 180 行通过、`/ftl/media/` 30/30、
+  `/ftl/negative/media/` 52/52、`/hil/` 22/22、`/bench/speed/` 5/5；全仓 **318/318、
+  5 SKIP**（602.67 s）。`test_speed.c` 另注册 `/bench/speed/fc_nand_rw` 1 条，属 FC 基准。
 
 ### 1.3 测试原则
 
@@ -376,14 +376,14 @@ entry_count`，只比页首会 off-by-one）、`jrn_resume_cross_block_erase_fai
 **设计要点**
 
 - request 表 add / remove 计数必须守恒；旁表容量有限，同 `cmd_id` 覆盖不追加。
-- `(ch, ce, lun)` 与 region 归属必须取回同一实例；用例结束恢复原表。
+- `(ch, ce, lun)` 与 region 归属必须取回同一后端；用例结束恢复原表。
 - route 是跨模块惰性绑定，不是第二套坐标；地址转换只在单一漏斗发生。
 
 | 设计点 | 判据 | 代表用例 | 缺口 |
 |---|---|---|---|
 | request 表 | add / remove 计数守恒 | `op_ctx` | — |
 | 旁表容量 | 容量边界；同 `cmd_id` 覆盖不追加 | `op_ctx_capacity` | — |
-| route | `(ch,ce,lun)` 与 region 归属取回同一实例；结束恢复 | `op_route` | 多 die 组合未覆盖 |
+| route | `(ch,ce,lun)` 与 region 归属取回同一后端；结束恢复 | `op_route` | 多 die 组合未覆盖 |
 | 入口参数 | 非法 host 输入在分配池资源前拒绝 | `host_submit_invalid_args` | — |
 
 **负例 / 守卫**
@@ -620,21 +620,32 @@ media：`alloc_fail_bounded`、`gc_read_fail_bounded`、`gc_write_fail_bounded`�
 
 **设计要点**
 
-- `ftl_ut_live()` 返回 `g_ctrl.ftl[0]`（die 0）；`ftl_ctx_s` 按值复制不现实。
+- `ftl_ut_live()` 返回 `ftl_ctx_get(0)`（die 0）；`ftl_ctx_s` 按值复制不现实。
 - pure 用例不 reset 活实例的 allocator/metadata；使用测试自有对象。
-- `ftl_ut_reboot_from_media` 只标「模拟重启」，不标 POR：quiesce → `fc_init` +
+- **唯一泵入口 `ftl_ut_pump()`**：`timer_scheduler_poll → ftl_service_pump → 逐 die
+  ftl_service → ftl_service_dispatch_all`，与生产 `ssd_runtime_pump` 同序。全局派发
+  模式下 `ftl_service` 内部不再派发调度器；漏掉最后一步时 sched bg / CP 设备步 /
+  设备级 L2P flush item 都不推进（`RISK-UT-47`）。
+- **静止点**：`ftl_ut_settle_io()`（写确认 / CMT / 在飞 I/O / Journal 落定）与
+  `ftl_ut_wait_mig_idle()`（GC/WL/predict 空闲）。host FLUSH 是 best-effort，返回 ≠
+  已落盘；直接操作分配器内部状态的用例必须先过这两个判据。
+- `ftl_ut_reboot_from_media` 只标「模拟重启」，不标 POR：quiesce → 清设备级瞬态
+  （`dev->flags` / `cache_stream` / `l2p_flush_due`）→ `fc_init` +
   `fc_nand_engine_set_armed(1)` → `ftl_op_init` + route → 保存句柄 → 重建 storage →
-  `ftl_init` + `l2p_init` → `pfr_boot_recovery`。
+  `ftl_init` + `l2p_init` → `pfr_boot_recovery`。设备级标志必须清，否则 quiesce /
+  format 留下的 `bg_suspend` 会跨“重启”存活。
 - teardown 的 `INV-PEND` / `INV-FC` / `INV-MD` / `INV-CACHE` 必须归零；`INV-ALLOC`
   尚未纳入通用 teardown，allocator 用例显式断言。
 
 | 设计点 | 判据 | 代表夹具 | 缺口 |
 |---|---|---|---|
-| 活实例 | `g_ctrl.ftl[0]`；拓扑按 `g_nand_targets` 重建 | `ftl_ut_live()`、`ftl_ut_topology_init()` | — |
+| 活实例 | `ftl_ctx_get(0)`；拓扑按 `g_nand_targets` 重建 | `ftl_ut_live()`、`ftl_ut_topology_init()` | — |
+| 服务泵 | 与生产主循环同序（含 `ftl_service_dispatch_all`） | `ftl_ut_pump()` | — |
+| 静止点 | 写确认 / CMT / 在飞 I/O / Journal 落定；mig 空闲 | `ftl_ut_settle_io()`、`ftl_ut_wait_mig_idle()` | — |
 | 测试 RAM | 结构体与生产同型；不引入第二套几何；链接溢出即门禁 | `s_ut_blocks`、`s_ut_free`、`s_ut_closed`、`s_ut_md` | — |
 | 伪时钟 | 保存 / 恢复平台 ops；真 NAND I/O 用真实时钟 | `ftl_ut_clock_install/restore` | — |
 | 结束不变量 | 池 / 组 / ctx / FC / metadata 全 idle | `ftl_ut_assert_clean()` | `INV-ALLOC` 未通用化 |
-| 模拟重启 | 五步顺序缺一步即板端断言 / 日志风暴 | `ftl_ut_reboot_from_media()` | 真 POR 仍人工 |
+| 模拟重启 | 六步顺序（含设备级 flags/cache_stream 清零）缺一步即板端断言 / 日志风暴 | `ftl_ut_reboot_from_media()` | 真 POR 仍人工 |
 | 介质准备 | 首次 `media_prepare()` 做一次 format；后续共享 | `media_prepare()` | — |
 
 **负例 / 守卫**
@@ -747,8 +758,8 @@ media：`alloc_fail_bounded`、`gc_read_fail_bounded`、`gc_write_fail_bounded`�
 
 ### 4.2 活实例与测试 RAM
 
-- `ftl_ut_live()` 返回 `g_ctrl.ftl[0]`（die 0；`extern ssd_ctl_s g_ctrl`）。
-  `ftl_ctx_s` 是大型静态对象，按值复制不现实。
+- `ftl_ut_live()` 返回 `ftl_ctx_get(0)`（die 0）。`ftl_ctx_s` 是大型静态对象，
+  按值复制不现实。
 - 每个套件 setup 调 `ftl_ut_topology_init()`：用 `g_nand_targets` 重建 die 表，UT 不依赖
   主 boot 留下的表顺序；route / reboot 也按 die 索引。
 - pure 用例**不 reset 活实例的 allocator/metadata**；使用测试自有对象。
@@ -800,7 +811,7 @@ allocator 用例显式断言（`alloc_free_pool_invariants` 等），**尚未**�
   `preload_region_zero_and_high` 显式写 LBA 0 以测 region 0 预载，不在此窗口内。
 - 运行前必须拔掉 USB 并确认没有 host 在飞请求。⚠ `test` 命令**不**替用例检查
   host mutex 状态，由操作者保证；写/读期间的 host 请求会
-  与 UT 抢同一个 FTL/FC 实例。
+  与 UT 抢同一个 FTL/FC 后端。
 - 不恢复 host 数据；结束后打印提示。
 
 ### 4.6 模拟重启夹具（`ftl_ut_reboot_from_media`）
@@ -809,11 +820,15 @@ allocator 用例显式断言（`alloc_free_pool_invariants` 等），**尚未**�
 
 1. `ftl_ut_quiesce()`：泵到 FC 池、CQ、`ftl_op_req_count()` 全 0（否则旧 CP 的迟到完成
    撞 `checkpoint.c` 的 `h->waiting != 0`）；
-2. `fc_init()` 后必须 `fc_nand_engine_set_armed(1U)`（`fc_init` 会清派发放行闩锁）；
-3. `ftl_op_init()` + 恢复实例归属表（`ftl_op_route_set`）；
-4. 先保存 cache/metadata/journal/CP/migrate/wbuf/rr/table_refs 句柄（`ftl_init` 会
+2. **清设备级瞬态**：`dev->flags`（尤其 `bg_suspend`）/ `cache_stream` /
+   `l2p_flush_due`。生产 POR 由 `ftl_global_init` memset `g_ftl_dev`；模拟重启只重跑
+   `ftl_init`，不清就会把 quiesce / format 的挂起状态带进新会话（`RISK-UT-47`）；
+3. `fc_init()` 后必须 `fc_nand_engine_set_armed(1U)`（`fc_init` 会清派发放行闩锁）；
+4. `ftl_op_init()` + 恢复后端归属表（`ftl_op_route_set`）；
+5. 先保存 cache/metadata/journal/CP/migrate/wbuf/rr/table_refs 句柄（`ftl_init` 会
    memset 整个上下文），重建 `ftl_storage_s`，再 `ftl_init` + `l2p_init`；
-5. `pfr_boot_recovery(ftl, &result)`。
+6. `pfr_boot_recovery(ftl, &result)`（单 die：prepare → replay；多 die 由 main 编排
+   scan → barrier 共识 → load）。
 
 只标「模拟重启」，**不标 POR**（真掉电仍是人工流程）。
 
@@ -959,7 +974,7 @@ build/test-results/<YYYYMMDD-HHMMSS>_<build>_<target>/
   但不能替代 debug 档的断言覆盖——release 下 `ASSERT` 被裁空，行为差异须按 H14
   另补运行期拒绝。
 - 跨 LUN 条带 / GC / WL（未实现）。
-- HIL/USB 槽状态机、多个子请求拆分 / 跨实例部分失败：见 `docs/design/known_open_items.md`
+- HIL/USB 槽状态机、跨 die 组完成 / 多 die 部分失败：见 `docs/design/known_open_items.md`
   ISS-HIL-01 / ISS-HIL-03。
 
 > 每条风险「能不能构造负例、为什么暂时不可构造（K）」的逐条理由见 §7.2 台账；

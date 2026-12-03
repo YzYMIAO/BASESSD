@@ -61,7 +61,7 @@
   - [5.1.2 字段所有权与单写者](#s5-1-2)
   - [5.2 状态机总表](#s5-2)
   - [5.3 持久化对象与恢复来源](#s5-3)
-  - [5.4 单实例 / 多实例与全局坐标](#s5-4)
+  - [5.4 单 FTL 与全局坐标](#s5-4)
   - [5.5 不变量清单](#s5-5)
 - [6. 设计取舍索引](#s6)
 - [7. 已知限制与待办](#s7)
@@ -219,7 +219,7 @@ FTL 不直接碰 NAND，一律经 FC 接口下发命令，由 FC 保证 CRC + EC
 ```mermaid
 flowchart TB
  subgraph "主机与请求"
-  H1["Host USB MSC / UART CLI"] --> H2["ssd_controller_submit 按实例边界切子请求"]
+  H1["Host USB MSC / UART CLI"] --> H2["ssd_controller_submit 一次受理整条 host 请求（设备级 FTL 组）"]
   H2 --> H3["host 读 / 写入口 S3-9"]
   H3 --> H4["完成组 group next outstanding"]
   H4 --> H5["host_group_subop_issue S3-9"]
@@ -309,7 +309,7 @@ flowchart TB
 | **P5** Checkpoint | 水位/写入量/定时/紧急 | §3.8：快照 → flush regions → 目录检查点 → 块元数据 → 磨损 → Header → 截断 | 新 CP record；目录检查点；Journal 水位标志/预擦 | flush 失败 → 中止，不写 Header | §4.7 |
 | **P6** GC / WL / 预测迁移 | 后台触发 / 写路径紧急 GC | §3.12：选 victim → 读 → 反查有效 → 写新页 → 改 L2P/Journal → 屏障 → 擦 | 新位置映射；journal 条目；源块擦除/归还或退役 | 分配不到目标页 → 中止且不擦 victim | §4.8 |
 | **P7** 读恢复 | host 读 ECC 失败 | §3.13：托管 pending → 单次读 + CRC 重读 → 标坏/搬移 | 成功则拷回；失败则 BBT 标坏 + 迁移 | 提交侧长期无进展 → 按失败收尾 | §4.9 |
-| **P8** 上电恢复 | 实例初始化后 | §3.14 → §2.5 版本 → §3.7 scan → §3.8 find → §3.14 三分支 → full metadata rebuild | 块元数据/映射/cache 从介质重建 | 快照/探测不一致 → full metadata rebuild 兜底 | §4.1~4.3 |
+| **P8** 上电恢复 | 后端初始化后 | §3.14 → §2.5 版本 → 全 die scan → barrier 共识 → 全 die load → §3.14 三分支 → full metadata rebuild | 块元数据/映射/cache 从介质重建 | 快照/探测不一致 → full metadata rebuild 兜底 | §4.1~4.3 |
 
 <a id="s1-6" name="s1-6"></a>
 
@@ -356,26 +356,39 @@ flowchart TB
 | 用户容量（主机可见） | 424 MiB（数据块 3392 × 64 页 × 4 CW × 512 B） |
 | 拓扑维度 | `CH_NUM × CE_NUM × LUN_NUM`（静态上限；运行时以扫描结果为准） |
 
-**实例模型**：每个实际存在的 die 是一个完整独立的 FTL 实例，各有 L2P 表、元数据分区与块池。主机 LBA 空间按 region 切分到各实例；静态数组维度用 `FTL_DIE_MAX`，运行时实际 die 数用 `DIE_MAX`（扫描结果）。
+**设备模型**：设备级状态结构（`ftl_dev_s`）只放**跨 die 共享的那一份**：pending / group 表、
+flags、统计、cache 流检测、`l2p_flush_due`、CP barrier / epoch。L2P 是**全局 region
+命名空间 + 每 die owner cache**（每 die 一份的 owner cache 数组；region 的 owner die 决定
+映射页 / Journal / CP 落在哪个后端）；Directory / Journal / CP / allocator / wbuf / GC
+也按 die 各一份（每 die 后端上下文数组）。请求调度器是**设备一份** `ftl_sched_s`（全局 item
+池 / credit / 档位，按 die 预留后台执行槽）。主机 LBA 的**写策略**按 page 条带（连续
+8 LBA 为一个 pair 页，下一页轮转到下一个 die）选择首选 data die；**data die 的最终
+真值在 L2P 条目（PBA）里**，挂载后的读 / GC 不再按 LBA 反推。静态数组维度用
+`FTL_DIE_MAX`，运行时实际 die 数用 `DIE_MAX`。
 
-**运行时拓扑**：主控不假设矩形满配。上电扫描 `(ch,ce)` target，读取 ID/ONFI 参数页并逐 LUN 探测；FTL 给实际存在的 LUN 分配**紧凑 die 号**，维护 `(ch,ce,lun) ↔ die` 双向映射。实例、归属、容量与介质布局版本都按运行时 die 数索引；数组按静态上限分配。die 号用 BYTE，`0xFF` 为无效哨兵；单 die 时与旧布局逐位一致，多 die 时介质版本编入 die 数与拓扑哈希，拓扑变化 ⇒ 版本不符 ⇒ 首启格式化一次。
+> **术语**：本仓是 **single FTL**（single FTL / device-level FTL）：一份全局映射
+> 命名空间与设备级控制状态管理所有 LUN；每个 die 只保留执行后端与 owner 侧元数据。
+> 这与「每 LUN 一份独立 FTL 实例（multiple FTL instances）」不同：后者各自拥有映射，
+> 需 HIL 拆请求并聚合完成。
 
-**容量口径表（每实例 vs 全局；混了就会算错）**
+**运行时拓扑**：主控不假设矩形满配。上电扫描 `(ch,ce)` target，读取 ID/ONFI 参数页并逐 LUN 探测；FTL 给实际存在的 LUN 分配**紧凑 die 号**，维护 `(ch,ce,lun) ↔ die` 双向映射。**写策略**按 page 条带（低→高 `cw|plane|die|page|block`）选择首选 data die；**data die 以 L2P 条目里的 PBA 为唯一真值**，挂载后不再按 LBA 反推。HIL 不保存第二张 LUN 路由表。L2P 为全局 region 命名空间，region 有唯一 owner die（决定映射页 / Journal / CP 归属），owner die ≠ data die。die 号用 BYTE，`0xFF` 为无效哨兵；单 die 时与旧布局逐位一致，多 die 时介质版本编入 die 数与拓扑哈希，拓扑变化 ⇒ 版本不符 ⇒ 首启格式化一次。
+
+**容量口径表（每 die 后端 vs 全局；混了就会算错）**
 
 | 量 | 口径 | 公式 | die=1 |
 |---|---|---|---|
 | `FTL_DIE_MAX` / `DIE_MAX` | 静态上限 / 运行时实际 die 数 | `CH_NUM × CE_NUM × LUN_NUM` / 扫描结果 | 1 / 1 |
-| `FTL_BLOCK_TOTAL` | **每实例** | `BLOCKS_PER_PLANE × PLANE_NUM` | 4096 |
-| `FTL_CW_TOTAL` | **每实例** | `FTL_BLOCK_TOTAL × PAGES_PER_BLOCK × CW_NUM` | 1,048,576 |
-| `L2P_REGIONS_PER_INSTANCE` | **每实例** | `FTL_CW_TOTAL ÷ 512` | 2048 |
-| L2P 表大小 | **每实例** | `FTL_CW_TOTAL × 4 B` | 4 MiB |
+| `FTL_BLOCK_TOTAL` | **每 die 后端** | `BLOCKS_PER_PLANE × PLANE_NUM` | 4096 |
+| `FTL_CW_TOTAL` | **每 die 后端** | `FTL_BLOCK_TOTAL × PAGES_PER_BLOCK × CW_NUM` | 1,048,576 |
+| `L2P_REGIONS_PER_INSTANCE` | **每 die 后端** | `FTL_CW_TOTAL ÷ 512` | 2048 |
+| L2P 表大小 | **每 die 后端** | `FTL_CW_TOTAL × 4 B` | 4 MiB |
 | `FTL_IU_TOTAL` | **全局** | `L2P_REGIONS_PER_INSTANCE × 512 × DIE_MAX` | 1,048,576（映射寻址空间） |
 | `FTL_MAPPING_CAPACITY_BYTES` | **全局** | `FTL_IU_TOTAL × 512 B` | 512 MiB（映射空间，非主机容量） |
 | `FTL_LBA_MAX` | **全局** | 数据块 × 64 页 × 4 CW × `DIE_MAX` | 868,352（424 MiB，0 坏块） |
 
-多 die 时**每实例的数字不变**（2048 region / 1,048,576 LBA），只有设备总量 ×`DIE_MAX`；条带粒度恒为 1 个 region = 512 LBA = 256 KiB。主机容量还要扣固定元数据 98 块/plane、OP 204 块/plane、Spare 50 块/plane（§2.3）。
+多 die 时**每 die 后端的数字不变**（2048 region / 1,048,576 LBA），只有设备总量 ×`DIE_MAX`；条带粒度恒为 1 个 region = 512 LBA = 256 KiB。主机容量还要扣固定元数据 98 块/plane、OP 204 块/plane、Spare 50 块/plane（§2.3）。
 
-**多 LUN 边界**：共享 L2P cache 仍按 `(ch,ce)` 一份（同一 target 的多个 LUN 共用），不按 die 复制；否则同一 L2P 行的 load/flush 会在多个副本间分叉。跨 LUN superblock 条带、跨 LUN GC/WL 不在当前范围。
+**多 LUN 边界**：L2P cache 按 **die** 一份（每个 die 的 owner cache）。同一 region 的 load / flush 只经它的 owner cache，因此只有单一副本、不会分叉；同一 target 下的多个 LUN 各有自己的 owner cache。跨 LUN superblock 条带、跨 LUN GC/WL 不在当前范围。
 
 <a id="s2-2" name="s2-2"></a>
 
@@ -388,7 +401,7 @@ flowchart TB
 region_id = LBA >> 9   // 每 region 512 条 entry
 entry_idx = LBA & 0x1FF
 1 region = 512 × 4 B = 2048 B = 1 个 NAND 页主区
-L2P 全表 = 2048 region × 2 KiB = 4 MiB（每实例）
+L2P 全表 = 2048 region × 2 KiB = 4 MiB（每 die 后端）
 ```
 
 CW 级而非 4 KiB 级的理由：FC 的数据通路、加扰、CRC、ECC 都以 CW（512 B）为单位；
@@ -403,22 +416,33 @@ packet-beta
 title PBA（本器件 LUN_ADDR_WIDTH = 0，共 24 bit）
 0-1: "CW (2)"
 2: "PLANE (1)"
-3-8: "PAGE (6)"
-9-19: "BLOCK (11)"
-20-21: "CE (2)"
-22-23: "CH (2)"
+3-6: "DIE (4)"
+7-12: "PAGE (6)"
+13-23: "BLOCK (11)"
 ```
 
-**读图要点**：packet-beta 按 bit0 在左画，与 C 代码低位在右相反；LUN 宽度随器件；CE/CH 在最高位。
+**读图要点**：packet-beta 按 bit0 在左画，与 C 代码低位在右相反；低→高为
+`cw|plane|die|page|block`。DIE 宽度 = `PBA_CH_WIDTH + PBA_CE_WIDTH + LUN_ADDR_WIDTH`
+（本器件 2+2+0 = 4 bit），覆盖运行时全部 die；PBA 不再携带独立的 CH/CE/LUN 字段。
 
-LUN 位宽 `LUN_ADDR_WIDTH` 由器件头 `LUN_NUM` 推导（0~6 bit）；本器件 `LUN_NUM = 1`
-⇒ 宽度为 0。PBA 的 LUN 字段宽度随器件变化，但 `pba_make` / `pba_to_*` 是唯一入口，
-上层不手写移位。
+PBA 的打包 / 解包只在 FTL 的地址漏斗发生，上层不手写移位。PBA→PAA 时把 DIE
+字段拆回 `(ch,ce,lun)`；PAA→PBA 时反向收回 DIE。**PBA 的 die 是写入时选定的
+data die，落盘后以 L2P 条目为唯一坐标**；LBA 的 page 条带只是写策略的候选，
+不构成第二套数据归属。
 
-PBA 字段序当前把 CE / CH 放在最高位；本器件 `LUN_ADDR_WIDTH = 0`，LUN 字段宽度为零。
-是否把 CE/CH/LUN 合并为 die、并调整到 PAGE 与 PLANE 之间以改善多 LUN 摊开，尚未决策
-（待决策项见 §7.1 的台账入口）。上层不依赖字段位置：`pba_make` / `pba_to_*` 是唯一入口，
-重排只影响该漏斗与介质布局版本。
+#### Page 条带与顺序访问
+
+主机 LBA 的**写策略**按 **page** 条带选择 data die：连续 8 个 LBA（一个 pair 页）
+属于同一 die，下一页属于 `die + 1`（模 `DIE_MAX`）。因此：
+
+- 多 die 顺序读写 / 组提交由 FTL 做 **die-major page run**：先发完 die0 的全部页，
+  再发 die1；同一 die 的相邻页 LBA 步长 = `DIE_MAX × FTL_LBA_PER_PAIR`。
+- cache read / cache program 序列按该步长续接；`ftl_cache_read_try` /
+  `ftl_cache_write_try` 的 `lba_step` 参数就是这条坐标。
+- 写序列的 Journal 在单 die（步长 8）走顺序映射页；多 die 步长 ≠ 8 时退回
+  通用 Journal 页（显式 LBA），避免隐式坐标断裂。
+- cache 页表的确认 / padding END 必须落在序列数据所在 die 的
+  `ftl_ctx_s` 上（allocator 与执行上下文按 die 分开；FC 命令队列仍是设备共享）。
 
 #### PAA 位布局（NAND 命令层）
 
@@ -545,7 +569,7 @@ region 自持**主+备两份记录**（`L2P_REGION_COPIES = 2`，见 §2.3.6）�
 
 **用途**：记录「Journal 回放起点」和「块元数据快照」，让开机不必全盘重建。
 
-**`cp_header_s`（恰好 2048 B = 一页主区，94 字）**
+**`cp_header_s`（恰好 2048 B = 一页主区，95 字 + lifetime 块）**
 
 | 字段 | 大小 | 含义 |
 |---|---:|---|
@@ -554,13 +578,15 @@ region 自持**主+备两份记录**（`L2P_REGION_COPIES = 2`，见 §2.3.6）�
 | `region_count` | 4 B | 本次 CP 覆盖的 region 数 |
 | `region_bitmap[64]` | 256 B | 本 die 的 2048-bit 局部脏位图（哪些 region 在本次 CP 中） |
 | `journal_sequence` | 4 B | Journal 截断水位：回放只取 sequence 之后 |
-| `layout_version` | 4 B | 介质布局版本 |
+| `barrier_wal` | 4 B | **全局 CP barrier**（同一 epoch 所有 die 相同；boot 共识的唯一键） |
+| `layout_version` | 4 B | 介质布局版本（v17 起含本字段） |
 | `block_word_count` / `block_word_bytes` / `block_page_count` | 4 + 4 + 4 B | 块元数据快照几何（4096 / 2 / 4；0 = 无快照） |
 | `block_crc32` | 4 B | 块元数据快照 words 的 CRC32 |
 | `wear_entry_count` / `wear_entry_bytes` / `wear_page_count` | 4 + 4 + 4 B | 磨损快照几何（4096 / 8 / 16；0 = 无快照） |
 | `wear_page_crc[16]` | 64 B | 磨损快照每页的 CRC32（16 页各一枚） |
 | `record_pages` | 4 B | 本条 record 页数（= 1 + 块元数据页数 + 磨损页数 = 21） |
-| `padding` | 1672 B | 补齐到一页主区 |
+| `lifetime` | 84 B | 终身计数块（magic/version/crc32 + 本 die 计数；自描述） |
+| `padding` | 1584 B | 补齐到一页主区 |
 
 **块元数据快照（4 页 = 8 KB）**：每块一个 **16-bit word**，位域
 `valid_count[10] | state[3] | temp[1] | pool[2]`；按 4096 块顺序打包。
@@ -862,23 +888,25 @@ block-beta
   d1["......  region_bitmap[1..63]（DW 05–67，63 × 4 B）  ......"]:5
 
   r68["DW 68"] js["journal_sequence"]:4
-  r69["DW 69"] lv["layout_version"]:4
-  r70["DW 70"] bwc["block_word_count"]:4
-  r71["DW 71"] bwb["block_word_bytes"]:4
-  r72["DW 72"] bpc["block_page_count"]:4
-  r73["DW 73"] bcrc["block_crc32"]:4
-  r74["DW 74"] wec["wear_entry_count"]:4
-  r75["DW 75"] web["wear_entry_bytes"]:4
-  r76["DW 76"] wpc["wear_page_count"]:4
+  r69["DW 69"] bw["barrier_wal"]:4
+  r70["DW 70"] lv["layout_version"]:4
+  r71["DW 71"] bwc["block_word_count"]:4
+  r72["DW 72"] bwb["block_word_bytes"]:4
+  r73["DW 73"] bpc["block_page_count"]:4
+  r74["DW 74"] bcrc["block_crc32"]:4
+  r75["DW 75"] wec["wear_entry_count"]:4
+  r76["DW 76"] web["wear_entry_bytes"]:4
+  r77["DW 77"] wpc["wear_page_count"]:4
 
-  r77["DW 77"] wcrc["wear_page_crc[0]"]:4
-  d2["......  wear_page_crc[1..15]（DW 78–92，15 × 4 B）  ......"]:5
+  r78["DW 78"] wcrc["wear_page_crc[0]"]:4
+  d2["......  wear_page_crc[1..15]（DW 79–93，15 × 4 B）  ......"]:5
 
-  r93["DW 93"] rp["record_pages"]:4
-  d3["......  padding（DW 94–511，418 × 4 B = 1672 B）  ......"]:5
+  r94["DW 94"] rp["record_pages"]:4
+  l1["......  lifetime（DW 95–115，21 × 4 B = 84 B）  ......"]:5
+  d3["......  padding（DW 116–511，396 × 4 B = 1584 B）  ......"]:5
 ```
 
-**读图要点**：一张图就是整页；DW 行是 4 B，顶部 Byte 3..0 是行内字节序；`region_bitmap[64]` 与 `wear_page_crc[16]` 是重复数组，各保留一行代表 + 一行 `......`；`......` 行给出重复范围、元素数和总字节；padding 1672 B 同样压缩。完整字段语义见 §2.3.2。
+**读图要点**：一张图就是整页；DW 行是 4 B，顶部 Byte 3..0 是行内字节序；`region_bitmap[64]` 与 `wear_page_crc[16]` 是重复数组，各保留一行代表 + 一行 `......`；`......` 行给出重复范围、元素数和总字节；lifetime / padding 同样压缩。完整字段语义见 §2.3.2。
 
 ```mermaid
 block-beta
@@ -1094,7 +1122,7 @@ L2P region log（固定预留区，追加块）
 | 坐标 | 值域/含义 | 谁拥有 |
 |---|---|---|
 | **全局 LBA** | `0 .. FTL_LBA_MAX-1`；host 与数据通路使用 | FTL 地址编码 / L2P cache |
-| **局部 region** | 每实例 `0 .. L2P_REGIONS_PER_INSTANCE-1`；映射页落盘位置 | `l2p_global_to_local_region` |
+| **局部 region** | 每 die 后端 `0 .. L2P_REGIONS_PER_INSTANCE-1`；映射页落盘位置 | `l2p_global_to_local_region` |
 | **gblock** | `plane × BLOCKS_PER_PLANE + block`；BST/池的唯一索引 | `bst.h` 的 `ftl_gblock*` |
 | **PBA** | FTL 物理地址（含 ch/ce/lun） | FTL 私有地址编码（§2.2） |
 | **PAA** | 芯片内地址 | `nand_config.h` |
@@ -1114,14 +1142,14 @@ L2P region log（固定预留区，追加块）
 
 介质格式（块位置、记录格式、字段语义）会随设计变化。若固件不认识旧介质，直接启动会在旧数据上分配 Free Pool 里的**未擦块**——allocator 不做擦除（“Free Pool 保证已擦除”是隐式前提）⇒ 新数据 AND 旧数据 = **静默损坏**。因此：
 
-- **版本组成**：单 die = BASE；多 die = BASE + die 数 + topology 哈希。拓扑变化（哪怕 die 数相同）⇒ 版本不符。
+- **版本组成**：单 die = `FTL_MEDIA_LAYOUT_VERSION_BASE`；多 die = `0x80000000 | CRC32([die 数][逐 die ch/ce/lun]) & 0x7FFFFFFF`（bit31 恒 1，保证与单 die 小版本号不相撞）。拓扑变化（哪怕 die 数相同）⇒ 版本不符。实现见 `ftl_media_layout_version`。
 - **写入位置**：Checkpoint Header 与目录检查点页两处；两处独立校验，任一不符即该记录作废。
 - **触发判据（唯一、自终止）**：只有“空片 / 版本不符”才需要格式化；读到当前版本 CP 则不格式化；**CP 读不通必须拒绝格式化并返回错误**——一次瞬时读错不能变成整片擦除。
 - **执行**：两阶段——先把当前坏块图（工厂标记 + CP 快照并集）追加成一条 BBT record 并置 `FORMAT_IN_PROGRESS`（失败则**不擦用户块**），再擦除 BBT 池之外的全部块（擦失败标 BAD），随后再落一次 BBT 把新 BAD 并入。`FORMAT_IN_PROGRESS` **保持置位**，直到 initial Checkpoint **读回成功**才清除；格式化的提交点是 CP 落盘，不是擦除结束。窗口内任一步复位/掉电，下次开机按“继续格式化”处理，不会把“有 BBT、无 CP”判成损坏介质而拒绝启动。
 - **format --verify**：从头识别坏块——清空 allocator 池，清空非 BBT 池的旧 BAD 集（BBT 池保留本轮 `FORMAT_IN_PROGRESS` record），对所有非 BBT 池块**只做擦除**：擦除成功即判为好块。结束打印 `old_bad/recovered/new_bad`。不做“写图样 → 读回比对”：open-card 需要不依赖数据通路的稳定判据，写/读体检只覆盖单 plane 顺序写，测不到运行期 pair 写路径；编程/读失败由运行期写重试 + 读恢复/标坏兜底。单遍筛片可能恢复边缘块，运行期由 Spare/OP 兜底。
 - **执行时机**：启动编排中、实例初始化之后、Free Pool 回填之前。
 - **判据不是“结构体字节数变没变”**，而是“老固件的介质在新固件下会不会被误读/误用”。例如 OP/Spare 池改为按 plane 预留时结构体布局没变，但预留块集合变了 ⇒ 必须升版本。
-- **版本值**：当前单 die 版本 = 14；多 die 版本 = bit31 + topology hash。版本演进表只在 revision history 维护；本文只保留当前值与判据。
+- **版本值**：当前单 die 版本 = **17**（v17 增加 CP Header 的全局 `barrier_wal`）；多 die 版本 = bit31 + topology hash。版本演进表只在 revision history 维护；本文只保留当前值与判据。
 
 ---
 
@@ -1322,7 +1350,7 @@ host_group_subop_issue(read) 对每个 LBA：
 序列可跨窗口、跨 host 命令保持。开序列条件（顺序流检测、pair 对齐、两 plane 物理
 连续）、lookahead、128 pair 单段上限、门控与 D4、放弃语义**全部见 §3.16.4**。
 本节只保留与提交/pending 相关的两点：序列打开期间后台提交被门控（非所有者被拒置
-`break_requested`）；序列状态在 `ftl->cache_stream.seq`（per 实例）。
+`break_requested`）；序列状态在设备级 `ftl->dev->cache_stream.seq`。
 
 #### 3.1.6 流程（写子操作）
 
@@ -1402,14 +1430,20 @@ Journal 换块擦除待做（`need_erase`，此时 `phase` 仍是 IDLE）/ Journ
 **FLUSH 语义边界**（`ftl_flush_begin/step`）：把 wbuf、L2P 脏 region、Journal 刷到 NAND，
 **不是** NVMe barrier——返回时不保证已产生新的 Checkpoint；掉电后仍靠“上一个 CP + Journal
 回放”恢复。USB 侧 FLUSH 走异步 job（不在 SCSI 回调里自旋），并有 1 s 墙钟上限做
-best-effort 完成，避免主机永远等不到 CSW。TRIM 也改为异步 job
-（`ftl_trim_begin/step`）：Controller 每轮按子请求推进，L2P region 未就绪或 Journal
-容量不足时返 `FTL_AGAIN`，由下一轮 service 继续。
+best-effort 完成，避免主机永远等不到 CSW。FLUSH 在既有实现上按 die 逐一
+`ftl_flush_begin/step`：一份全局 FTL 状态的 wbuf / L2P owner / Journal 分散在各
+die 后端，必须全部落定才回执。TRIM 同样是异步 job（`ftl_trim_begin/step`）：
+Controller 每轮按 **die 段**推进，L2P region 未就绪或 Journal 容量不足时返
+`FTL_AGAIN`，由下一轮 service 继续；host 写确认 / TRIM / cache 撤销 / GC-WL
+迁移的 L2P WAL 一律落 region owner 的 Journal，F10 擦除屏障覆盖全部 owner
+Journal。
 
 #### 3.1.11 设计取舍
 
-选择：请求拆分 + 完成组 + pending + 背压。主要替代：单命令同步或内部重试队列。
-差异：32 项固定表、8 轮 stall 预算、页打包 owners 位掩码。完整论证见架构文档 §9.8。
+选择：HIL 一次受理整条 host 请求，FTL 建一个完成组；组内按 **die-major page
+run** 下发子操作，FTL 用 pending + 背压收敛资源。主要替代：HIL 按 LUN 切子请求
+并聚合两级状态。差异：32 项固定表、8 轮 stall 预算、页打包 owners 位掩码；
+HIL 不再持有子请求计数。完整论证见架构文档 §9.8。
 
 ---
 
@@ -1513,7 +1547,7 @@ typedef struct
  只有改成异步 job 的功能站点才使用自己的功能 op ID。
 5. **服务函数不得自旋完成泵。** `ftl_sync_submit_wait` 入口有
  `ASSERT(ftl_op_is_in_dispatch == false)`；服务函数只能提交命令或改状态，推进留给
- 下一轮实例服务。
+ 下一轮后端服务。
 
 **命令 release 归属：**
 
@@ -1805,7 +1839,7 @@ flowchart TD
 ⚠ 取到页对后**任何**失败都必须 `alc_super_open_rewind_pair` 归还：命令从未提交 ⇒ 页从未被编程，
 归还是安全的；不归还则每次重试白烧 2 页，表现为**容量无声流失**。
 
-**空闲 flush**：`WBUF_TRIGGER_MAYBE_FLUSH_IDLE` 在实例服务的 wbuf 空闲 flush 步检查“是否还有写组
+**空闲 flush**：`WBUF_TRIGGER_MAYBE_FLUSH_IDLE` 在每 die 后端服务的 wbuf 空闲 flush 步检查“是否还有写组
 指向当前窗口”；没有就 flush，确保 host 收尾不会无限等待。
 
 ```mermaid
@@ -1906,14 +1940,18 @@ FTL 是单线程 superloop：没有 RTOS 任务，没有抢占。每转一圈它
 
 #### 3.4.3 职责与边界
 
-- **`ftl_service_pump`**（实例无关，每轮一次）：`fc_service` ≤ 4 次 + 完成表抽干。
-- **实例服务**（每实例一次）：实例步骤（按执行序）：
+- **`ftl_service_pump`**（设备级，每轮一次）：`fc_service` ≤ 4 次 + 完成表抽干。
+- **每 die 后端服务**（`ftl_service`，每轮每后端一次）：按执行序：
  **元数据候选池重算**（元数据 job）→ **写确认结算**（`ftl_confirm_service`）→
- **cache 序列确认**（`ftl_cache_write_confirm_step`）→ **host 补发**（`ftl_sched_run_host`）→
- **序列收尾**（`ftl_cache_seq_idle_check` / `ftl_cache_seq_close_step`）→
- **flush 备副本重试**（L2P flush 续跑）→ **wbuf 空闲 flush** →
- **唯一仲裁入口**（`ftl_sched_dispatch`：起点先跑后台策略步——选档 + token bucket +
- 按 `ftl_bg_job_e` 表序提交；随后按 host 残留 → 后台 job → L2P flush 执行）。
+ **cache 序列确认**（`ftl_cache_write_confirm_step`）→ **host 补发快路径**
+ （`ftl_sched_run_host`）→ **序列收尾**（`ftl_cache_seq_idle_check` /
+ `ftl_cache_seq_close_step`）→ **flush 备副本重试**（L2P flush 续跑）→
+ **wbuf 空闲 flush**。
+- **全局派发**（`ftl_service_dispatch_all`，每轮一次，生产主循环在逐 die service
+ 之后调用）：所有 die 的 READ → 所有 die 的 WRITE → 每 die 后台 job →
+ `ftl_cp_device_step`（全局 CP epoch）→ 设备级 L2P flush item 回收/派发。
+ ⚠ 全局派发模式下 `ftl_service` 内部**不再**调 `ftl_sched_dispatch`；UT / boot
+ 早期仍走 per-die 入口。
 - **`ftl_sched.c/h`**：同一模块承载调度器与后台策略——
  - **调度器**：work item 池 + `FTL_SCHED_PRIO_E` 仲裁 + L2P load/flush credit + host 组派发；
  - **后台策略步**：后台任务表（按 `ftl_bg_job_e` 下标）+ 档位配额表（按 `BG_LEVEL_NUM`）
@@ -1973,7 +2011,7 @@ host 挂起。逐项理由见下表“语义”列，不必逐个记。
 **不变量**：
 
 1. **pump 每轮只调一次**：NAND 引擎与完成表是全局单份，逐实例调用会重复消耗配额。
-2. **每个实例都要调实例服务**：漏一个，它的 Journal/CP/BBT/GC 永不推进。
+2. **每个 die 后端都要调 `ftl_service`**：漏一个，它的 Journal/CP/BBT/GC 永不推进。
 3. **must-run 不 gate、不占 credit**：它们是防死锁/防 host 挂起的动作。
 4. **确定性保护靠“档位掩码 + 固定 token 补充速率”**，不靠每轮 `elapsed` 计时（理由见 §3.4.1）。
 5. **时钟缺失退化**：`time_us` 缺失或恒 0 ⇒ 墙钟兜底失效（credit 仍生效，任务照常按
@@ -2026,28 +2064,31 @@ host 空闲时后台跑满。
 
 ```mermaid
 flowchart TB
- subgraph "ftl_service_pump 每轮一次"
+ subgraph "ftl_service_pump（每轮一次）"
   P1["fc_service x 最多 4 次"] --> P2["ftl_op_drain"]
  end
- subgraph "实例服务 ftl 每实例"
+ subgraph "每 die 后端 ftl_service"
   S1["ftl_confirm_service"] --> S2["ftl_sched_run_host"]
   S2 --> S3["序列收尾 / L2P flush 续跑 / wbuf idle flush"]
-  S3 --> S4{"ftl_sched_dispatch: bg_suspend"}
-  S4 -- "是" --> S5["跳过后台策略步"]
-  S4 -- "否" --> S6["ftl_sched_bg_level_select 选档"]
-  S6 --> S7["策略步：只提交 must-run / 预算任务"]
-  S7 --> S8["ftl_sched_dispatch 执行"]
-  S5 --> S8
-  S8 --> S9["host 残留 → bg 表序 → L2P flush"]
+  S3 --> S9["本 die 服务结束"]
+ end
+ subgraph "ftl_service_dispatch_all（主循环，每轮一次）"
+  D1["所有 die READ → 所有 die WRITE"] --> D2["每 die 后台 job（表序）"]
+  D2 --> D3["ftl_cp_device_step（全局 CP epoch）"]
+  D3 --> D4["设备级 L2P flush item 回收/派发"]
  end
  P2 --> S1
+ S9 --> D1
 ```
 
-**读图要点**：pump 每轮一次；每实例 service；后台策略步在 dispatch 起点。
+**读图要点**：pump 每轮一次；逐 die 后端 service；全局派发在主循环单独一步。
+per-die `ftl_sched_dispatch` 只保留给 boot 早期 / UT（全局派发模式下 `ftl_service`
+内部不再调它）。
 
 #### 3.4.7 流程（关键步骤）
 
-1. 主循环：`cli_service_poll` → `ftl_service_pump` → 逐实例实例服务。
+1. 主循环按生产 `ssd_runtime_pump` 的顺序：先全局泵（NAND + 完成表），再逐 die 后端
+   服务，最后全局派发（host 阶段 → CP 设备步 → L2P flush item）。
 2. 档位选择：`inflight = pend_slot_count + pend_group_count`；0 → IDLE；
  `pending > FTL_PENDING_MAX/2` 或 `queued != 0` → BUSY；否则 NORMAL。
 3. 先跑必跑任务：按表序跑所有 `must_run`，无条件、不计配额。
@@ -2076,30 +2117,33 @@ flowchart TB
 
 #### 3.4.10 流程（请求调度器：调度策略）
 
-**定位**：FTL 与 FC 之间的请求/资源仲裁层。HIL host 请求 → `ftl_sched`（每 die 一份）→
-`ftl_cmd_lease_claim` → FC。`ftl_sched` 的后台策略步只决定“本轮提交哪些后台 job”，同一调度器
+**定位**：FTL 与 FC 之间的请求/资源仲裁层。HIL host 请求 → 设备唯一的 `ftl_sched_s` →
+`ftl_cmd_lease_claim` → FC。调度器的后台策略步只决定“本轮提交哪些后台 job”，同一调度器
 决定执行顺序、准入与完成回收；FC 资源池（已定稿的 BG/CRIT 两类）负责跨 die 的共享资源上限。
 
-**对象与状态**：
+**对象与状态**（设备一份）：
 
 - `ftl_work_item_s`：`region` / `group` / `job` / `bg_job` / `prefetch` / `dep_mask` /
- `class_id` / `state` / `magic`；静态池 `FTL_SCHED_MAX_WORK = 128`，**前
- `FTL_BG_JOB_NUM`（10）个槽永久预留给后台 job**，不参与普通 item 分配。
+ `class_id` / `state` / `die` / `magic`；静态池 `FTL_SCHED_MAX_WORK = 256`，其中
+ **前 `FTL_DIE_MAX × FTL_BG_JOB_NUM` 个槽按 die 永久预留给后台 job**，不参与普通
+ item 分配（`sched_item_free` 从预留区之后取）。
 - `ftl_work_state_e`：`FREE / READY / WAIT_DEP / INFLIGHT`。FREE item 的 `class_id` 是
  上次使用的残留 —— **所有遍历必须先判 `state`**，否则会把已释放的 item 再释放一次。
 - `FTL_SCHED_PRIO_E`：唯一顺序表
  `HOST_READ → HOST_WRITE → BG_BASE + job（ftl_bg_job_e 表序）→ L2P_FLUSH`。
  `class_id` 只做账本/观测，**不表达优先级**。
-- 每 die 一份 `ftl_sched_s`（`ftl->sched`）与 workspace 行
- `调度工作项[FTL_DIE_MAX][128]`；共享 L2P cache 通过 `l2p_owner_s.sched` 把
- load/flush 登记到 **owner die** 的 scheduler。
+- L2P load / flush item 在登记时写入 **owner die**（`l2p_region_owner_die`）；
+  reap / dispatch 按 item 的 `die` 取后端。每个 die 的后台执行槽是
+ `items[die * FTL_BG_JOB_NUM + job]`。
 
 **调度策略**：
 
 1. **一轮顺序**：`ftl_sched_host_kick`（提交快路径，只推进本组）/
- `ftl_sched_run_host`（服务循环，读组先于写组批量派发）→ `ftl_sched_dispatch`
- （起点先跑后台策略步：选档 + token bucket + 提交 must-run/预算 job；随后按
- host 残留 → 后台 job 表序 → L2P flush 执行）。后台 job 使用预留 item，不再每轮分配/释放。
+ `ftl_sched_run_host`（服务循环，读组先于写组批量派发）。全局派发入口
+ `ftl_sched_dispatch_all` 的顺序是：所有 die 的 READ → 所有 die 的 WRITE →
+ 每 die 后台 job（表序）→ `ftl_cp_device_step` → 设备级 L2P flush item 回收/派发。
+ per-die 入口 `ftl_sched_dispatch` 仍供 boot 早期 / UT 使用，顺序相同但只覆盖
+ 本 die。后台 job 使用预留 item，不再每轮分配/释放。
 2. **host 写准入**：`ftl_sched_host_write_is_admitted` 在 CMT dirty ≥ 75% 或 free <
  `FREE_POOL_EMERGENCY` 时拒绝新 host 写；HIL 用 `USB_MSC_SLOT_WAIT_MUTEX` 暂缓并下轮重试，读不经过
  该判据。host item 上限 32，其中读组保留 4 个槽（写最多 28）。
@@ -2115,7 +2159,8 @@ flowchart TB
  `FTL_FC_CP_{CMD,DESC,BUFS}_HEADROOM = 2/8/8`，避免把 CP 的最后一个命令/页资源吃光。
 7. **统一完成口**：`ftl_op_drain` 在模块完成回调返回后调用
  `ftl_sched_note_completion`，回收 host/flush item 并唤醒等待 `FTL_WORK_DEP_MD_SLOT` 的 item；模块数据面仍先执行。
-8. **`bg_suspend`**：host 仍派发；后台 job 与 L2P flush 在 `ftl_sched_dispatch` 内跳过。
+8. **`bg_suspend`**：host 仍派发；后台策略的选档 / 提交 / 执行三步跳过，但设备级
+ CP epoch 步与已登记的 L2P flush item 仍派发。
 
 **不变量**：
 
@@ -2124,9 +2169,11 @@ flowchart TB
 - **单一释放漏斗**：所有普通 item 的 `state = FREE` 都经 `sched_item_release`，它同时维护 host / flush item 计数；
  所有普通 item 的 `state = FREE` 都经过它。
 - **启动期**：`sched.items == NULL` 是合法状态（boot 早于 `ftl_sched_init` 的完成钩子必须
- 静默返回）；之后 `sched_items_is_valid` 校验 workspace 必须是本 die 那一行。
-- **每 die 只推进自己的请求**：L2P flush 续跑只处理 owner die 的行；
- `inflight.flush_pending[]` 按 die 分开计数。
+ 静默返回）；之后 `sched_items_is_valid` 校验 items 必须指向设备唯一的静态池
+ （设备唯一的静态池）。
+- **请求按 owner 归属**：L2P load / flush item 携带登记时的 owner die，续跑 / reap /
+ dispatch 都按该 die 取后端；`inflight.flush_pending[]` 按 die 分开计数。host 阶段在
+ 全局派发时按 READ→WRITE 跨 die 统一排序。
 
 **验证状态**：调度器统计的 begin/reap/complete 闭合与上板结果见 `docs/guides/testing_guide.md`；已知残余是随机读下同 region 反复驱逐/重载的延迟抖动（无错误）。
 
@@ -2173,12 +2220,14 @@ Cache 带来三个新问题，模块必须正面回答：
 #### 3.5.2 职责与边界
 
 - **做**：64 行 cache、CLOCK 替换、三态读/写、异步载入/写回、全局 region 脏位图、
- thrashing 检测、owner 解析（共享 cache 跨 LUN）、**顺序读触发的下一 region 预取**
- （best-effort，不制造写回）。
+ thrashing 检测、owner 解析（**每 die 一份 owner cache**）、**顺序读触发的下一 region
+ 预取**（best-effort，不制造写回）。
 - **不做**：不决定 region 页落在哪个物理位置（§3.6）；不写 Journal（§3.7）；
  不决定 Checkpoint 时机（§3.8）。
-- **共享模型**：一个 `(ch, ce)` 一份 cache，同 `(ch,ce)` 下的多个 LUN 共用；
- 每行用**全局 region** 作键，load/flush 时通过 owner 解析解析到 `l2p_owner_s`。
+- **owner 模型**：owner cache 数组，每个 die 一份；region 用**全局**
+  region 编号作键，任何访问都先经 `l2p_region_owner_die` 解析到 owner 的
+  `l2p_owner_s {die, metadata_dir, alloc, topo, journal, sched}`。同一 region 的
+  load / flush 只在 owner cache 中进行，不存在跨副本分叉。
 - **后台入口**：L2P 推进只处理本 owner 的 DIRTY 行；
  档位→`max_kick` 的 `static const` 表在模块内，`thrashing` 降级也在模块内判定。
  同步逃生口 `*_sync` 自己用 drain deadline，不经过本入口。
@@ -2213,10 +2262,10 @@ Cache 带来三个新问题，模块必须正面回答：
 | `clock_hand` | CLOCK 指针 |
 | `stats.hit_count` / `stats.miss_count` | 开机累计（观测） |
 | `thrash.window_access` / `thrash.window_miss` / `thrash.miss_pct` / `thrash.thrashing` | 窗口 miss 率 + 滞回 |
-| `region_dirty_bitmap[]` | **全局** region 脏位；Checkpoint 按 owner 过滤快照 |
+| `region_dirty_bitmap[]` | 本 owner cache 负责的 region 脏位（region 编号全局） |
 | `inflight.load` / `inflight.flush` / `inflight.flush_pending[die]` | 在飞计数；`flush` 是写回背压闸门，`flush_pending` 按 owner die 计备副本待提交数 |
-| `ch` / `ce` | 本 cache 服务范围（跨 LUN 共享） |
-| owner 解析 / `owner_ctx` | 全局 region → `l2p_owner_s`（die / metadata_dir / alloc / topo） |
+| `ch` / `ce` | 本 cache 所属 die 的物理坐标（每个 die 一份） |
+| owner 解析 / `owner_ctx` | 全局 region → `l2p_owner_s`（die / metadata_dir / alloc / topo / journal / sched） |
 
 **状态机**：
 
@@ -2486,7 +2535,7 @@ L2P 表按 region 分片，每个 region 是一页（2 KiB）。如果所有 reg
 派生量：`records_per_block = PAGES_PER_BLOCK / pages_per_record`（floor）；
 `total_records = block_count × records_per_block`。
 
-**`md_dir_cache_s`（每实例，CPU-only workspace）**
+**`md_dir_cache_s`（每 die 后端，CPU-only workspace）**
 
 | 字段 | 大小 | 含义 |
 |---|---:|---|
@@ -2527,7 +2576,7 @@ L2P 表按 region 分片，每个 region 是一页（2 KiB）。如果所有 reg
 
 **不变量**
 
-1. **`entries` 容量 = 每实例 region 数**：每个 region 都必须能登记自己的位置；
+1. **`entries` 容量 = 每 die 后端 region 数**：每个 region 都必须能登记自己的位置；
  容量不足会让“满则丢弃”丢掉已落到日志块的 region，重启后回落到“未映射” = 更新永久丢失。
 2. **`l2p_live[g]` = 最新位置在 g 上的 region 数**。归零才可擦；各 plane 的当前写块除外。
 3. **`md_slot_pair_append` 只取槽、不登记**；`md_commit_region` 只登记。两者分离是崩溃安全前提。
@@ -2817,7 +2866,7 @@ md_dir_ckpt_commit(dir, &w)
 | `l2p_owner_bitmap_snapshot` | Checkpoint 起点取本 die 的局部脏位图；Directory 不参与 |
 | `md_is_busy` | CP 的 `cp_regions_flush` 用它区分“压缩在推进”与“真卡死”，不误计 stall |
 | CP 的目录检查点阶段 | `md_dir_ckpt_prepare` / `md_dir_ckpt_page_build` / `md_dir_ckpt_commit`，与压缩 job 共用同一套三段式 |
-| 共享 cache 的 owner | owner 解析返回 `l2p_owner_s {die, metadata_dir, alloc, topo}`；不返回整个 `ftl_ctx_s` |
+| owner cache 的 owner | owner 解析返回 `l2p_owner_s {die, metadata_dir, alloc, topo, journal, sched}`；不返回整个 `ftl_ctx_s` |
 
 **元数据块判据的三条分支**（full metadata rebuild / 建池共用）：
 
@@ -2869,7 +2918,7 @@ CRC 覆盖 META+USER，且自身在 ECC 码字内，能消除“ECC 误纠后看
 | `METADATA_DIR_ENTRIES` | 2048 |
 | `md_entry_s` | 7 B |
 | `md_dir_ckpt_page_s` | 2048 B |
-| 介质版本 | 14（单 die）/ 0x80000000 + topology hash（多 die） |
+| 介质版本 | 16（单 die）/ 0x80000000 + topology hash（多 die） |
 | `FTL_SUBMIT_TIMEOUT_MS` | 10 |
 | 目录检查点触发 | `dirty` 置位（元数据 job 异步） |
 
@@ -3108,7 +3157,8 @@ Checkpoint 的作用是：
 | `region_count` | 4 B | 本 CP 覆盖的 region 数 |
 | `region_bitmap[64]` | 256 B | 本 die 的局部 2048-bit 位图 |
 | `journal_sequence` | 4 B | 截断/回放水位 |
-| `layout_version` | 4 B | 介质版本 |
+| `barrier_wal` | 4 B | **全局 CP barrier**（同一 epoch 所有 die 相同） |
+| `layout_version` | 4 B | 介质版本（v17 起含本字段） |
 | `block_word_count` | 4 B | 块元数据 word 数（0 = 无快照） |
 | `block_word_bytes` | 4 B | 每 word 字节数（2） |
 | `block_page_count` | 4 B | 块元数据页数（4） |
@@ -3116,7 +3166,8 @@ Checkpoint 的作用是：
 | `wear_entry_count` / `wear_entry_bytes` / `wear_page_count` | 4 + 4 + 4 B | 磨损快照几何（4096 / 8 / 16） |
 | `wear_page_crc[16]` | 64 B | 每页磨损快照的 CRC |
 | `record_pages` | 4 B | 1 + 4 + 16 |
-| `padding` | 1672 B | 补齐一页 |
+| `lifetime` | 84 B | 终身计数块（自描述 magic/version/crc32） |
+| `padding` | 1584 B | 补齐一页 |
 
 **一条 record = 21 页**：块元数据快照 4 页（16-bit/块 × 4096 = 8 KiB）+ 磨损快照 16 页
 （8 B/块 × 4096 = 32 KiB）+ Header 1 页。
@@ -3265,11 +3316,41 @@ stateDiagram-v2
 | `CP_TIME_INTERVAL_MS` | 10,000 |
 | `CP_T3_MIN_JOURNAL_DELTA` | 64 |
 | `FTL_SUBMIT_TIMEOUT_MS` | 10 |
+| `CP_EPOCH_TIMEOUT_MS` | 10,000（全局 epoch 存活上界） |
 
 #### 3.8.9 设计取舍
 
 选择：全量快照 + 日志截断 + 崩溃安全提交顺序。主要替代：只回放或只快照。
 差异：16-bit/块 + 8 B/块编码、21 页/record、T1/T2/T3 阈值。完整论证见架构文档 §9.7。
+
+#### 3.8.10 全局 CP epoch（设备级两阶段）
+
+单 die 的 Header 提交是本地动作；多 die 时若各 die 按各自最新 CP 恢复，掉电落在
+epoch 中途会出现「部分 die 采纳新 barrier、部分回退旧 barrier」的全局不一致。
+因此 CP 的提交与 journal 回收升为设备级两阶段：
+
+1. **epoch 开启**：任一 die 的 `cp_job_begin` 在 `cp_epoch_active == false` 时开启
+ epoch 并分配 `barrier_wal = ftl_cp_barrier_next`；其余 die 由 `ftl_cp_epoch_force`
+ 强制加入同一 epoch（`h->barrier_wal` 取 epoch 的 barrier）。
+2. **commit 门**：各 die 推进到 `CP_HDR_WRITE` 时不再直接写 Header，而是等
+ `cp_epoch_commit` 标志；`ftl_cp_device_step` 在所有 die 都到
+ `CP_HDR_WRITE` 后置位 commit，各 die 才继续写 Header。
+3. **truncate-all 门**：`CP_TRUNC_PREP` 等全部 die 的 Header durable
+ （`cp_epoch_hdr_mask` 覆盖所有 die）；任一 die 失败（`cp_epoch_abort`）则本 epoch
+ **全体跳过** journal 旧块回收，只复位水位标志——回滚到上一 barrier 时要靠本 epoch
+ 起点之后的条目重建 valid_count，缺任一条都会静默漏账。
+4. **epoch 存活上界**：`CP_EPOCH_TIMEOUT_MS`（10 s）内未完成 commit 则中止本 epoch，
+  abort 所有同 barrier 的 die，下一轮重新发起（避免单 die 卡死拖住全设备）。
+5. **boot 共识**：开机时全部 die 先 `ftl_boot_prepare_scan`，再由
+ `ftl_boot_barrier_consensus` 取「所有 die 都持有」的最新 barrier B（必要时经
+ `cp_pool_find_barrier_le` 逐级下探），高于 B 的 die 回滚到 B 的 CP 记录并重判恢复
+ 计划；然后才 `ftl_boot_prepare_load`。某 die 无 CP（刚格式化）时只有 barrier 0 可
+ 对齐，与其它 die 的 CP 世代混合 ⇒ 拒绝启动，交由格式化流程处理。
+
+`barrier_wal` 写在 CP Header 里，是 boot 共识与 WAL 回滚的唯一键；单 die 时共识退化
+为自身最新记录（行为与旧版一致）。实现见 `checkpoint.c` 的
+`ftl_cp_device_step` / `ftl_cp_epoch_force` 与 `power_failure_recovery.c` 的
+`pfr_boot_barrier_consensus`。
 
 ---
 
@@ -3313,7 +3394,7 @@ NAND 的写必须落在**已擦除**的页上，而擦除以块为单位。FTL �
 | `sb_id` | 2 B | 反向索引到 SB；`UINT16_MAX` = 无 |
 | `rr` | 3 B | `last_ecc` / `rising_count` / `health` |
 
-五张表（每实例；各自独立对象；落点由平台决定）：
+五张表（每 die 后端；各自独立对象；落点由平台决定）：
 
 | 数组 | 大小 | 作用 |
 |---|---:|---|
@@ -3466,7 +3547,7 @@ spare[0] 变成 FTL 自己的数据；此时重扫会把所有写过的块（含
 | 结构 | 字段 | 说明 |
 |---|---|---|
 | `bbt_header_s` | magic / sequence / total_blocks / bad_count / `bad_map[512]` | 540 B，一条 record = 1 页 |
-| `bbt_state_s`（在 `alc_s`） | sequence / write_idx / cursor_valid / dirty / format_in_progress / rebuild_required / dirty_gen / flush_due / handle | 每实例一份池游标 |
+| `bbt_state_s`（在 `alc_s`） | sequence / write_idx / cursor_valid / dirty / format_in_progress / rebuild_required / dirty_gen / flush_due / handle | 每 die 后端一份池游标 |
 | `bbt_handle_s` | phase / waiting / dirty_gen / 心跳 | 异步持久化；状态查询直读 `bbt_state_s` 的 `format_in_progress` / `rebuild_required` / `dirty_gen` / `flush_due` |
 
 不变量：
@@ -3745,7 +3826,7 @@ flowchart TD
 1. **顺序**：先写新页 → 改 L2P + Journal → 等 Journal 落盘（F10）→ 擦旧块。**空 victim 也不跳过 F10**：上一个 job 提交的映射可能还在 Journal 页缓冲里，擦完掉电会让回放指向已擦块。
 2. **分配不到目标页 ⇒ 中止且不擦 victim**。先擦后搬会丢掉尚未搬移的有效页。
 3. **擦除失败不退役**：擦不掉的块归 BBT；同时标 RETIRED 自相矛盾。
-4. **单飞行**：每实例同时一个 migrate handle；GC/WL/predict 由调度器顺序与各自触发门控协调。
+4. **单飞行**：每 die 后端同时一个 migrate handle；GC/WL/predict 由调度器顺序与各自触发门控协调。
 5. **有效性唯一真值是 META + L2P 反查**：没有常驻位图；`cw_bitmap` 是本次 job 的临时结果。
 6. **源块 gblock 不缓存**：快路径（valid_total==0）不经过 READ（仍走 FLUSH_JRN → ERASE）；缓存字段会是 0。
  真值始终是 `victim.plane_blocks[plane]`。
@@ -3912,7 +3993,7 @@ stateDiagram-v2
 | Journal 页写失败 | 置 `write_fail_pending`，中止 F10 | pending 阻止一切 victim 擦除，直到 CP 确认 L2P 落盘 |
 | 提交侧超过 `FTL_SUBMIT_TIMEOUT_MS` 无进展 | 中止（`timed_out`） | 数据无损；命令在飞由 NAND 超时保证完成 |
 | 擦除失败 | 未 BAD 则标坏一次；`erase_failed` | 数据由 BBT/GC 处理；不计入 `state.counters.reclaimed` |
-| 掉电 | 每实例在飞迁移 job 最多一个孤悬 COLD SB | 已入 Journal 的映射由回放恢复；未入账页成为垃圾，由 GC 回收；victim 未擦或已擦但 L2P/CP 已落盘 |
+| 掉电 | 每 die 后端在飞迁移 job 最多一个孤悬 COLD SB | 已入 Journal 的映射由回放恢复；未入账页成为垃圾，由 GC 回收；victim 未擦或已擦但 L2P/CP 已落盘 |
 
 #### 3.12.8 常量与阈值
 
@@ -4124,6 +4205,17 @@ flowchart TD
 
 **读图要点**：格式化先于恢复；快照失败由 rebuild 兜底。
 
+**设备级两阶段（多 die 共识）**：单 die 时上述流程等价于一次 `pfr_boot_recovery`。
+多 die 由 `main.c` 编排成三阶段：
+
+1. 全部 die `pfr_boot_prepare_scan`（只扫 CP / journal，不加载块表）；
+2. `pfr_boot_barrier_consensus` 取「所有 die 都持有」的最新 `barrier_wal`
+   （必要时经 `cp_pool_find_barrier_le` 逐级下探），把高于共识的 die 回滚到共识 CP
+   记录并重判恢复计划；
+3. 全部 die `pfr_boot_prepare_load`，再逐 die `pfr_boot_replay`。
+
+这样块表加载前 barrier 已一致，避免各 die 按不同 epoch 各自恢复（详见 §3.8.10）。
+
 #### 3.14.5 流程（恢复）
 
 1. **扫描**：`jrn_page_scan_latest` 只读环形池，取 `(block, page, page_seq, entry_count)`；
@@ -4209,7 +4301,7 @@ flowchart TD
 | --- | --- |
 | 判型口径 | `page_seq + entry_count` |
 | Journal 回放缓冲 | 栈上 `replay_pages[256]`（2 KiB） |
-| 介质版本 | 14（单 die）/ 0x80000000 + topology hash（多 die） |
+| 介质版本 | 16（单 die）/ 0x80000000 + topology hash（多 die） |
 
 #### 3.14.8 设计取舍
 
@@ -4404,12 +4496,12 @@ sequenceDiagram
  `info` 的 `cr=` / `cw=` / `sw=` / `pc=` / `jf=` / `d4=` 计数。
 - **不做**：FC 序列句柄 / tag；IRQ 驱动；多 LUN 交织（序列 per 实例）；器件 opcode 顺序；
  控制器槽管理（在 `usb_msc.c`）。
-- **调用者**：`ftl_host_group_drain` 在读 / 写子操作路径最前面各试一次；实例服务
+- **调用者**：`ftl_host_group_drain` 在读 / 写子操作路径最前面各试一次；每 die 后端服务
  **序列收尾**步每轮调 `ftl_cache_seq_close_step`。
 
 #### 3.16.3 结构与约束
 
-`ftl->cache_stream.seq`（per 实例）承载全部序列状态，`ftl->cache_stream.rd/wr` 承载检测器：
+`ftl->dev->cache_stream.seq` 承载设备级序列状态，`ftl->cache_stream.rd/wr` 承载检测器：
 
 | 字段 | 含义 |
 |---|---|
@@ -4473,7 +4565,7 @@ flowchart TD
 ```text
 ① 组收到读（g->next 处）→ ftl_cache_read_try
 ② 开序列条件：检测器判为顺序读 + 请求起点 pair 对齐 + ≥2 个 pair
-③ 预加载 lba 与 lba+511 所在 region（≤2 行）**+ 本实例的下一个 region**
+③ 预加载 lba 与 lba+511 所在 region（≤2 行）**+ 下一个全局 region**
  （`lba_next_region_base` + `l2p_region_prefetch`：best-effort，自带
  thrashing / 在飞 / FC 预算节流，不踢脏行、不挤 host load；序列期间 L2P
  加载被门控，所以只在 START 前做。序列上限 128 pair = 2 个 region，预取只有一段：
@@ -4531,7 +4623,7 @@ sequenceDiagram
  开序列续上）+ wbuf 空闲 + 无普通写确认在飞 + 上一段 cache 页全部确认 + Journal 序列开始成功
 ② Journal 序列开始(lba, need)：若顺序页还有空间且 lba == base + 已填条数 ⇒ **跨命令续用**，
  不刷页；否则刷出旧页并切新顺序页（元数据落盘的唯一时机）
-③ 预加载窗口 region **+ 本实例的下一个 region**（`lba_next_region_base` +
+③ 预加载窗口 region **+ 下一个全局 region**（`lba_next_region_base` +
  `l2p_region_prefetch` best-effort：跨 region 续接的配套；序列 ≤ JSEG 页容量
  63 pair < 64 pair/region，最多跨一个）；
  窗口大小 = min(remain, block 剩余, 4 页, ring 余量, **顺序页剩余**)
@@ -5186,13 +5278,13 @@ flowchart TD
 | BST 状态 | GC / 静态 WL：FREE；预测性退役：RETIRED |
 
 **失败分支**：分配不到目标页 / 提交侧超 `FTL_SUBMIT_TIMEOUT_MS` / 等外部模块超 `FTL_WAIT_TIMEOUT_MS` ⇒ 中止，不擦 victim；
-写失败 ⇒ 该 plane L2P 不动；擦除失败 ⇒ 标坏；掉电 ⇒ 每实例在飞迁移 job 最多一个孤悬 COLD SB；已入 Journal 的映射由回放恢复，未入账页由 GC 回收。
+写失败 ⇒ 该 plane L2P 不动；擦除失败 ⇒ 标坏；掉电 ⇒ 每 die 后端在飞迁移 job 最多一个孤悬 COLD SB；已入 Journal 的映射由回放恢复，未入账页由 GC 回收。
 
 <a id="s4-9" name="s4-9"></a>
 
 ### 4.9 后台调度一轮
 
-**触发**：每轮实例服务的**后台调度**步。
+**触发**：每轮后端服务/全局派发的**后台调度**步。
 
 ```mermaid
 flowchart TD
@@ -5243,9 +5335,10 @@ CP 可能推进一个 phase；RR 可能提交一条命令。真正的完成在�
 ```mermaid
 classDiagram
     class ftl_ctx_s {
+        dev
+        die
         topo
         cache
-        pending
         wbuf
         table_refs
         alloc
@@ -5255,7 +5348,16 @@ classDiagram
         mig_handle
         rr_handle
         sched
+        flush
+        trim
+    }
+    class ftl_dev_s {
+        pending
+        flags
+        stats
         cache_stream
+        l2p_flush_due
+        cp_barrier / cp_epoch_*
     }
     class l2p_cache_s
     class pend_ctx_s
@@ -5271,8 +5373,9 @@ classDiagram
     class instance_route_table
     class l2p_cache_line_s
 
-    ftl_ctx_s --> l2p_cache_s : cache（共享）
-    ftl_ctx_s *-- pend_ctx_s : pending
+    ftl_ctx_s --> ftl_dev_s : dev（设备唯一）
+    ftl_dev_s *-- pend_ctx_s : pending
+    ftl_ctx_s --> l2p_cache_s : cache（每 die 一份 owner）
     ftl_ctx_s --> wb_handle_s : wbuf
     ftl_ctx_s *-- alc_s : alloc
     ftl_ctx_s --> l2p_jrn_s : journal
@@ -5280,21 +5383,22 @@ classDiagram
     ftl_ctx_s --> cp_handle_s : cp_handle
     ftl_ctx_s --> mig_handle_s : mig_handle
     ftl_ctx_s *-- rr_handle_s : read_recovery
-    ftl_ctx_s *-- ftl_sched_s : sched
+    ftl_ctx_s --> ftl_sched_s : sched（设备一份）
     l2p_cache_s *-- l2p_cache_line_s : lines
     completion_table --> l2p_cache_line_s : ctx
-    instance_route_table --> ftl_ctx_s : die → 实例
+    instance_route_table --> ftl_ctx_s : die → 后端
 ```
 
-**读图要点**：设备级共享与每实例句柄分开；完成表 ctx 生命周期覆盖在飞命令。
+**读图要点**：设备级共享与每 die 后端句柄分开；完成表 ctx 生命周期覆盖在飞命令。
 
 **所有权**：
 
-- `ftl_ctx_s` 是**每实例描述符**：只持有共享账本引用、per-instance 模块句柄与热状态，不内嵌大表。
+- `ftl_ctx_s` 是**每 die 后端描述符**：持有设备级状态指针（`dev`）、owner cache、模块句柄与热状态，不内嵌大表。
+- 设备级共享状态只有一份（`ftl_dev_s`：pending / flags / stats / cache_stream / `l2p_flush_due` / CP barrier 与 epoch）；调度器也是设备一份（`ftl_sched_s` 实例），ctx 只持指针。
 - 每个模块**自持执行状态与 workspace**，由模块提供 workspace 引用；`main` 只做装配，不决定对象落点。对象落点由平台决定，不是 FTL 契约。
-- 共享 L2P cache 的生命周期覆盖全程；cache line 会进完成表，不能是栈对象。
+- 每 die owner cache 的生命周期覆盖全程；cache line 会进完成表，不能是栈对象。
 - 完成表的 `ctx` 可以是 `NULL`（host IO）、cache line、job、pending 槽；生命周期必须覆盖命令在飞期。
-- **模块执行状态 vs 共享数据面**：`ftl_ctx_s` 持有共享账本与 per-instance 模块句柄；模块只拥有执行状态（FSM / 单飞行 / 计时器 / 进度计数）。主流程通过 typed 模块入口推进，**不读/写** 模块内部的 phase / waiting / active；跨模块字段走 owner API 或只读实例字段。
+- **模块执行状态 vs 设备级数据面**：模块只拥有执行状态（FSM / 单飞行 / 计时器 / 进度计数）；设备账本与 owner 视图分别经 `ftl_dev_s` 与 owner API 访问。主流程通过 typed 模块入口推进，**不读/写** 模块内部的 phase / waiting / active；跨模块字段走 owner API 或只读后端字段。
 - 模块契约的公共状态类型（IDLE / RUNNING / WAITING / BLOCKED / FAILED）只描述“本轮调用之后的状态”，不是内部 phase 编号。
 
 <a id="s5-1-1" name="s5-1-1"></a>
@@ -5342,12 +5446,12 @@ classDiagram
 |---|---|---|---|---|
 | 块表（blocks/closed） | allocator | 冷、大表，选块/GC 时访问 | CPU-only | 全运行期；不清零段须显式初始化 |
 | free/op/spare 池 | allocator | 热，分配/归还路径 | CPU-only | 全运行期 |
-| L2P cache | L2P cache | 每 I/O | CPU-only | 全运行期；按 (ch,ce) 共享 |
+| L2P cache | L2P cache | 每 I/O | CPU-only | 全运行期；每 die 一份 owner cache |
 | wbuf | wbuf | 每写 I/O | CPU-only | 全运行期；被 pending 引用 |
 | journal | journal | 写确认/回放 | CPU-only | 全运行期 |
 | metadata directory | metadata | 读/写路径 | CPU-only | 全运行期 |
 | cp/migrate/rr | 各自模块 | 后台 | CPU-only | 全运行期 |
-| scheduler items | scheduler | 每 I/O | CPU-only | 全运行期；每 die 一份 |
+| scheduler items | scheduler | 每 I/O | CPU-only | 全运行期；设备一份池，前 `FTL_DIE_MAX × FTL_BG_JOB_NUM` 槽按 die 预留 |
 
 规则：
 
@@ -5409,7 +5513,7 @@ classDiagram
 
 <a id="s5-4" name="s5-4"></a>
 
-### 5.4 单实例 / 多实例与全局坐标
+### 5.4 单 FTL 与全局坐标
 
 | 概念 | 用途 |
 | --- | --- |
@@ -5417,18 +5521,18 @@ classDiagram
 | 全局 LBA | 数据通路唯一坐标 |
 | 全局 region | cache 行键、脏位图键 |
 | 局部 region | 映射页在 owner die 的落盘位置 |
-| owner | 归属到实例 |
-| 实例 | 独立 L2P / 池 / Journal / CP / MD |
-| 共享 cache | 同 target 下所有 LUN 共用 |
+| owner | L2P region 的 Journal / CP 归属 |
+| die 后端 | allocator / wbuf / Journal / CP / GC 执行上下文 |
+| owner cache | 每个 die 一份 L2P cache；region 的 load / flush 只经其 owner |
 
 不变量：
 
 1. **数据通路一律全局 LBA**；只有“映射页落盘位置”用局部 region，转换只有一个漏斗。
-2. **cache 行/脏位图用全局 region**；load/flush/commit 解析 owner 后，用 owner 的 metadata/allocator/topology 视图。
-3. **L2P cache 是设备级对象，每个 `(ch,ce)` 初始化一次**；不能放进逐实例初始化（第二个实例会清掉第一个实例的行）。
-4. **介质版本**：单 die = BASE；多 die = bit31 | die 数 + topology 哈希。拓扑变化 ⇒ 版本不符 ⇒ 首启格式化一次。
+2. **cache 行/脏位图用全局 region**；load/flush/commit 解析 owner 后，用 owner 的 metadata / Journal 视图；data die 由 PBA 携带。
+3. **L2P cache 按 die 各一份**（owner cache 数组），由设备级 `l2p_device_init` 在 boot 时逐 die 初始化一次；任何 region 访问都先解析 owner，只操作 owner 的那一份。
+4. **介质版本**：单 die = BASE；多 die = bit31 | topology 哈希。拓扑变化 ⇒ 版本不符 ⇒ 首启格式化一次。
 
-**多 LUN 设计边界**：支持稀疏拓扑；实例按紧凑 die 号索引，物理坐标由 die 表分解；共享 cache 不按 die 复制。跨 LUN superblock 条带、跨 LUN GC/WL 不在当前范围；未实机验证的部分见验证入口。
+**多 LUN 设计边界**：写策略按 page 条带选择首选 data die；data die 以 L2P PBA 为真值；每个 die 有独立的 owner cache 与执行后端。跨 LUN superblock 条带、跨 LUN GC/WL 不在当前范围；未实机验证的部分见验证入口。
 
 <a id="s5-5" name="s5-5"></a>
 
@@ -5458,7 +5562,7 @@ classDiagram
 | Migrate | 分配不到目标页 ⇒ 不擦 victim | 迁移中止 | 擦掉未搬的有效页 |
 | RR | 托管项不递减组 outstanding | `rr_handle` / `ftl_host_io_op_callback` | 组提前完成/丢通知 |
 | wbuf | owners 逐组记录，完成逐组递减 | wbuf 编程 / pending | 组完成计数错乱 |
-| Service | pump 每轮一次；每实例都 service | `ftl_service`（`main` 编排） | NAND 预算重复/实例饿死 |
+| Service | pump 每轮一次；每 die 后端都 service | `ftl_service`（`main` 编排） | NAND 预算重复/实例饿死 |
 
 ---
 
@@ -5482,12 +5586,13 @@ classDiagram
 | ADR-9 | 一个已擦除 Free Pool + 三级水位 + 独立 OP/Spare | 三个物理池；本仓按水位而非擦除状态分区 | 架构 §8 ADR-9 |
 | ADR-10 | 不实现 SLC Cache | TLC/QLC 才需要；本介质是 SLC | 架构 §8 ADR-10 |
 | ADR-11 | 出厂扫描 + 运行时标坏 + Spare | Block Remap Table；无两层映射 | 架构 §8 ADR-11 |
-| ADR-12 | 每 `(ch,ce)` 共享 L2P cache + 全局 LBA | 每实例独立 cache + 局部 LBA | 架构 §8 ADR-12 |
+| ADR-12 | 每 `(ch,ce)` 共享 L2P cache + 全局 LBA（ADR-18 已把 cache 改为每 die owner） | 每 die 后端独立 cache + 局部 LBA | 架构 §8 ADR-12 |
 | ADR-13 | 描述符 + 模块自持 workspace | 内嵌大数组 / 全部外置 | 架构 §8 ADR-13 |
 | ADR-14 | 资源不足返回 `FTL_AGAIN` / `FTL_ERROR` | 内部重试队列 / doorbell 流控 | 架构 §8 ADR-14 |
 | ADR-15 | Multi-Plane + 受限 Cache Program | 单命令 / 全流水；批次策略本仓自拟 | 架构 §8 ADR-15 |
 | ADR-16 | 工作量配额 + must-run | 每轮全跑 / 固定顺序 / 时间片 | 架构 §8 ADR-16 |
 | ADR-17 | FTL 构链，FC 执行 chain | 全局连续入队假设 / 逐条提交并 defer | 架构 §8 ADR-17 |
+| ADR-18 | 单 FTL 管理全部 LUN + per-LUN 后端 | per-die FTL 实例 / partition manager | 架构 §8 ADR-18（单 die 已上板验证；多 die 待硬件） |
 
 ---
 
@@ -5547,7 +5652,7 @@ classDiagram
 |---|---|---|
 | FTL 模块内部 API 仍演进 | host/boot 入口为 `ftl_interface.h`（API v1）；模块内部签名/枚举/访问器仍可能变 | `ftl_interface.h` 是 host/boot 契约；CLI 诊断仍是内部例外；用户后续可能换模块 API |
 | UT 测试源由用户维护 | 覆盖率以用户维护的测试集为准 | 不为 UT 回退生产代码；板端结果见 §7.1 的验证文档 |
-| 共享 cache 的跨 LUN 公平性未实测 | 某 LUN 可能占满 flush credit | 当前 `inflight.flush` 是共享 credit 池；后续按实测调 |
+| 每 die owner cache 的跨 LUN 公平性未实测 | 某 owner 可能占满 flush credit | 当前 `inflight.flush` 是每 cache 的 credit 池；后续按实测调 |
 
 <a id="s7-3" name="s7-3"></a>
 
@@ -5557,7 +5662,7 @@ classDiagram
 |---|---|---|
 | **单 die 上板回归** | 启动三分支、读写、flush、map、CP、断电重启、GC | 串口日志 + CLI 结果；覆盖 fresh/clean/PF |
 | **阶段 D 审计** | 文档/代码一致性、不变量与负例、未验证分支清单 | 每条不变量有“能失败的输入”；文档引用可解析 |
-| **多 LUN 实机** | 多 die/多 LUN 的并发、共享 cache、owner 过滤 | 有对应硬件后再做；当前只有双实例链接证明 |
+| **多 LUN 实机** | 多 die/多 LUN 的并发、每 die owner cache、owner 过滤 | 有对应硬件后再做；当前只有单 die 实机 + 双实例链接证明 |
 | **API 定稿** | 按新接口重构调用点与文档 | 用户发话后再动 |
 | **性能/容量优化** | CLOCK 升级、GC bitmap、CP 批量写、N=4 表瘦身 | 有实测瓶颈后再排优先级 |
 
@@ -5606,7 +5711,7 @@ classDiagram
 | `FTL_DIE_MAX` / `DIE_MAX` | `CH_NUM × CE_NUM × LUN_NUM` / 运行时扫描结果 | 静态上限 / 实际 die 数 |
 | `L2P_REGION_SHIFT` | 9（512 entry/region） | |
 | `FTL_LBA_PER_PAIR` | 8（2 plane × 4 CW） | |
-| PBA 位序 | CW(0) / PLANE(2) / PAGE(3) / BLOCK(9) / LUN / CE / CH | |
+| PBA 位序 | CW(0) / PLANE(2) / DIE(3) / PAGE(7) / BLOCK(13) | |
 | PAA 位序 | CW(0) / PAGE(2) / PLANE(8) / BLOCK(9) / LUN | |
 
 #### L2P cache
@@ -5619,7 +5724,7 @@ classDiagram
 | `L2P_THRASH_WINDOW` | 256 | 抖动检测窗口 |
 | `L2P_THRASH_ENTER_PCT` / `L2P_THRASH_EXIT_PCT` | 90 / 70 | 进入/退出门限 |
 | `L2P_ENTRIES_PER_REGION` | 512 | 每 region 条目数 |
-| L2P 表大小 | `FTL_CW_TOTAL × 4 B` = 4 MiB | 每实例全表派生量 |
+| L2P 表大小 | `FTL_CW_TOTAL × 4 B` = 4 MiB | 每 die 后端全表派生量 |
 
 #### Host / pending
 
@@ -5676,7 +5781,7 @@ classDiagram
 | `METADATA_DIR_ENTRIES` | 2048 | Directory 条目数 |
 | `md_entry_s` | 7 B | Directory 条目 |
 | `md_dir_ckpt_page_s` | 2048 B | 目录检查点页 |
-| `FTL_MEDIA_LAYOUT_VERSION` | 14（单 die）/ `0x80000000 + topology hash`（多 die） | 介质格式版本 |
+| `FTL_MEDIA_LAYOUT_VERSION` | 17（单 die）/ `0x80000000 \| topology hash`（多 die） | 介质格式版本（v17：CP barrier_wal） |
 | 目录检查点触发 | dirty 置位（元数据 job 异步） | |
 
 #### Allocator / BST
@@ -5796,12 +5901,12 @@ classDiagram
 | 术语 | 含义 |
 |---|---|
 | **LBA** | 主机逻辑地址；本项目 1 LBA = 1 CW = 512 B 用户数据 |
-| **PBA** | FTL 内部物理地址：`CH/CE/LUN + block/plane/page/CW`，L2P 的存储单位 |
+| **PBA** | FTL 内部物理地址：`cw|plane|die|page|block`，L2P 的存储单位 |
 | **PAA** | NAND 命令层物理地址（芯片内）；**位序与 PBA 不同**，只在 FTL↔FC 边界转换 |
-| **L2P** | LBA → PBA 映射表；全表 4 MiB，存 NAND，SRAM 只缓存少量 region |
+| **L2P** | LBA → PBA 映射表；全表按全局 region 索引，存 NAND，SRAM 只缓存少量 region |
 | **region** | L2P 分片：1 页 = 512 条 entry；`region_id = LBA / 512` |
-| **分片 / sharding** | 每个 `(ch,ce,lun)` 一个独立 FTL 实例；主机 LBA 空间按 region 分片到实例 |
-| **归属 / ownership** | 给定 LBA/region 或 `(ch,ce,lun)`，选出所属 FTL 实例 |
+| **die 后端** | 每个 `(ch,ce,lun)` 的执行上下文（allocator / wbuf / Journal / CP / GC） |
+| **归属 / ownership** | 给定 LBA/region 或 `(ch,ce,lun)`，选出数据 die 或 L2P region owner |
 | **IU** | 映射单元；本项目 IU = 1 CW（512 B） |
 | **PBA / PAA / META** | PBA = FTL 地址；PAA = 芯片地址；META = 页内每 CW 头 4 B 记录的本 CW 扇区 LBA |
 

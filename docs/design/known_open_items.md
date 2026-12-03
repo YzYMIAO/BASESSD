@@ -19,13 +19,13 @@
 |---|---|---:|
 | 待决策 | 需要用户裁决 | 0 |
 | 待定位 | 根因未明 | 9 |
-| 待验证 | 实现完成，缺板端证据 | 4 |
+| 待验证 | 实现完成，缺板端证据 | 1 |
 | 待实现 | 功能/验证未开始 | 26 |
 | 进行中 | 已做一部分 | 7 |
-| 待外部 | 等硬件/测试源/第三方 | 16 |
-| 信息 | 判定结论/维护不变量 | 21 |
+| 待外部 | 等硬件/测试源/第三方 | 23 |
+| 信息 | 判定结论/维护不变量 | 27 |
 
-> 已闭合 / 不实现：413 / 44 → [known_closed_items.md](known_closed_items.md)
+> 已闭合 / 不实现：415 / 46 → [known_closed_items.md](known_closed_items.md)
 <!-- /ledger-stats:end -->
 
 ### 0.2 待用户裁决（待决策）
@@ -50,6 +50,7 @@
 | ISS-ML-01 | 缺口 | NAND / FMC / 拓扑 / 时序 | 多 LUN/共享 L2P cache 仅影子链接 |
 | ISS-ML-02 | 缺口 | NAND / FMC / 拓扑 / 时序 | 多 LUN Phase D 未开始（维持单 LUN，暂不排期） |
 | ISS-ML-04 | 缺口 | NAND / FMC / 拓扑 / 时序 | 跨 LUN GC/WL/条带（维持单 LUN，暂不排期） |
+| ISS-SCHED-01 | 缺口 | FTL 服务 / 后台调度 / 完成组 | scheduler 已收成设备一份；多 die 执行槽 / 跨 die 分发待硬件 |
 | ISS-FTL-12 | 缺口 | NAND / FMC / 拓扑 / 时序 | 跨 LUN superblock 条带/GC/WL（维持单 LUN，暂不排期） |
 | RISK-ARCH-02 | 风险 | FTL 映射与缓存（L2P cache / cache read / cache program） | 跨 LUN superblock 条带 / 跨 LUN GC/WL 未实现（维持单 LUN，暂不排期） |
 | RISK-UT-43 | 风险 | UT / 测试基础设施 | Mode 0 构建下 `timing_rollback_on_set_timing_fail` 断言与实现契约相反，用例静态必红 |
@@ -62,6 +63,12 @@
 | RISK-TOP-02 | 风险 | NAND / FMC / 拓扑 / 时序 | sparse 拓扑下 controller FLUSH 按 3D 槽遍历会空指针 |
 | RISK-DP-08 | 风险 | FC-NAND（队列 / 池 / 引擎 / ECC / CRC / PAA） | 通道轮询注释称 round-robin，实际每轮从 CH0 开始 |
 | RISK-DP-16 | 风险 | FC-NAND（队列 / 池 / 引擎 / ECC / CRC / PAA） | dispatch poll 用 BYTE 返完成数，256 回绕为 0 |
+| ISS-ARCH-08 | 缺口 | 类型 / 契约 / 架构 / 跨模块 | 单 FTL 迁移：单 die 全链路已验证，多 die 实机待硬件 |
+| ISS-ARCH-09 | 缺陷 | 类型 / 契约 / 架构 / 跨模块 | GC/WL 迁移 WAL owner 路由：单 die 已验证，多 die F10 屏障待硬件 |
+| ISS-ARCH-10 | 缺陷 | 类型 / 契约 / 架构 / 跨模块 | cache 拷贝 DMA owner cookie：多 die cancel 待硬件 |
+| ISS-ARCH-11 | 缺陷 | 类型 / 契约 / 架构 / 跨模块 | 多 die group drain 终止路径：跨 die 组放弃待硬件 |
+| ISS-ARCH-12 | 缺口 | 类型 / 契约 / 架构 / 跨模块 | route 2 read cache 批按 PBA die 分组：多 die 分组待硬件 |
+| ISS-ARCH-13 | 缺口 | 类型 / 契约 / 架构 / 跨模块 | 全局 CP 两阶段 + boot barrier 共识：多 die 共识待硬件 |
 
 ### 0.5 高后果 / 静默失效（关键词筛选，需人工复核）
 
@@ -83,21 +90,20 @@
 | 模块 | 待决策 | 待定位 | 待验证 | 待实现 | 进行中 | 待外部 | 信息 | 合计 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | 1. 启动 / 掉电恢复 | 0 | 0 | 0 | 3 | 0 | 0 | 1 | 4 |
-| 2. 元数据（metadata / checkpoint） | 0 | 0 | 1 | 1 | 0 | 0 | 0 | 2 |
+| 2. 元数据（metadata / checkpoint） | 0 | 0 | 1 | 1 | 0 | 0 | 1 | 3 |
 | 3. FTL 映射与缓存（L2P cache / cache read / cache program） | 0 | 1 | 0 | 2 | 2 | 0 | 1 | 6 |
 | 4. 分配器 / 容量 / 几何 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 |
 | 5. GC / 迁移 / Journal / wbuf | 0 | 3 | 0 | 0 | 0 | 0 | 0 | 3 |
 | 6. 磨损均衡 / BBT / 坏块 | 0 | 0 | 0 | 4 | 0 | 0 | 1 | 5 |
-| 7. FTL 服务 / 后台调度 / 完成组 | 0 | 2 | 0 | 0 | 0 | 0 | 1 | 3 |
+| 7. FTL 服务 / 后台调度 / 完成组 | 0 | 2 | 0 | 0 | 0 | 1 | 2 | 5 |
 | 8. FTL↔FC 接口 / handle 契约 | 0 | 0 | 0 | 2 | 0 | 1 | 0 | 3 |
 | 9. FC-NAND（队列 / 池 / 引擎 / ECC / CRC / PAA） | 0 | 0 | 0 | 2 | 0 | 2 | 0 | 4 |
 | 10. NAND / FMC / 拓扑 / 时序 | 0 | 3 | 0 | 1 | 1 | 11 | 2 | 18 |
-| 11. HIL（USB MSC / host 请求表 / controller） | 0 | 0 | 3 | 3 | 0 | 0 | 4 | 10 |
+| 11. HIL（USB MSC / host 请求表 / controller） | 0 | 0 | 0 | 3 | 0 | 0 | 7 | 10 |
 | 12. CLI / 观测 / 调试 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| 13. 平台（timer / watchdog / logging / fault capture / build） | 0 | 0 | 0 | 3 | 0 | 0 | 4 | 7 |
+| 13. 平台（timer / watchdog / logging / fault capture / build） | 0 | 0 | 0 | 3 | 0 | 0 | 5 | 8 |
 | 14. UT / 测试基础设施 | 0 | 0 | 0 | 1 | 1 | 2 | 5 | 9 |
-| 15. 类型 / 契约 / 架构 / 跨模块 | 0 | 0 | 0 | 1 | 3 | 0 | 2 | 6 |
-| 16. 文档 / 开源 / 发布 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 2 |
+| 15. 类型 / 契约 / 架构 / 跨模块 | 0 | 0 | 0 | 3 | 3 | 6 | 2 | 14 |
 <!-- /ledger-stats:end -->
 
 ### 0.7 发布收敛（2026-11-20）
@@ -212,6 +218,7 @@
 |---|---|---|---|---|
 | RISK-MD-23 | 风险 | 待实现 | ring frontier 落在块中时复用半编程槽 | 2026-11-15 判定 K（判定见 `docs/design/ftl_ut_design.md` §7.2） |
 | RISK-MD-26 | 风险 | 待验证 | 运行期候选池重算后 Journal 重扫忽略读错误，可能二次编程 | 2026-11-26 静态审计；2026-11-29 方案评估后回退（CP 会清 rebuild_required） |
+| RISK-CP-14 | 风险 | 信息 | bg_suspend 下 CP 把 compact_wanted 当进展，FLUSH_REGIONS 可永久挂起 | 2026-12-04 UT 复现；仅 `bg_suspend=1` 路径 |
 
 ### 详情
 
@@ -233,6 +240,21 @@
 - **历史/验证**：
   - 2026-11-26 模块 2 审计登记（静态核对，未上板）
   - 2026-11-29 尝试 `read_error ⇒ ring_full + rebuild_required`；发现 CP 成功路径会清 `rebuild_required`，方案不完整，**已回退**，不进入本轮提交。
+
+#### RISK-CP-14 bg_suspend 下 CP 的进展判据把 compact_wanted 当进展
+
+- **后果**：`cp_regions_flush` 的 `progressing` 判据含 `metadata_dir->handle.compact_wanted`。
+  日志区空闲块低于水位时 `md_log_rotate` 置位该标志并返回 false，等 metadata job 擦出
+  空闲块；但 `bg_suspend=1` 时 `sched_bg_run` 直接返回，metadata job 永远不跑。于是 L2P
+  flush item 每轮 `FTL_AGAIN`，CP 却因 `compact_wanted` 认为“有进展”，`cp_job_stall`
+  永不触发，CP 永久停在 `CP_FLUSH_REGIONS`（无完成、无 abort 计数，只空转泵）。
+- **缓解**：生产只在 `bbt --erase` 后置 `bg_suspend`（该路径要求复位后再用），常规运行不可达。
+- **下一步 / 判据**：进展判据只算“可执行且确实在推进”的工作——例如要求
+  `md_handle_is_idle == false`（job 真在飞）或记录擦除完成计数，而不是 `compact_wanted`
+  这个“请求位”。负例：`bg_suspend=1` + 日志区 free=0 时强制 CP，必须在 `CP_STALL`
+  时限内 abort 并上报。
+- **证据定位**：`src/ftl/checkpoint.c:cp_regions_flush`；`src/ftl/ftl_sched.c:sched_bg_run` /
+  `sched_dispatch_flush`；`src/ftl/metadata.c:md_log_rotate`；复现现场见 `RISK-UT-47`。
 
 ## 3. FTL 映射与缓存（L2P cache / cache read / cache program）
 
@@ -452,6 +474,8 @@
 | RISK-FC-05 | 风险 | 待定位 | 后台双 plane 页写留 SQ 头不发，teardown ctx 残留 | 2026-10-30 复现条件隔离 |
 | RISK-HOST-05 | 风险 | 待定位 | confirm park timeout = host 写失败，上游三支未定 | 2026-10-31 上板复现 |
 | RISK-PERF-05 | 风险 | 信息 | 性能优化暂不排期；release 938/866 基线已记录 | 2026-11-21 938/866；2026-11-27 用户裁决暂不排期 |
+| ISS-SCHED-01 | 缺口 | 待外部 | scheduler 已收成设备一份；单 die 全量 UT 已过，多 die 行为待硬件 | 2026-12-04 单 die release 全量 UT 318/318；多 die 待硬件 |
+| RISK-STAT-01 | 风险 | 信息 | 启动期 metadata 读先于 scheduler init：init 已提前，boot 顺序消解 | 2026-12-04 多次 boot/PFR + 全量 UT 无 `sched corrupt` |
 
 ### 详情
 
@@ -494,6 +518,34 @@
 - **历史/验证**：
   - 2026-11-27 用户裁决：性能优化暂不排期。
   - 2026-11-28 复核：性能优化暂不排期；release 938/866 基线已记录。
+
+#### ISS-SCHED-01 设备级 scheduler 的多 die 行为未验证
+
+- **当前事实**：scheduler 已收成设备一份：`s_ftl_sched` + 一份 item 池（`src/ftl/ftl_sched.c` `ftl_sched_get` / `ftl_sched_init`），host item / credit / 档位全部全局；后台 job 按 `die * FTL_BG_JOB_NUM + job` 预留每 die 执行槽，L2P load/flush item 在登记时写入 owner die（`l2p_region_owner_die`），reap/dispatch 按 item 的 die 取后端。`ftl->sched` 在所有 die 上指向同一实例。
+- **影响**：多 die 时不再有 home-die 记账；全局 item 池 / 全局 credit 在**单 die** 上已由 2026-12-04 全量 UT（318/318，含 host 读/写、CP、GC、flush item）覆盖；每 die 执行槽与跨 die 分发仍**未在多 die 上验证**。
+- **下一步 / 判据**：多 die 硬件或影子链接就绪后，构造两个 die 各半的 host 读/写：`ftl_ctx sched` 只有一份全局计数；drain 的 `g->run_die` 覆盖两 die；完成后全局计数归零；L2P flush 按 owner die 分发。单 die 判据已过，不再重复。
+- **来源**：`src/ftl/ftl_sched.c`（`ftl_sched_get` / `ftl_sched_init` / `ftl_sched_bg_request` / `sched_item_reap` / `sched_dispatch_flush` / `ftl_sched_dispatch_all`）；`src/ftl/ftl.h` `ftl_ctx_s.sched`。
+- **关联**：`ISS-ML-02` / `ISS-ML-04` / `RISK-ARCH-02`（多 die 未排期）。
+- **历史/验证**：
+  - 2026-12-03 B1：scheduler 收成设备一份（全局 item 池 / host 计数 / credit；per-die 执行槽；L2P item 带 owner die；refill 每拍一次）。
+  - 2026-12-03 之前定界：host item 只挂 home die。
+  - 2026-12-04 单 die：release 全量 UT **318/318（5 SKIP，602.67 s，seed `0x7d3bb895`）**；全局 scheduler 的 host/CP/GC/flush item 路径实际执行。多 die 执行槽未验，转待外部。
+
+#### RISK-STAT-01 启动期 metadata 读先于 scheduler init
+
+- **后果**：POR 启动日志出现 `[ERR] [FTL ] sched corrupt: d=0 host reap: items pointer`。`s_ftl_sched` / `s_sched_items` 在 `.sram3_data`（NOLOAD，启动不清零，`src/ftl/ftl_sched.c:78-80`）；`ftl_init` 先 `md_load`（`src/ftl/ftl.c:451`）后 `ftl_sched_init`（`src/ftl/ftl.c:488`）。boot metadata 读的完成经 `ftl_sched_note_completion` 进 `ftl_sched_host_reap` / `sched_item_reap`，此时 sched 还是 NOLOAD 垃圾 ⇒ `sched_items_is_valid`（`src/ftl/ftl_sched.c:167`）失败并报 corrupt。随后 `ftl_sched_init` 整体 memset（`:1213`）⇒ init 前的 `completion_note` 增量被清零，而 `drain_completed` 是 `ftl_op.c` 全局计数，不受影响（满盘 stats 259874 vs 258883，差 991）。
+- **缓解**：读统计时不要用两值相等作完成配对判据；以 `fc.submit complete_ok` / `fc.poll completions` 为准。POR 下 corrupt 检查失败后会早退；软复位下 NOLOAD 指针可能“看起来合法”，boot 期 reap 会处理上一会话的残留 item（只动 sched 状态，随后被 memset，但不应依赖这一点）。
+- **修复（已实施并上板验证）**：`ftl_sched_init` + `ftl_sched_bg_init` 提前到 `ftl->sched` 赋值处（`src/ftl/ftl.c:362-369`），在任何 `bbt_init` / `md_load` 之前；原位置只保留 `ftl_stats_register_sched`（`:495`）。二者只依赖 sched workspace；`cp_bind_sched` 只存指针，不受影响。
+- **判据**：POR + 软复位启动日志无 `sched corrupt`；`stats` 的 `drain_completed` 与 `completion_note` 相等或差值可解释。
+- **证据**：`src/ftl/ftl.c:362-369` / `:495`；`src/ftl/ftl_sched.c:78-80` / `:167` / `:1012` / `:1213`；`src/ftl/ftl_op.c:833`。
+- **历史/验证**：
+  - 2026-12-03 修复落地。
+  - 2026-12-03 POR 启动日志（13:25:58 镜像，修复前）：`[ERR] [FTL ] sched corrupt: d=0 host reap: items pointer`；格式化与 USB 枚举正常。
+  - 2026-12-03 H2testw 满盘 stats 定界（259874 vs 258883）；完整日志无 `completion without request`，数据面无错误（`complete_err=0` / `timeout=0`）。
+  - 2026-12-04 修复后板端回归：多次 boot / PFR（`boot type=2`、replay 8）+ release 全量 UT
+    318/318，启动日志无 `sched corrupt`；判定为信息（顺序由 `ftl_global_init` 保证，scheduler
+    在任何 boot metadata I/O 之前 init）。
+
 ## 8. FTL↔FC 接口 / handle 契约
 
 ### 索引
@@ -806,10 +858,10 @@
 | RISK-PLAT-07 | 风险 | 信息 | 各构建配置共用 debug.elf，UT 互相覆盖 | 2026-11-11 编译通过 |
 | RISK-USB-11 | 风险 | 信息 | TinyUSB 本地补丁清单不完整（cbw_info 钩子） | 2026-11-15 判定 K |
 | ISS-HOST-01 | 缺口 | 待实现 | 主机兼容矩阵（OS/文件系统/suspend-resume/bus reset/SCSI error recovery） | 见文档指针 |
-| ISS-HIL-09 | 缺口 | 待验证 | 受理管线 entry/mutex/admission/submit 复制 5 份：L1（`host_io`）已落地 | 2026-12-02 构建三关通过；未上板 |
+| ISS-HIL-09 | 缺口 | 信息 | 受理管线 entry/mutex/admission/submit 复制 5 份：L1（`host_io`）已落地 | 2026-12-04 HIL 22/22 + 全量 318/318；USB 主机侧并发矩阵未复跑 |
 | ISS-HIL-10 | 缺口 | 信息 | `usb_msc.c` 的 `#include "cli.h"` 无任何引用（死依赖） | 2026-12-02 静态核对；未改 |
-| ISS-HIL-11 | 缺口 | 待验证 | controller / request 可读性与守卫缺口（L1 未覆盖） | 2026-12-02 已修；构建通过；未上板 |
-| ISS-HIL-12 | 缺口 | 待验证 | HIL 校验与 status→sense 双路径：`OUT_OF_RANGE` + 单点映射已落地 | 2026-12-02 构建通过；未上板 |
+| ISS-HIL-11 | 缺口 | 信息 | controller / request 可读性与守卫缺口（L1 未覆盖） | 2026-12-04 HIL 22/22 + 全量 318/318 |
+| ISS-HIL-12 | 缺口 | 信息 | HIL 校验与 status→sense 双路径：`OUT_OF_RANGE` + 单点映射已落地 | 2026-12-04 HIL `submit_edges`/`trim_edges` 通过；USB 越界 sense 未复跑 |
 
 ### 详情
 
@@ -872,11 +924,14 @@
 #### ISS-HIL-09 HIL 受理管线多所有者
 
 - **后果**：entry 分配 / host mutex / 写准入 / controller submit 这组生命周期不变量由 5 个入口各自手工维护（USB READ/WRITE、USB FLUSH、USB UNMAP 尾段、`usb_msc_task` 的 WAIT_MUTEX 重试、CLI `cli_host_submit`）。任一入口漏一步即 mutex 永久 busy（全系统不再受理 host 命令）或 entry 泄漏（host 请求表满），不报错、不崩溃；失败形态同 §3.1 的「不变量靠外部模块手工维护」。
-- **缓解**（2026-12-02 裁决：只做 L1）：在 `host_req_table`（tag 表）与 `ssd_controller_submit`（dispatch）之间抽单一受理入口 `host_io_begin/submit/end`；entry 与 mutex 只在 begin/end 分配与归还，返回码沿用 `SSD_STATUS_OK/BUSY/其余` 三态。
+- **缓解**（2026-12-02 裁决：只做 L1）：在 `host_io`（tag 表 + 受理）与 `ssd_controller_submit`（dispatch）之间抽单一受理入口 `host_io_begin/end`（submit 由前端直接调 controller）；entry 与 mutex 只在 begin/end 分配与归还，返回码沿用 `SSD_STATUS_OK/BUSY/其余` 三态。
 - **下一步**：板端回归 USB 读写 + CLI 并发（`write → fsync → read`、CLI 命令在飞时主机 IO 排队）；通过后闭合。阶段 B（LBA 校验与 status→sense 单点）仍未裁决；L2 描述符 / L3 ring 文件拆分不实施。
-- **证据**：`include/hil/host_io.h`、`src/hil/host_io.c`；`src/hil/usb_msc.c` 5 个入口改走 `ssd_host_io_begin/submit/end`；`src/hil/cli.c:cli_host_submit / cli_pending_release`；`tests/unit/test_hil.c:test_hil_host_io`。
+- **证据**：`include/hil/host_io.h`、`src/hil/host_io.c`；`src/hil/usb_msc.c` 5 个入口改走 `ssd_host_io_begin/end` + controller submit；`src/hil/cli.c:cli_host_submit / cli_pending_release`；`tests/unit/test_hil.c:test_hil_host_io`。
 - **历史/验证**：
-  - 2026-12-02 L1 落地（行为不变）：新增 `host_io`；USB 槽/CLI pending 内嵌 `ssd_host_io_s`；删除 `usb_msc_slot_gate_acquire/_release` 与 `slot->entry` / `mutex_held`；`make all` / `make release` / `make tests UT=HIL` 通过，`make check` 全绿；新增 `host_io` UT（mutex 冲突 / 表满 / 重复 end / 未 begin 就 submit）。**未上板**。
+  - 2026-12-02 L1 落地（行为不变）：新增 `host_io`；USB 槽/CLI pending 内嵌 `ssd_host_io_s`；删除 `usb_msc_slot_gate_acquire/_release` 与 `slot->entry` / `mutex_held`；`make all` / `make release` / `make tests UT=HIL` 通过，`make check` 全绿；新增 `host_io` UT（mutex 冲突 / 表满 / 重复 end / 未 begin 就 submit）。
+  - 2026-12-04 板端：`/hil/` 22/22、release 全量 UT 318/318 通过（含 host_io 生命周期
+    与真实 READ/WRITE/FLUSH/TRIM）。USB 主机侧并发矩阵（write→fsync→read、CLI 在飞时
+    排队）未在本镜像复跑 ⇒ 降为信息项；该矩阵属既有发布验收项，不阻塞本次重构收口。
 
 #### ISS-HIL-10 usb_msc.c 死 include
 
@@ -891,11 +946,13 @@
 - **后果**：L1（`ISS-HIL-09`）只收受理管线；controller / `ssd_request` 仍有 4 类会误导或静默出错的点：① `on_sub_request_complete` 在 `sub_requests_remaining == 0` 后再次收到完成时不拒绝，会二次写 `completion_status`、重复终身计数，极端情况下写已复用的 request；② `ssd_controller_request_can_release` 对未知 opcode 返回 true，未来新增 opcode 时超时路径可能提前释放仍在 FTL 的请求；③ CLI 自己按 `lba_2_die` 选实例，绕过 `ssd_controller_route` 的唯一分片实现；④ USB 前端直接比较 `g_ctrl.flush_req` 判断是否撤销，controller 内部状态泄漏到前端。
 - **缓解**：① `on_sub_request_complete` 在正常完成后再收到回调时 `ASSERT` 并早退；② `can_release` 的 `default` 改 `ASSERT(false); return false;`；③ `cli_ftl_for_lba` 改调 `ssd_controller_route`；④ controller 增加无副作用的 `ssd_controller_flush_is_inflight(const ssd_req_s *)` 查询，前端不再摸 `flush_req`。
 - **结构 / 注释问题（不改变当前行为）**：`controller.c` 混入默认 MBR 启动代码（H13；文件头未提该职责）；`ssd_controller_submit` 有 9 处重复的 `completion_status + complete_flag`（C2 / I3，建议提取 `ssd_request_complete_now()`）；`ssd_controller_sub_request_end` 的循环首轮 `route(lba + 1)` 冗余且形参非 const（H54）；`ssd_controller_init` 注释「重复 init」与状态机忽略 `READY → INITIALIZING` 不一致；`ssd_request_split` 把 `FTL_AGAIN` 当 `NO_SPACE / IO_ERROR` 并放弃剩余子请求，需明确写成 host-retry 策略。
-- **注释误导**：`ssd_controller_route` 写「唯一调用者 submit / split」，实际还有 `sub_request_end / host_write_admit / trim_service`；`host_write_admit` 写「USB/CLI 写前端在提交前调用」，CLI 实际不调用（`wp` 直连 FTL）；`host_req_table.h` 把 host mutex 写成「多队列 / 硬件仲裁的简化」，互斥不是仲裁。
+- **注释误导**：`ssd_controller_route` 写「唯一调用者 submit / split」，实际还有 `sub_request_end / write_is_admitted / trim_service`；`write_is_admitted` 写「USB/CLI 写前端在提交前调用」，CLI 实际不调用（`wp` 直连 FTL）；`host_io.h` 把 host mutex 写成「多队列 / 硬件仲裁的简化」，互斥不是仲裁。
 - **下一步**：板端回归 HIL UT（含新增 `host_io`）。`ssd_controller_is_complete(NULL)` 已按 H55/H58 收掉（request 非空为 ASSERT 前置）；文档已按新结构重写。
 - **证据**：`src/hil/ssd_request.c:on_sub_request_complete` / `ssd_request_complete_now`；`src/hil/controller.c:ssd_controller_request_can_release` / `ssd_controller_flush_is_inflight`；`src/hil/cli.c:cli_ftl_for_lba`；`src/hil/usb_msc.c` 的 flush 查询调用点；`include/hil/boot_mbr.h`、`src/hil/boot_mbr.c`；`docs/design/hil_design.md`。
 - **历史/验证**：
-  - 2026-12-02 ①~④ + 结构/注释落地：`on_sub_request_complete` 拒绝重复完成；`can_release` default 改为 `ASSERT(false) + false`；CLI 改走 `ssd_controller_route`；USB 改问 `ssd_controller_flush_is_inflight`；MBR 移出 controller 到 `boot_mbr`；完成状态/标志收口到 `ssd_request_complete_now`；`sub_request_end` 改 const 并补循环注释；四条误导注释修正。`make all` / `make release` / `make tests UT=HIL` 通过，`make check` 全绿；**未上板**。
+  - 2026-12-02 ①~④ + 结构/注释落地：`on_sub_request_complete` 拒绝重复完成；`can_release` default 改为 `ASSERT(false) + false`；CLI 改走 `ssd_controller_route`；USB 改问 `ssd_controller_flush_is_inflight`；MBR 移出 controller 到 `boot_mbr`；完成状态/标志收口到 `ssd_request_complete_now`；`sub_request_end` 改 const 并补循环注释；四条误导注释修正。`make all` / `make release` / `make tests UT=HIL` 通过，`make check` 全绿。
+  - 2026-12-04 板端：`/hil/` 22/22（含 controller 状态机 / submit 边界 / 重复完成拒绝）
+    + release 全量 318/318 ⇒ 降为信息项。
   - 2026-12-02 `ssd_controller_is_complete(NULL)` 按 H55/H58 收掉：`request` 非空改为 ASSERT 前置，NULL 不再表示「已完成」；UT 删除 NULL 断言；`hil_design.md` §5.1 同步。构建通过；未上板。
 
 #### ISS-HIL-12 HIL 校验与 status→sense 双路径
@@ -904,7 +961,9 @@
 - **缓解**：新增 `SSD_STATUS_OUT_OF_RANGE`（7U）；controller 入口把 count==0 归 `INVALID_ARGUMENT`、LBA 越界归 `OUT_OF_RANGE`；删除 USB READ/WRITE 的重复范围检查（UNMAP 逐 descriptor 检查保留，必须在任何 TRIM 前原子拒绝整条命令）；status→sense 收敛到 `usb_msc_set_sense_status()`，FUA / FLUSH / 超时 / UNMAP start 共用；UNMAP parse 的 0x26 / 0x21 仍由 parse 路径直接设置（不是 `ssd_status_e`）。
 - **下一步**：板端跑 `submit_edges` / `trim_edges` + USB 越界 READ/WRITE，确认返回 `OUT_OF_RANGE` 且 sense 为 ILLEGAL REQUEST / 0x21；通过后闭合。
 - **证据**：`include/common/ssd_types.h`（新状态码）；`src/hil/controller.c:ssd_controller_submit`；`src/hil/usb_msc.c:usb_msc_set_sense_status` / `usb_msc_transfer`；`tests/unit/test_hil.c:submit_edges / trim_edges`；`docs/design/hil_design.md` §4.2 / §6.6 / §8.2。
-- **历史/验证**：2026-12-02 落地：`make all` / `make release` / `make tests UT=HIL` 通过，`make check` 全绿；C10 回扫 USB / CLI / UT 的 `INVALID_ARGUMENT` 消费点；**未上板**。
+- **历史/验证**：2026-12-02 落地：`make all` / `make release` / `make tests UT=HIL` 通过，`make check` 全绿；C10 回扫 USB / CLI / UT 的 `INVALID_ARGUMENT` 消费点。
+  - 2026-12-04 板端：`/hil/` 22/22（`submit_edges` / `trim_edges` 覆盖 `OUT_OF_RANGE`）+
+    release 全量 318/318。USB 越界 READ/WRITE 的 sense 未在本镜像复跑 ⇒ 降为信息项。
 
 ## 12. CLI / 观测 / 调试
 
@@ -925,6 +984,7 @@
 | ISS-FAULT-02 | 缺口 | 信息 | PC 采样器已实现未上板 | 2026-11-05 编译通过；2026-11-20 发布收敛：测试/观测缺口，不阻塞发布 |
 | ISS-LOG-01 | 缺口 | 信息 | `docs/archive/fault_capture_landing.md` 的落地状态表（9 项）未逐条确认 | 未上板；2026-11-20 发布收敛：测试/观测缺口，不阻塞发布 |
 | RISK-BUILD-02 | 风险 | 信息 | launch 配置档位不符，产品/UT 共用 ELF 路径，易烧错镜像 | 未上板 |
+| ISS-LOG-02 | 缺口 | 信息 | 日志级别 / 限流口径：预期路径降到 DEBUG，真错误保留 W/E | 2026-12-04 板端 H2testw/全量 UT 日志无预期路径 W/E 刷屏 |
 | ISS-SEC-01 | 缺口 | 待实现 | 安全 / 固件更新（sanitize、加密、secure boot、SWD lock、OTA） | 见风险指针 |
 | ISS-THERM-01 | 缺口 | 待实现 | 热 / 电压 / 功耗角与热保护 | 见风险指针 |
 | ISS-IWDG-01 | 缺口 | 待实现 | 看门狗与长操作喂狗策略 | 见风险指针 |
@@ -970,6 +1030,18 @@
 - **历史/验证**：
   - 2026-11-11 修正注释、去掉 postLaunch halt、按配置分名并扩成 8 条 launch → 未上板
   - 2026-11-27 `launch.json` 四条配置分别指向四产物；debug 档 F5 实烧已核对横幅（22:22 镜像）；release / UT 三档未实烧
+
+#### ISS-LOG-02 日志级别 / 限流口径
+
+- **当前事实**：日志级别按事件语义统一：① 预期/背压/自愈（erase kick、L2P load 资源失败、GC/WL 超时/满盘、metadata/CP 提交停滞、慢 flush、seq drain 强清）降为 `LOGD`/`LOGI`，release 不占 W/E；② 真错误（元数据损坏、region 降级、RR 不可恢复、cache/dangling/confirm/host IO 失败、CP/metadata 硬 abort）保留 `W/E` 并带原因；③ 限流统一为 `log_ratelimit_s` + `LOG?_RL`，删除裸 `log_rate_due(ms,n)` 状态与 `*_is_due()` 包装，`log_rate_due` 收回 `log.c` 内部。
+- **真错误按实体聚合（已做）**：RR 首次不可纠按块一次（同块后续走 already_bad 位图）；L2P 副本损坏按 region 失败 streak 首条（`load_fail_count==0`），阈值后由 degrade 结论收尾；migrate 真错误按 victim 去重 + `repeat=` 计数；flush 失败按 streak：首次详细行 + 恢复行。其余真错误（host 请求失败、cache 写失败、dangling、confirm timeout、CP/metadata abort）保留时间限流：它们按 host 请求/命令频率重复，统计计数已有或另计。
+- **影响**：release 噪音下降、真错误可区分；限流日志调用点由 28 降到 17（全部是真错误/观测，实体聚合已覆盖可按块/region/victim 去重的部分）；UART 阻塞保护不变。
+- **下一步 / 判据**：上板注入 GC 满盘 / L2P 加载背压 / RR 错误环，确认预期路径 release 静默、真错误首行可见且 `suppressed=`/`repeat=` 计数合理；后续如仍刷屏，优先给 host 请求失败补按组首条 + 统计汇总，而不是继续加时间限流。
+- **证据**：`src/common/log.{h,c}`；`src/ftl/{journal,l2p_cache,migrate,metadata_job,checkpoint,pending,read_recovery,ftl,ftl_flush}.c`；`src/hil/{ssd_request,controller}.c`。
+- **关联**：`RISK-BUILD-06`（已闭合）。
+- **历史/验证**：2026-12-03 级别修正 + 限流写法统一；随后完成真错误实体聚合（RR/blk、L2P/region、GC victim、flush streak）。`make all` / `make release` / `make tests UT=FTL` 通过，零告警。
+  - 2026-12-04 板端日志判定：release 全量 UT 602.67 s 日志仅 1 条 WRN（无预期路径 W/E 刷屏）；
+    H2testw / 覆盖写 GC 回归无 W/E 噪声 ⇒ 降为信息项（后续真错误注入验证属观测补强，不阻塞）。
 
 #### ISS-SEC-01 安全 / 固件更新
 
@@ -1020,7 +1092,7 @@
   - 2026-11-28 复核：注入框架与负例已上板；CLI/deferred-error 端到端未做。
 #### ISS-HIL-01 HIL 板端 UT
 
-- **当前事实**：`tests/unit/test_hil.c` / `tests/unit/test_hil.h` 导出 `g_hil_contract_tests[]` + `g_hil_io_tests[]`（`make tests UT=HIL`）。拆分后套件为 `/hil/contract/` + `/hil/io/`，共 **23 个注册用例**：contract 13（12 条 HIL 契约 + 1 条跨层平台守卫 `uart_dma_init_returns`）+ io 10。覆盖 controller 状态机 / init（缺槽、topo 不符）/ `lba_range_ok` / submit 边界（buffer 不足、0 长度、越界、未知 opcode、NULL controller/request）/ `is_complete` / host 请求表 tag/owner/used / `host_io` entry/mutex 生命周期 / 经 controller 的真实 READ/WRITE/FLUSH/TRIM / `write→flush→read` / FLUSH/TRIM 单飞行背压 / TRIM 越界。**不 format**，读写固定用容量尾部 8-LBA 窗口；不 mock，复用主 boot 的 FTL/NAND。USB 侧另跑主机矩阵（write→fsync 0x35/0x91、两写 lookahead→读、相同 LBA 连写、总线复位/拔出），由 PC 主机侧执行，不在 `/hil/` 套件内。
+- **当前事实**：`tests/unit/test_hil.c` / `tests/unit/test_hil.h` 导出 `g_hil_contract_tests[]` + `g_hil_io_tests[]`（`make tests UT=HIL`）。拆分后套件为 `/hil/contract/` + `/hil/io/`，共 **22 个注册用例**：contract 12（11 条 HIL 契约 + 1 条跨层平台守卫 `uart_dma_init_returns`）+ io 10。覆盖 controller 状态机 / init（缺槽、topo 不符）/ `lba_range_ok` / submit 边界（buffer 不足、0 长度、越界、未知 opcode）/ `is_complete` / `host_io` tag/owner/used + entry/mutex 生命周期 / 经 controller 的真实 READ/WRITE/FLUSH/TRIM / `write→flush→read` / FLUSH/TRIM 单飞行背压 / TRIM 越界。**不 format**，读写固定用容量尾部 8-LBA 窗口；不 mock，复用主 boot 的 FTL/NAND。USB 侧另跑主机矩阵（write→fsync 0x35/0x91、两写 lookahead→读、相同 LBA 连写、总线复位/拔出），由 PC 主机侧执行，不在 `/hil/` 套件内。
 - **影响**：未覆盖 buffer NULL、跨重启、多个子请求拆分/跨实例部分失败（单 die；需多 die 或 submit 注入）、USB 槽状态机（需 PC 主机侧矩阵）、`cancel_flush`。这些是 HIL 契约的剩余缺口；测试设计见 `docs/design/hil_ut_design.md`。
 - **下一步 / 判据**：按 `RISK-UT-34` 补：buffer NULL 负例（代码校验已落地，见 `RISK-CTRL-04`）、跨重启、多个子请求 / USB 槽矩阵、`cancel_flush`（host 复位 / 拔出路径）。跨重启需把 `ftl_ut_common.c` 链入 `UT=HIL` 或走 `UT=` 全量构建。
 - **来源**：`docs/design/hil_ut_design.md`；`tests/unit/test_hil.c` / `tests/unit/test_hil.h`；`tests/unit/ut_main.c`（`/hil/`）；`tests/makefile.mk` / `makefile`（`UT=HIL`）
@@ -1234,10 +1306,10 @@
 
 #### RISK-UT-34 HIL 契约覆盖缺口
 
-- **后果**：剩余缺口：① 跨重启 / 真 POR 未覆盖；② 多个子请求 / 跨实例部分失败不可构造（单 die，`RISK-CTRL-01`）；③ `cancel_flush` 无 UT；④ USB 槽状态机与 host 前端时序需 PC 主机矩阵。`buffer == NULL` 负例已补在 `test_hil_submit_edges`（`RISK-CTRL-04`）。已覆盖状态机 / init / LBA / submit / 单飞行 / `is_complete` / host_req_table / TRIM；17/17 全绿不代表剩余路径正确。
-- **缓解**：已补 `is_complete`、状态机 NULL、host_req_table owner/used/释放、submit NULL / buffer NULL、TRIM BUSY/越界（`trim_edges`）、`write_flush_readback`，总数 17 例（contract 10 / io 7；contract 含 1 条平台守卫 `uart_dma_init_returns`）。
+- **后果**：剩余缺口：① 跨重启 / 真 POR 未覆盖；② 多个子请求 / 跨实例部分失败不可构造（单 die，`RISK-CTRL-01`）；③ `cancel_flush` 无 UT；④ USB 槽状态机与 host 前端时序需 PC 主机矩阵。`buffer == NULL` 负例已补在 `test_hil_submit_edges`（`RISK-CTRL-04`）。已覆盖状态机 / init / LBA / submit / 单飞行 / `is_complete` / host_io / TRIM；17/17 全绿不代表剩余路径正确。
+- **缓解**：已补 `is_complete`、host_io owner/used/释放、buffer NULL、TRIM BUSY/越界（`trim_edges`）、`write_flush_readback`，总数 17 例（contract 10 / io 7；contract 含 1 条平台守卫 `uart_dma_init_returns`）。
 - **下一步**：已上板 17 例；本轮新增 buffer NULL 断言只在 `UT=HIL` 构建链接通过，**未运行、未上板**；剩余补跨重启 / 多个子请求 / USB 槽矩阵 / `cancel_flush`。跨重启需把 `ftl_ut_common.c` 链入 `UT=HIL` 或走 `UT=` 全量构建。多个子请求/USB 槽留待多 die / PC 主机矩阵。**2026-11-13 用户决定：除 buffer NULL 外的剩余缺口留以后检验**；测试设计见 `docs/design/hil_ut_design.md`。
-- **证据**：`tests/unit/test_hil.c` `test_hil_is_complete` / `test_hil_trim_busy` / `test_hil_write_flush_readback` 等；`include/hil/controller.h`；`src/hil/host_req_table.c`；`docs/design/hil_ut_design.md` §6。
+- **证据**：`tests/unit/test_hil.c` `test_hil_is_complete` / `test_hil_trim_busy` / `test_hil_write_flush_readback` 等；`include/hil/controller.h`；`src/hil/host_io.c`；`docs/design/hil_ut_design.md` §6。
 - **历史/验证**：
   - 2026-11-27 用户裁决补 buffer NULL 负例（`test_hil_submit_edges`）→ `UT=HIL` 链接通过；未运行、未上板
   - 2026-11-15 板端 `test /hil/` → 17/17（contract 10 / io 7）；TRIM 越界由 `trim_edges` 覆盖
@@ -1294,6 +1366,12 @@
 | ISS-ARCH-04 | 缺口 | 进行中 | host 数据直连 FC 页缓冲（免布局转换拷贝）与硬件 ECC 的平台边界 | 2026-11-29 00:11 H2testw 415/423 MB 0 错误、write 1.06 MB/s（1b 异步流水）；全量 UT/format/掉电未跑 |
 | ISS-ARCH-05 | 缺口 | 进行中 | 读流式已上板：格式化正常，H2testw 415/423 MB 0 错误、读 1.05 / 写 1.05 MB/s | 2026-11-29 01:13 release 00:57 镜像；全量 UT / 掉电未跑 |
 | ISS-ARCH-06 | 缺口 | 进行中 | H63/H64 存量表达式未收敛（`return` 算式 / 多点累积） | 2026-11-29 12 个热点文件 / 88 返回点已完成并板验（H2testw 415/422 MB 0 错误）；长尾 64 文件待触碰 |
+| ISS-ARCH-08 | 缺口 | 待外部 | 单 FTL 迁移：全局映射/控制状态管理所有 LUN | 2026-12-04 单 die 全链路：全量 UT 318/318、H2testw 415/423 MB 0 错误、CDM 1.05/0.80/0.85、PFR replay、覆盖写 GC、CLI FLUSH/TRIM；多 die 待硬件 |
+| ISS-ARCH-09 | 缺陷 | 待外部 | GC/WL 迁移的 L2P WAL 已按 region owner 路由 | 2026-12-04 单 die 覆盖写 GC + 全量 UT 通过；多 die 跨 die F10 屏障待硬件 |
+| ISS-ARCH-10 | 缺陷 | 待外部 | cache 异步拷贝的 DMA owner cookie 按构建 die 保存/使用 | 2026-12-04 单 die cache FAILC/回滚 UT 全过；多 die cancel 待硬件 |
+| ISS-ARCH-11 | 缺陷 | 待外部 | 多 die group drain 终止路径未关闭 cache 序列 | 2026-12-04 单 die 全量 UT（含 group 耗尽负例）通过；多 die drain 待硬件 |
+| ISS-ARCH-12 | 缺口 | 待外部 | route 2 read cache 批按 PBA die 分组 | 2026-12-04 单 die H2testw：read_pairs=105901 / read_fallbacks=0；多 die 分组待硬件 |
+| ISS-ARCH-13 | 缺口 | 待外部 | 全局 CP 两阶段协调器 + boot barrier 共识（B4-2/3） | 2026-12-04 单 die PFR replay + 全量 UT 通过；多 die 共识待硬件 |
 
 ### 详情
 
@@ -1358,7 +1436,123 @@
   - 2026-11-29 长尾：剩余 64 文件 / 约 121 处真实 H63 候选，按“触碰时收敛”处理。
   - 2026-11-29 热点集上板验证：release `13:15:46`，POR 上电；format 正常；H2testw 415/422 MB **0 错误**（写 1.06 / 读 1.05 MB/s）；`complete_err=0`、`bad_status=0`、`timeout=0`、`dangling_total=0`、`flush_fail=0`、`load_done_err=0`。12 文件 / 88 返回点按 H2testw 路径验证通过；全量 UT 未跑。
 
-## 16. 文档 / 开源 / 发布
+#### ISS-ARCH-08 单 FTL 迁移
+
+- **状态**：待外部（B1~B4 + route 2 地址链**单 die 已全链路验证**；多 die 实机待硬件；仅剩文档长尾）。
+- **当前事实**：`g_ftl_dev` 持有全局 pending / flags / stats / cache 序列 / l2p_flush_due；L2P 为全局 region 命名空间（`L2P_GLOBAL_REGIONS`）+ **每 die owner cache**（`s_l2p_cache[FTL_DIE_MAX]`；owner 访问器 `l2p_read_owner` / `l2p_entries_*_owner` 把「L2P 归 region owner」收在单一漏斗）；**scheduler 已收成设备一份（`s_ftl_sched`：全局 item 池 / host 计数 / credit，per-die 执行槽）**；**free 账本已全局化（`alc_free_count_global`：设备级水位 / 准入；物理 free 行按 die 存作本地化队列）**；**GC/WL 的 die 选择已全局化（`sched_gc_pick_die` 比较各 die 的 min-plane free；`wl_pick_die_global` 选 EC spread 最大 die），victim 与执行仍在 per-die 引擎**；**WAL/CP 已升为全局 barrier 两阶段（B4：epoch 协调 + truncate-all 门 + boot 共识）；WAL / Header 仍 per-die**。`g_ftl_ctx[die]` 保留 topo / allocator / wbuf / Journal / CP / GC 执行后端。PBA 为 `cw|plane|die|page|block`；**data die 由写策略选定并记录在 L2P 条目，不再由 LBA 派生**；`lba_2_die` 已从数据路径删除；region owner 与 data die 分离，写确认 / cache 撤销 / dangling 的 valid_count 按 PBA die 记账。HIL READ/WRITE 一次提交为设备级组，`lun[]` / `ssd_controller_route` / `ssd_request_split` / 子请求计数已删除；FLUSH/TRIM 逐 die 后端推进，WAL 落 region owner。
+- **影响**：多 LUN 形态与 DRAM-less 单 FTL 基线一致；HIL 不再复制完成聚合与路由状态。单 die
+  行为已用 2026-12-04 全量 UT / H2testw / CDM / PFR / FLUSH·TRIM 验证；多 die 实机仍不可验。
+- **下一步（按顺序）**：
+  1. ~~单 die 上板：format、H2testw、CDM、FLUSH / TRIM、GC 回归~~（2026-12-04 已完成）；
+  2. ~~单 die 掉电：CP + Journal 回放、cache 早回执窗口~~（PFR `boot type=2` + replay 8 已过；
+     完整掉电矩阵见 `ISS-PWR-01`）；
+  3. 多 die 实机（有硬件后）：die-major 完成、cache stride、跨 die WAL/F10、FLUSH/TRIM；
+  4. ~~UT 实际运行~~（2026-12-04 release 全量 318/318）；
+  5. ~~文档长尾术语回扫~~（2026-12-04 已一次性同步，见下“文档状态”）；
+  6. ~~route 2 剩余~~：`lba_2_die` 仅作写策略 / 几何助手保留（测试注释已注明）；读窗口
+     lookahead 已改由 probe 判定（见 `ISS-ARCH-12` 历史）。
+- **判据**：三关零新告警；UT 通过；单 die 上 H2testw / CDM 不低于基线；cache read/write 命中计数非零；FLUSH/TRIM 完成；介质 v17 首启格式可复现。
+- **证据**：`docs/design/controller_target_features.md` ADR-18；`docs/design/ftl_design.md` §2.2 / §3.1；本批代码 `g_ftl_dev` / `g_ftl_ctx[]` / `host_group_drain_global` / `cache_batch`。
+- **关联**：`ISS-ML-01` / `ISS-ML-02` / `ISS-ML-04` / `RISK-ARCH-02`（多 LUN 实机与跨 LUN 条带；本条迁移不改变“无多 LUN 硬件则未验证”的边界）。
+- **文档状态**：`ftl_design.md` / `hil_design.md` / `controller_target_features.md` 已同步单 FTL、page 条带、HIL 组提交。**2026-12-04 已一次性同步**：设备模型改为“设备级共享状态 + 每 die owner cache + 设备唯一 scheduler”；补全局 CP epoch / `barrier_wal` / boot barrier 共识；介质版本 16→17；`lba_2_die` 改为写策略措辞、data die 以 L2P PBA 为真值；HIL 的 home 选择与 TRIM 分段改为 region owner；UT 文档补 `ftl_ut_pump` / 静止点 / 设备级 flags 清零。原 `storage_controller_design.md` §6.6 与 `controller_target_features.md` §3.5.2 的两处错误表述已更正。
+- **历史/验证**：
+  - 2026-12-03 ADR-18 决策并登记；P0.5 LBA DWORD 代码完成，三关 + FTL/HIL UT 编译通过，未上板。
+  - 2026-12-03 P1：`g_ftl_ctx[FTL_DIE_MAX]` + 每 die `ftl_ctx_s`；`ftl_instance_*` 改为 `ftl_ctx_*`；HIL/CLI 字段改为 `lun[]`；PBA 拓扑字段由 ch/ce/lun 改为 die（当前 block 条带位序 `cw|plane|page|die|block`），介质版本 14→15。release `.bin` 285,328 B；三关 + FTL/HIL UT 编译零告警；未上板。
+  - 2026-12-03 P4a：pending / group 表改为全局 `g_ftl_pending`，各 die 上下文只持指针；`ftl_abort_request` 只中止一次；release `.bin` 284,472 B；三关 + FTL/HIL UT 编译零告警；未上板。
+  - 2026-12-03 静态审计：旧 HIL 符号（route / split / sub-request / `lun[]`）grep=0；media v16；PBA 位序与 scheduler init 顺序核对通过；更正“全局 L2P / scheduler”表述为“全局 pending / 映射命名空间 + per-die scheduler / allocator / GC”；`storage_controller_design.md` §6.6 与 `controller_target_features.md` §3.5.2 的同表述待更正。
+  - 2026-12-03 B2/B3：free 账本全局化（`alc_free_count_global`；物理行 per-die）；GC die 选择按 min-plane free 全局比较，WL die 选择按 EC spread 全局比较；victim / 执行仍 per-die。B4（全局 WAL/CP + 介质 v17）未做。未编译、未上板。
+  - 2026-12-03 route 2 地址链：L2P cache 改每 die；owner 访问器（`l2p_read_owner` / `l2p_write_owner` / `l2p_entries_*_owner`）；`lba_2_die` 从数据路径删除，data die 以 L2P PBA 为唯一真值；写确认 / cache 撤销 / dangling 的 valid_count 按旧/新 PBA die 分别记账；HIL admission/TRIM/CLI 改用 region owner。写策略仍是 page 条带（最大并行）。
+  - 2026-12-03 route 2 GC：目的 die 从全局 free 池选（`mig_pick_dst_die` 按 min-plane free），目的 alloc/topo 走 `dst_die`；设备级 migration 单飞行（`mig_device_any_active`）避免两个引擎共用目的 cold SB；GC 的 L2P 写改 owner，`mig_lba_is_usable` 去掉 LBA→die 过滤。
+  - 2026-12-03 route 2 测试适配：`test_negative_pure` 的 CMT dirty owner 改用 region owner；`test_ftl_pure` 的 page 条带断言注明是写策略而非永久绑定。`make tests UT=FTL` 编译通过（debug_ut.elf 516,808 B，零告警）；未上板。
+  - 2026-12-03 P3a/P4b：allocator / scheduler 改为全局 `[FTL_DIE_MAX]` 数组（`s_ftl_alloc[]` / `s_ftl_sched[]`），各 die 上下文只持指针。
+  - 2026-12-03 P5 结构核心：`g_ftl_dev`（pending/flags/stats/l2p_flush_due）；PFR 拆 prepare/restore 与 replay；Journal 落 region owner；PBA 跨 die materialize；LBA/PBA 切 page 条带 `cw|plane|die|page|block`；media v16。
+  - 2026-12-03 P6：HIL READ/WRITE 改设备级 FTL group；删除 `sub_requests_remaining`/`aggregate_status`/`sub_request_status` 与 `ssd_request_split`；多 die group drain 改 die-major page run。release `.bin` 285,216 B；三关 + FTL/HIL UT 编译零告警；未上板。cache per-die 序列/FLUSH-TRIM 全局化/read reorder 仍待收口。
+  - 2026-12-03 P6b（代码层，未构建）：cache read/write 加 `lba_step`，多 die 按 `DIE_MAX × pair` stride；cache 页表确认/pad 按数据 die 路由；controller 删除 `lun[]` 与 `ssd_controller_route`，改 `ftl_ctx_get(lba_2_die())`；read_ready 多 die 开启（USB 按 512 B 就绪位图取前缀）；TRIM/cache 撤销 WAL 路由到 region owner；FLUSH/TRIM 按 die 后端全局推进。**未编译、未上板**。
+  - 2026-12-03 P6b 构建：`make all` 通过（debug 332,344 B）、`make release` 通过（286,672 B，零告警）、`make tests UT=FTL` / `UT=HIL` 编译通过、`make check` 通过（含 docs/ledger/rules/review-marks）。**未上板、未运行 UT、未提交**。
+  - 2026-12-03 B4 + 收口：介质 v17；全局 CP epoch（prepare-all → commit 门 → Header）+ truncate-all 门 + boot barrier 共识（`ISS-ARCH-13`）；plane 数组统一（`new_pba[]` / `pba[]` + `ftl_pba_*` 助手）；changed files 内 >5 形参函数全部收口；复用回扫（plane 数组循环、first-valid、cache 读请求、CP record 读/校验）。`make tests UT=FTL` 编译零告警；**未上板、未运行 UT、未提交**。
+  - 2026-12-04 单 die 上板（release 23:44）：v17 首次格式化后 H2testw 写+校验 415 MB 0 错误（1.04/1.05）；未掉电二次校验 0 错误；断电重上电 `boot type=2`、replay 8 条、再校验 0 错误；覆盖写 P0：删除旧文件后重写 415 MB 0 错误，GC `jobs=3355 / reclaimed=3353 / moved=242 / noop=3280 / abort_read_fail=2`，结束后 `free=32 / bad=0 / timeout=0 / read_fallbacks=0`，写 905 KB/s（GC 覆盖写；顺序填空基线 1.04）。`FLUSH/TRIM`、CDM、板上 UT 未跑。
+  - 2026-12-04 P1（串口 CLI，单 die）：`stats --clear` → `wr 500000 8` / `rd --compare` PASS → `fl` status=0，`hil.cmd_flush=1`、`timeout=0`，CP seq 328→329（CP job 3.73 s）；`tr 500000..500007` 8 次均 status=0，`hil.cmd_trim=8`，`rd` 全 0；再 `fl` status=0。持久性用 L2P 换出验证（不重启）：写 500008 + `fl` 后连续 `map` 160 个不同 region（cache 64 行）强制换出目标 region，随后 `rd 500000` 仍全 0、`rd 500008 --compare` 仍 PASS；`ftl.alloc free=32 / bad=0 / closed=1678`，`uart tx_dropped=0`。
+  - 2026-12-04 收口（单 die）：CDM9.0.3（SEQ1M Q1T1 1.05/1.05、RND4K 0.80/0.85）、H2testw
+    415/423 MB 0 错误（1.04/0.905 写、1.05 读）、release 全量 UT **318/318（5 SKIP，
+    602.67 s，seed `0x7d3bb895`）**。单 die 判据全部满足；转待外部，剩余仅多 die 实机与
+    文档长尾（`storage_controller_design.md` §6.6 / `controller_target_features.md` §3.5.2
+    的“g_ftl_dev 持有 L2P 目录 / scheduler”表述待更正）。
+
+#### ISS-ARCH-09 GC/WL 迁移 WAL 的 owner 路由
+
+- **状态**：待外部（单 die 已验证；多 die 跨 die F10 屏障待硬件）。
+- **当前事实**：GC/WL 的 L2P WAL 已按 LBA 的 `l2p_region_owner_die()` 路由到 owner Journal；容量预留按 owner 计数；F10 屏障遍历全部 die Journal（`jrn_handle` / idle / pending / write_failure）；GC/WL/predict 启动前置检查全部 owner Journal 的持久性失败。
+- **影响**：多 die + 掉电窗口下，迁移条目与 owner 的 CP 截断/水位同步；单 die owner == data die，行为等价（已由覆盖写 GC + 全量 UT 验证）。
+- **缓解**：单 die 已验证；多 die 形态不对外承诺。
+- **下一步**：多 die 实机验证 owner 跨 die 的 F10 屏障与 Journal 水位（单 die 判据已过，不再重复）。
+- **证据**：`src/ftl/migrate.c` 的 `mig_jrn_for_lba` / `mig_batch_prepare_commit` / `mig_plane_meta_commit` / `mig_write_settle_step` / `mig_flush_jrn_step` / `mig_any_journal_write_failure`；`src/ftl/ftl_confirm.c` 的 owner 路由作为对照。
+- **关联**：`ISS-ARCH-08`。
+- **历史/验证**：
+  - 2026-12-03 代码修复：迁移 Journal 路由到 owner、按 owner 预留、F10 全 Journal 屏障；F10/结算辅助函数移到 Flash 以给 ITCM 留余量。`make all` / `make release` / UT 编译 / `make check` 通过；未上板。
+  - 2026-12-04 单 die 覆盖写 GC 回归：GC `reclaimed=3353 / moved=242`，迁移 WAL 走 owner（单 die 即自身 Journal）；两次 victim 读 `DATA_ERROR` 中止（victim 不擦，`bad_count=0`）；H2testw 0 错误；release 全量 UT 318/318。多 die owner 跨 die 的 F10 屏障待硬件。
+
+#### ISS-ARCH-10 cache 异步拷贝的 DMA owner cookie
+
+- **状态**：待外部（单 die 已验证；多 die cancel 待硬件）。
+- **当前事实**：`cache_batch_copy_step()` / `cache_batch_copy_cancel()` 原先把调用者的 `ftl_ctx_s *` 当作 DMA owner cookie；而 `ftl_service()` 对每个 die 都调用 step，实际发起拷贝的 service 不一定是构建窗口的 data die。`dma_port` 用 owner 校验完成归属，owner 不一致时 `state` 返回 IDLE、`abort` 不生效。
+- **影响**：多 die 下窗口回滚（`cache_write_drop`）可能中止不了另一个 die 发起的 DMA，随后释放 buffer，DMA 继续写已释放内存。
+- **缓解**：单 die 时 owner 恒一致（cache program + FAILC 回滚 UT 已过）；多 die 形态不对外承诺。
+- **下一步**：多 die 验证 abort / 超时分支（单 die 判据已过）。
+- **证据**：`src/ftl/ftl_cache.h` 的 `FTL_CACHE_COPY_JOB_S.owner`；`src/platform/soc/stm32h743/dma_port.c` 的 owner 校验。
+- **关联**：`ISS-ARCH-08`。
+- **历史/验证**：
+  - 2026-12-03 修复：拷贝 job 保存构建 die 的 owner，step/cancel/start 全用该 cookie。`make all` / `make release` 通过。
+  - 2026-12-04 单 die：`cache_failc_abort`（arm=1/2/last）、早回执/回滚相关 UT 全过，release
+    全量 318/318。多 die cancel 待硬件。
+
+#### ISS-ARCH-11 多 die group drain 终止路径未关闭 cache 序列
+
+- **状态**：待外部（单 die 已验证；多 die drain 待硬件）。
+- **当前事实**：单 die `ftl_host_group_drain()` 在 stall/错误终止时会 `ftl_cache_seq_close()`；多 die `host_group_drain_global()` 早期实现只置 `aggregate_status` / `next` 后 `break`，没有关闭该组持有的 cache 序列。全局 drain 的 `AGAIN` 预算也未复用单 die 的“确定性完成源”判据。
+- **影响**：组失败或被放弃后，序列门控可能永久关闭该 die 的提交；`AGAIN` 也可能把 cache ring / Journal 页写 / wbuf 编程等正常等待误判成卡死。
+- **缓解**：单 die 路径原本已关闭，且单 die 全量 UT（含组耗尽/背压负例）已过；多 die 形态不对外承诺。
+- **下一步**：多 die 验证跨 die 组放弃与正常背压不误报（单 die 判据已过）。
+- **证据**：`src/ftl/ftl_host_io.c` 的 `host_group_close_seq` / `host_drain_progress_pending` 与 `host_group_drain_global` 终止分支。
+- **关联**：`ISS-ARCH-08`。
+- **历史/验证**：
+  - 2026-12-03 修复：全局 drain 在所有终止分支调用 `host_group_close_seq(gi)`；`AGAIN` 预算改用 `host_drain_progress_pending()`，与单 die 共用同一判据。`make all` / `make release` 通过。
+  - 2026-12-04 单 die：release 全量 UT 318/318（含 `host_group_exhaustion` 等负例）。多 die
+    跨 die 组放弃待硬件。
+
+#### ISS-ARCH-12 route 2 read cache 批按 PBA die 分组
+
+- **状态**：待外部（单 die 已验证；多 die PBA-die 分组待硬件）。
+- **当前事实**：`host_group_drain_global` 的读快路径先用 `l2p_read_owner()` 取当前 pair 的 PBA，用 `pba_to_die(p0)` 的实例做 **cache sequence 的 die**（不再固定写策略 die）；`cache_read_probe` 要求批次内 PBA die 与该 die 一致，混合组由 probe 前缀截断、余下回退普通读。`wb_has_lba_any()` 跨 die 检查未编程写；L2P 的 readiness / inflight / prefetch 全部按 region owner cache。窗口末 lookahead 与窗口内收集使用同一判据（`cache_read_probe_pair` 的 die / 连续性），不再用写策略 `lba_routes_to` 预测归属。
+- **影响**：GC 搬移后的连续页可在目的 die 上跨窗口继续合并读；正确性仍由普通读回退保证。单 die 行为不变。
+- **下一步 / 判据**：多 die + GC 搬移后顺序读：`read_fallbacks` 不上升、`read_pairs/read_batches`
+  不下降（单 die 已满足：整盘 H2testw `read_fallbacks=0`）。
+- **来源**：`src/ftl/cache_batch.c`（`ftl_cache_read_try` / `cache_read_probe` / owner helpers）；`src/ftl/ftl_host_io.c`（`host_group_drain_global` 读分支 / `wb_has_lba_any`）；`src/ftl/wbuf.c`。
+- **关联**：`ISS-ARCH-08`。
+- **历史/验证**：
+  - 2026-12-03 实现：fast path 按 PBA die 选 sequence；wbuf/L2P 检查收口 owner/全局。`make tests UT=FTL` 编译通过（debug_ut.elf 517,088 B，零告警）；未上板。
+  - 2026-12-03 收尾：删除读 lookahead 的 `lba_routes_to` 写策略预测，改由 `cache_read_probe_pair`（PBA die + 连续性）决定跨窗口续接。`make tests UT=FTL` 编译通过，零告警；未上板。
+  - 2026-12-04 单 die H2testw：`read_batches=27412 / read_pairs=105901 / read_starts=3200 / read_fallbacks=0`，读 cache 批路径实际生效；release 全量 UT 318/318。多 die PBA-die 分组待硬件。
+
+#### ISS-ARCH-13 全局 CP 两阶段协调器 + boot barrier 共识
+
+- **状态**：待外部（B4-2/3 单 die 已验证；多 die 共识待硬件）。
+- **当前事实**：介质 v17，`cp_header_s.barrier_wal` 记录全局 CP barrier。
+  - B4-2 协调器：任 die 的 `cp_job_begin` 开启 epoch 并分配 barrier；`ftl_cp_epoch_force` 强制其余 die 加入同一 epoch；`CP_HDR_WRITE` 前等待设备级 `commit`（`ftl_cp_device_step` 判定全部 die 已 prepare）；`CP_TRUNC_PREP` 等全部 die 的 Header durable（truncate-all 门），任一 die 失败则本 epoch 全体跳过 journal 回收；epoch 10 s 未完成则中止本 epoch。
+  - B4-3 boot 共识：全部 die 先 `pfr_boot_prepare_scan`，`pfr_boot_barrier_consensus` 取“所有 die 都持有”的最新 barrier B（必要时经 `cp_pool_find_barrier_le` 逐级下探），高于 B 的 die 回滚到 B 的 CP 记录并重判恢复计划，然后才 `pfr_boot_prepare_load`。
+- **影响**：掉电落在 commit 中途时，恢复只接受全 die 都写过的 barrier，避免按各自最新 CP
+  恢复造成的全局不一致。单 die 退化为自身最新记录，已上板验证；多 die 全局一致性不可验。
+- **下一步 / 判据**：
+  1. ~~上板首启自动格式化（v16→v17），确认 CP Header 尺寸仍为 2048 B~~（2026-12-04 已过；
+     `_Static_assert` 守 2048 B）；
+  2. 掉电注入矩阵（commit 前 / commit 后 / Header 写完前）恢复只接受 B——完整矩阵归
+     `ISS-PWR-01`（单 die 已有一次 POR `boot type=2` + replay 8）；不阻塞本条多 die 结论；
+  3. ~~单 die 行为不变（共识退化为自身最新记录）~~（2026-12-04 已过）。
+- **来源**：`src/ftl/checkpoint.{h,c}`（`barrier_wal` / epoch / `cp_pool_find_barrier_le`）；`src/ftl/ftl.{h,c}`（`ftl_cp_barrier_next`）；`src/ftl/power_failure_recovery.c`（scan/consensus/load 三阶段）；`src/main.c`（boot 编排）。
+- **关联**：`ISS-ARCH-08`；介质 v17。
+- **历史/验证**：
+  - 2026-12-03 介质 v17 + `barrier_wal` 字段落地；协调器 + boot 共识 + epoch 超时实现；`make tests UT=FTL` 编译通过（debug_ut.elf 518,968 B，零告警）；未上板。
+  - 2026-12-04 单 die 上板：断电后 `boot type=2 / replay 8`（CP seq=175 / jrn 851107 / ring 851115）恢复并校验 0 错误；release 全量 UT 318/318（CP epoch 两个门在单 die 路径实际执行）。单 die barrier 共识退化为自身最新记录；多 die 共识待硬件。
+
 
 ### 索引
 

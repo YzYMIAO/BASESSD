@@ -27,7 +27,7 @@
 |---|---|
 | FTL 对外接口（初始化 / 提交 / 调用约束） | 公共 FTL 接口头 + `ftl_design.md` §5.1（模块契约） |
 | 逐版本决策史 / 上板记录 | `docs/README.md` 的文档地图 |
-| 多 LUN / 共享 cache | `ftl_design.md` §5.4 |
+| 多 LUN / 每 die owner cache | `ftl_design.md` §5.4 |
 | CW 级映射与介质布局 | `ftl_design.md` §2.1 / §2.2 / §2.3 |
 | FC / NAND 命令、ECC/CRC、地址层 | [`fc_nand_design.md`](fc_nand_design.md) |
 | 存储主控设计要点 | [`storage_controller_design.md`](storage_controller_design.md) |

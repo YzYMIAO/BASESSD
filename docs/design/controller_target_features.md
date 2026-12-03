@@ -265,7 +265,7 @@ NVMe controller 负责命令语义。
 - Type-C 数据脚复用本芯片 OTG_FS 控制器（PA11/PA12，AF10）；VBUS 检测未启用
   （PA9 与 USART1_TX 复用），因此不依赖 VBUS 感知做插拔判定。
 - USB BOT 是**单命令**（CBW/CSW），没有 SQ/CQ/doorbell；
-- HIL 用软件补上队列/完成职责：请求拆分、run 排队、完成聚合、host 回执；
+- HIL 用软件补上队列/完成职责：组提交、run 排队、完成回执、host 回执；
 - 代价：无多队列/中断聚合；好处：端到端可跑、PC 直连。
 
 #### 3.2.6 选型检查清单
@@ -285,7 +285,7 @@ NVMe controller 负责命令语义。
 | 职责 | NVMe SQ/CQ、doorbell、PRP/SGL；AHCI+ATA；SCSI；UFS UTP；USB MSC/UASP |
 | 消费级 | NVMe 或 AHCI+ATA |
 | 企业级 | NVMe/SCSI，多 namespace、QoS |
-| 当前平台 | **USB MSC BOT**（CBW/CSW，SCSI-like）；HIL 自己做请求拆分/排队/完成回执 |
+| 当前平台 | **USB MSC BOT**（CBW/CSW，SCSI-like）；HIL 自己做组提交/排队/完成回执 |
 | 设计取舍 | 不上 NVMe 队列，先把请求生命周期跑通；代价是无多队列/门铃 |
 | 学习点 | 请求拆分、run、完成聚合、host 回执 |
 | 细节 | `docs/design/hil_design.md`、`src/hil/ssd_request.c` |
@@ -332,7 +332,7 @@ Host 提交命令 → 提交队列 → 设备取命令 → 执行 → 完成队�
   USB 3.0（USB 3 用 bulk streams 做 tag 匹配，USB 2 用 Read/Write Ready IU）；
 - 当前平台是 **全速 12 Mbps + BOT**，既没有 USB 3 的 bulk streams，协议栈也只实现
   BOT MSC class，所以没有 SQ/CQ/doorbell；HIL 用软件补队列/完成职责：
-  请求拆分（run）、排队、完成聚合、host 回执。
+  组提交（run）、排队、完成回执、host 回执。
 
 #### 3.3.5 消费级 / 企业级与选型含义
 
@@ -374,7 +374,7 @@ Host 请求
   → 完成回收/telemetry
 ```
 
-- HIL：命令解析、子请求拆分、队列/完成管理；
+- HIL：命令解析、组提交、队列/完成管理；
 - FTL：L2P 映射、cache、GC/WL、BBT；
 - 元数据：Journal / Checkpoint / PFR（Power-Fail Recovery，掉电恢复）；
 - 后台：GC、WL、read scrub、telemetry；
@@ -485,6 +485,30 @@ L2P 表大小 ≈ 容量 / 映射粒度 × 表项大小
 企业级通常 DRAM + ECC；消费级常见 DRAM-less/HMB；移动/嵌入式更极端
 （小 SRAM + 块级/日志式 FTL）。
 
+**请求切分放在哪一层？** 公开资料里至少有三种放置，没有唯一主流：
+
+| 形态 | 切分位置 | 代表 | 适用 / 代价 |
+|---|---|---|---|
+| 单 FTL + PAL/FIL | HIL 只转发；FTL 按 LPN 切 sub-request；PAL/FIL 条带化到 channel / package / die | SimpleSSD（B3）、Cosmos+（A1） | 单控制器 / DRAM 或 DRAM-less 的主流做法；FTL 状态只有一份 |
+| 前端 request chopper | HIL 按固定大小切 sub-request，再做依赖检查 | FMMU（G1）、PipeSSD（G2） | 大命令 + 有限 RAM；切分粒度是大小 / 页，不是实例 |
+| 多 FTL 实例 | 实例边界之上做 partition router，按 LBA 分区把请求分到各 FTL 实例 | DeepFlash（G3）、FlashBlox（G4）、Arrayed SSD（G5） | 多核 / 多控制器 / 多租户；每实例有自己的映射状态 |
+
+**DRAM-less 一般选哪支？** 先澄清：**DRAM-less 与 single/multi FTL 正交**——DRAM-less
+决定映射表放哪，不决定 FTL 实例数；单 FTL 可以管理多个 LUN。公开的 DRAM-less 资料
+（DFTL G7、HMB 实测 G8、映射预取 G9）以**单 FTL 管理所有 LUN** 为基线：FTL 只有一份，
+优化点是 CMT/GTD 命中、预取、HMB 使用率，而不是「每个 die 一个 FTL 实例」。多 FTL 实例
+更多出现在多核 / arrayed / 分区 SSD，与 DRAM-less 不矛盾，但不是这些资料的默认基线。
+
+本仓选择的是**单 FTL + per-die 执行后端**：一份全局映射命名空间与设备级控制状态管理
+所有 LUN，每个 die 保留 owner cache 与 allocator / wbuf / Journal / CP / GC 等执行后端。
+因此：
+
+- 当前板：单 FTL + 每 die owner region cache；
+- 多 die：仍是 single FTL；HIL 不保存路由表。LBA 的写策略按 page 条带选择首选
+  data die，**data die 以 L2P 条目里的 PBA 为唯一真值**；FTL 按 die-major page run 下发；
+- 多 LUN 本身不要求 per-die FTL 实例；多实例属于多核 / arrayed / 分区 SSD 分支；
+- 出处：`docs/reference/README.md` G1~G9、B3、A1。
+
 #### 3.5.3 缓冲管理：池 + 所有权
 
 主控里的缓冲不是一块“大 malloc”，而是**固定池 + 所有权**：
@@ -514,6 +538,8 @@ wbuf 写缓冲；所有池静态分配，没有动态堆。
 - 板载 **32 MB SDRAM 未使用**；片上 **1060 KB SRAM**，约 685~706 KB 使用；
 - **DRAM-less**：CW 级全表按 4 B/CW 估算约 3.3 MiB，放不进 1 MB SRAM，
   所以用 **region cache + journal + checkpoint**；
+- **FTL 形态**：单 FTL + per-die 执行后端；HIL 只做组提交；LBA 的写策略按 page 条带
+  选择首选 data die，data die 由 L2P PBA 给出（见 §3.5.2 的三种放置对照）；
 - 数据缓冲/命令/描述符池静态分配；wbuf 做写合并；
 - 取舍：学 DRAM-less 分支 + 先做小再扩；代价是 SDRAM 闲置、元数据路径复杂。
 
@@ -1976,7 +2002,8 @@ threshold 是磨损差值，不是固定周期。
 
 - 恢复计划：FRESH（无 CP → rebuild）/ SNAPSHOT（干净关机）/ REPLAY（有未回放 journal）/
   FORCE_REBUILD（运行期日志丢失）；决策集中在 `pfr_boot_plan`。
-- journal 回放 + checkpoint 快照；CP / 目录双副本（介质版本 12）。
+- journal 回放 + checkpoint 快照；CP / 目录双副本（介质版本 17，CP Header 含全局
+  `barrier_wal`）。
 - CMT dirty 行走 journal；VWC 早回执，掉电时按 FAILC（cache program 失败状态位）撤销未落盘写。
 - 全量重建兜底：扫 closed SB、写指针、块元数据；恢复后校验账本。
 - 无 PLP；恢复时间受全 NAND 扫描影响（仅兜底路径）。
@@ -2242,7 +2269,7 @@ host 命令（HIL）
 
 #### 4.11.9 当前平台
 
-- HIL 拆分请求 → FTL 子操作 → 组完成；
+- HIL 组提交 → FTL die-major 子操作 → 组完成；
 - 顺序流检测 + cache program 序列（窗口 4 个 pair 页，可跨 block 续写）；
 - `wbuf` 页打包：同 pair 窗口的多次写攒成一页，页内利用率回到 100%；
 - VWC 早回执：映射可撤销，掉电按 FAILC 撤销；FUA 已删，`SYNCHRONIZE CACHE` 作持久性屏障；
@@ -3171,7 +3198,7 @@ host → HIL → DRAM/缓冲 → NAND → DRAM → HIL → host
 
 保留的「主控骨架」：
 
-- HIL 请求生命周期（拆分 / 排队 / 完成回执）；
+- HIL 请求生命周期（组提交 / 排队 / 完成回执）；
 - Journal + Checkpoint + PFR；
 - GC / WL、OP / spare、BBT；
 - `stats` / `smart` / lifetime 持久化；
@@ -3256,7 +3283,7 @@ host → HIL → DRAM/缓冲 → NAND → DRAM → HIL → host
 
 | 维度 | 主流主控 | 本平台 | 影响 | 本仓怎么补 |
 |---|---|---|---|---|
-| 主机接口 | PCIe EP + NVMe SQ/CQ/doorbell | USB FS + MSC BOT | 无硬件队列、无 PRP/SGL、吞吐低 | HIL 软件请求拆分/排队/完成回执 |
+| 主机接口 | PCIe EP + NVMe SQ/CQ/doorbell | USB FS + MSC BOT | 无硬件队列、无 PRP/SGL、吞吐低 | HIL 软件组提交/排队/完成回执 |
 | CPU | 多核 / 专用核（常见） | 单 Cortex-M7 | CPU-bound、无核间并行 | 轮询 + 后台时间预算 |
 | NAND 通道 | 多 ch × CE × LUN | 1 ch × 1 CE × 1 LUN × 2 plane | 无通道并行、无多 LUN 仲裁 | 单 LUN 先把命令流/账本做对 |
 | FC | 硬件 FC + DMA | 软件 FC + PIO | CPU 搬数据、命令开销大 | cmd/desc/buf 三池 + UOP |
@@ -3315,7 +3342,7 @@ host → HIL → DRAM/缓冲 → NAND → DRAM → HIL → host
 
 | 模块 | 选择 | 主流替代 | 代价 / 学习点 |
 |---|---|---|---|
-| HIL | USB MSC BOT + 软件请求拆分/排队/完成回执 | NVMe SQ/CQ + doorbell | 无多队列；学请求生命周期 |
+| HIL | USB MSC BOT + 软件组提交/排队/完成回执 | NVMe SQ/CQ + doorbell | 无多队列；学请求生命周期 |
 | USB 协议栈 | TinyUSB device class（主循环异步回调） | Cube USBD MSC（ISR 回调）/ CherryUSB | 主循环不被中断打断；学 class 异步回调模型 |
 | FTL 映射 | CW 级（IU=512 B）L2P | 页级/块级/DFTL | 表项多；学映射粒度与 ECC/GC 关系 |
 | L2P 驻留 | DRAM-less + cache + journal/checkpoint | DRAM 型 L2P | 复杂；学 cache/CP/PFR |
@@ -3631,6 +3658,9 @@ Checkpoint + Journal replay / PFR
 | 重估触发 | 换多 die 芯片；或 cache 命中率需要 per-LUN 隔离 |
 | 出处 | [`../archive/multi_lun_generalization.md`](../archive/multi_lun_generalization.md)；`l2p_cache.h` 的全局坐标注释 |
 
+> **已被 ADR-18 取代**：L2P cache 改为**每 die 一份 owner cache**；全局 LBA、
+> owner 局部 region、单一漏斗解析不变。（本条保留为当时决策记录。）
+
 ### ADR-13 实例描述符化 + 模块自持 workspace
 
 | 项 | 内容 |
@@ -3707,6 +3737,37 @@ Checkpoint + Journal replay / PFR
 > （debug `ASSERT` + release 返回 `FC_STATUS_INVALID_ARGUMENT`；见 `fc_nand_design.md` §3.12）。
 >
 > ⚠ chain 路径当前仅有 UT 覆盖；首启用必须上板验证跨轮次 owner / HSQ 回推 / 失败页状态（建链类改动）。
+
+### ADR-18 FTL 实例模型：单 FTL 管理全部 LUN
+
+| 项 | 内容 |
+|---|---|
+| 背景 | 当前按 compact die 复制 L2P / 分配器 / pending / 元数据等状态；多 die 时是**多个 FTL 实例**。DRAM-less 公开资料以单 FTL 管理所有 LUN 为基线；本仓目标按“一层 FTL = 一份全局映射/控制状态”收敛。 |
+| 选项 | A 单 FTL + per-LUN 后端；B 保留 per-die FTL，另加 partition manager；C 保持多实例只纠正文档 |
+| 选择 | **A**。一份全局 FTL 控制/映射状态管理所有 LUN；每 LUN 只保留块池、执行队列、BBT / 介质分区等**后端**状态。 |
+| 理由 | host 请求不再按实例边界切分；一个 host 请求对应 FTL 的一个完成组；映射、GC / WL、pending / scheduler 只有一套计数与策略。物理并行仍由 FTL 按 channel / die / plane 分解后交 FC 执行，不把设备做成单 die。 |
+| 主流 | DFTL（G7）、HMB 实测（G8）、映射表预取（G9）以单 FTL 管理多 LUN 为基线；请求在 FTL 内按 LPN 切分，PAL / FC 再按 channel / package / die 条带化（SimpleSSD B3、Cosmos+ A1）。多 FTL 实例属于多核 / arrayed / 分区 SSD 分支（DeepFlash G3、FlashBlox G4、Arrayed SSD G5）。出处见 `docs/reference/README.md` G1~G9、A1、B3，以及 `storage_controller_design.md` §6.6。 |
+| 代价 | FTL 核心状态与元数据归属需要重写；跨 LUN 的 GC / WL 与完成聚合必须重新验证；当前单 die 板只能证明行为等价，多 die 收益需要多 LUN 硬件。介质目录 / 分区语义变化，按 P5 抬 `FTL_MEDIA_LAYOUT_VERSION`，首启格式化一次。 |
+| 重估触发 | 引入多核 FTL、分区 namespace 或多租户，需要每实例独立映射时。 |
+| 出处 | `docs/reference/README.md` A1 / B3 / G1~G9；`storage_controller_design.md` §6.6；本仓自定的阶段拆解见 `known_open_items.md` 模块 15。 |
+
+**P10 契约（目标态）**
+
+- **坐标**：host 全局 LBA（DWORD）+ count（DWORD）；PBA / PAA 仍按 FTL 私有编码；channel / LUN / plane 只在物理命令边界出现。
+- **表**：一份全局 L2P 映射命名空间；Directory / Journal / CP / owner cache 按 die 各一份，由单个 FTL 统一编排，不构成独立 FTL 状态。
+- **计数**：pending / group 全局；一个 host 请求 = 一个 FTL 完成组；HIL 不再维护 `sub_requests_remaining` / `aggregate_status`。
+- **归属**：映射、块分配、GC / WL、掉电恢复归单 FTL；FC 只负责 per-LUN 队列 / 时序 / 完成。
+- **表示链**：host request → FTL submit → LPN / PPN 拆分 → FC 命令 → 组完成 → host。
+- **判据**：DRAM-less 单 FTL 基线（DFTL / HMB）+ 多 LUN 调度（SimpleSSD / Cosmos+）；物理并行不因单 FTL 消失。
+
+> **状态**：单 die 已全链路验证（2026-12-04：release 全量 UT 318/318、H2testw
+> 415/423 MB 0 错误、CDM9、PFR replay、覆盖写 GC、CLI FLUSH/TRIM）；多 die 实机待硬件。
+> 设备级共享状态在 `g_ftl_dev`（pending / flags / stats / cache 序列 /
+> `l2p_flush_due` / CP barrier + epoch），调度器是设备一份 `s_ftl_sched`；L2P
+> owner cache / Directory / Journal / CP / allocator 按 die 各一份；PBA 为
+> `cw|plane|die|page|block`，data die 以 L2P PBA 为真值；HIL 删除子请求拆分与
+> `lun[]` 路由表；die-major host run + strided cache read/write 已接入。
+> 剩余项（多 die / 完整掉电矩阵 / 文档长尾）见 `known_open_items.md` 的 `ISS-ARCH-08`。
 >
 > ⚠ chain 写路径不处理 RAID stripe encode（RAID 关闭；启用前见 `known_open_items.md`）。
 

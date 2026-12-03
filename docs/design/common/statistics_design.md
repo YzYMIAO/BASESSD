@@ -236,7 +236,7 @@ void l2p_stats_register(l2p_cache_s *cache, BYTE inst)
 ### 4.5 注册与生命周期
 
 - 注册在模块 init 末尾执行（模块自己知道自己的对象），不集中到 main 的注册清单（H13）。
-- 多实例：`inst` 是「实例号」——FTL 模块用紧凑 die 号，共享 L2P cache 用 target 下标——组名打印为 `ftl.l2p[0]`。
+- 多后端：`inst` 是「后端/实例号」——FTL 与 L2P 统计都用紧凑 die 号（每 die 一份 owner cache）——组名打印为 `ftl.l2p[0]`。
 - 每实例组由 FTL 组合根（`ftl_init`）注册，不在模块 init 里直接注册：直接调用 `mig_init` 的测试用例不能把栈上的 handle 地址写进注册表。
 - UT：模块可能反复 init；靠 `stats_register` 的幂等性收敛。
 - 注册只写注册表，不做动态分配；注册表是 `static stats_group_s g_groups[STATS_GROUP_MAX]`。

@@ -17,7 +17,7 @@
 |---|---|---|
 | `cli_init()` | `sys_init()` 之后、superloop 之前 | 预填 `g_wr_buf` 的 0x55/0xAA pattern；`.sram2_data` 是 NOLOAD，必须主动填 |
 | `cli_service_poll()` | 主循环每轮 | **绝不能在 ISR 中调用**；负责回显、组行、执行命令、轮询未决请求 |
-| host mutex（`host_io` / `host_req_table`） | CLI 提交前 `host_io_begin`、完成 / 超时回收时 `host_io_end` | 与 USB MSC 共用；`wp` 直连 FTL 直接占同一 mutex（`hil_design.md` §6.1） |
+| host mutex（`host_io`） | CLI 提交前 `host_io_begin`、完成 / 超时回收时 `host_io_end` | 与 USB MSC 共用；`wp` 直连 FTL 直接占同一 mutex（`hil_design.md` §6.1） |
 
 ## 3. 行输入与解析
 

@@ -561,6 +561,33 @@ bulk streams 做 tag 匹配，USB 2.0 用 Read/Write Ready IU 关联命令与完
 
 > 主控固件常**混合**：前台 IO 用中断，后台任务用轮询；本仓是**轮询驱动模型**（`fc_service`）。
 
+### 6.6 请求切分放在哪一层
+
+host request 可能大于一个 flash page / 跨多个 channel / die，必须切分。公开资料里切分点不唯一：
+
+| 形态 | 切分位置 | 代表 | 代价 / 适用 |
+|---|---|---|---|
+| 单 FTL + PAL/FIL | HIL 只转发；FTL 按 LPN 切 sub-request；PAL/FIL 按 channel / package / die 条带化 | SimpleSSD（B3）、Cosmos+（A1） | FTL 状态只有一份；DRAM / DRAM-less 单控制器的主流形态 |
+| 前端 request chopper | HIL / NVMe Fetch 按固定大小或页切 sub-request，再做依赖检查 | FMMU（G1）、PipeSSD（G2） | 大命令 + 有限 RAM；切分粒度是大小 / 页 |
+| 多 FTL 实例 | 实例边界之上做 partition router，按 LBA 分区把请求分到各 FTL 实例 | DeepFlash（G3）、FlashBlox（G4）、Arrayed SSD（G5） | 多核 / 多控制器 / 多租户；每实例一份映射与块池状态 |
+
+**DRAM-less 与 single/multi FTL 正交**：DRAM-less 决定映射表放哪（NAND + SRAM/HMB
+cache），不决定 FTL 实例数。DFTL（G7）、HMB 实测（G8）、映射表预取（G9）都以
+**单 FTL 管理所有 LUN** 为基线；单 FTL 支持多 LUN，物理并行仍由 PAL/FC 按
+channel / package / die 调度。优化点在 CMT/GTD 命中与预取，不在增加 FTL 实例数。
+多 FTL 实例是另一支（多核 / arrayed / 分区 SSD），与 DRAM-less 不矛盾，但不是这些
+资料的默认基线。
+
+**本仓的对应关系**：采用 **单 FTL + per-die 执行后端**。设备级只保留跨 die 共享的
+那一份状态（`g_ftl_dev`：pending / flags / stats / cache 流检测 / `l2p_flush_due` /
+CP barrier 与 epoch）与设备唯一的调度器（`s_ftl_sched`）；L2P 是**全局 region 命名
+空间 + 每 die owner cache**（`s_l2p_cache[FTL_DIE_MAX]`），Directory / Journal / CP /
+allocator / wbuf / GC 也按 die 各一份（`g_ftl_ctx[die]`）。HIL 只做入口校验与组提交；
+LBA 的写策略按 page 条带选择首选 data die，**data die 以 L2P 条目里的 PBA 为唯一
+真值**，FTL 内按 die-major page run 下发子操作。物理并行仍由 FC 按 die / 通道调度，
+不因单 FTL 消失。这与「每 die 一个完整 FTL 实例」是多核 / arrayed / 分区 SSD 的
+分支不同。
+
 ---
 
 ## 七、实时调度与 QoS

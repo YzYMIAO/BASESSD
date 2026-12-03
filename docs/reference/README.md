@@ -31,6 +31,15 @@ docs/reference/
 | SimpleSSD: Modeling Solid State Drives for Holistic System Simulation | arXiv:1705.06419 | <https://arxiv.org/pdf/1705.06419> | [B3](#ref-b3) HIL / FTL / PAL 分层对照 |
 | Amber: Enabling Precise Full-System Simulation with Detailed Modeling of All SSD Resources | arXiv:1811.01544 | <https://arxiv.org/pdf/1811.01544> | [B4](#ref-b4) SSD 内部资源穷举清单 |
 | LeaFTL: A Learning-Based Flash Translation Layer for Solid-State Drives | arXiv:2301.00072 | <https://arxiv.org/pdf/2301.00072v1.pdf> | [D1](#ref-d1) DRAM-less / 小内存 FTL 思路 |
+| FMMU: A Hardware-Automated Flash Map Management Unit for Scalable Performance of NAND Flash-Based SSDs | arXiv:1704.03168 | <https://arxiv.org/html/1704.03168v1> | [G1](#ref-g1) HIL request chopper / 依赖检查 |
+| PipeSSD: A Lock-free Pipelined SSD Firmware Design for Multi-core Architecture | ACM TOS | <https://dl.acm.org/doi/pdf/10.1145/3649329.3657384> | [G2](#ref-g2) NVMe Fetch 页级切分 / FIL 分发 |
+| DeepFlash: Scalable Parallel Flash Firmware for Many-core Architectures | FAST '20 | <https://www.usenix.org/system/files/fast20-zhang_jie.pdf> | [G3](#ref-g3) FTL 流水线 / 多核 / 地址分区 |
+| FlashBlox: Achieving Both Performance Isolation and Uniform Lifetime for Virtualized SSDs | FAST '17 | <https://sites.cc.gatech.edu/~jhuang95/papers/flashblox-fast17.pdf> | [G4](#ref-g4) vSSD / 分区 FTL |
+| Remap-Based Inter-Partition Copy for Arrayed Solid-State Drives | IEEE TC 2022 | <https://doi.org/10.1109/TC.2021.3099694> | [G5](#ref-g5) 多 FTL 实例 / 分区地址空间 |
+| Exploiting Intra-Request Slack to Improve SSD Performance | ASPLOS '17 | <https://dl.acm.org/doi/10.1145/3037697.3037728> | [G6](#ref-g6) sub-request 完成聚合 / slack |
+| DFTL: A Flash Translation Layer Employing Demand-Based Selective Caching of Page-Level Address Mappings | ASPLOS '09 | <https://doi.org/10.1145/1508244.1508271> | [G7](#ref-g7) DRAM-less 映射表 cache |
+| HMB in DRAM-less NVMe SSDs: Their usage and effects on performance | PLoS ONE 2020 | <https://doi.org/10.1371/journal.pone.0229645> | [G8](#ref-g8) HMB 作为映射表 cache |
+| Prefetching Mapping Table Entries to Speed Up Address Translation in DRAM-Less SSDs | ACM TOS 2026 | <https://doi.org/10.1145/3789202> | [G9](#ref-g9) DRAM-less 映射预取 |
 | 基于 SoftSSD 的快速固态硬盘固件原型开发（中文，7 页） | FITEE 2023 | <https://jzus.zju.edu.cn/article.php?doi=10.1631%2FFITEE.2200456> | [A3](#ref-a3) 软件定义 SSD 固件原型 |
 
 ### 外部 datasheet（未本地存档）
@@ -103,6 +112,8 @@ docs/reference/
   不是看文档。
 - **代码入口**：`host_lld.c` = HIL（NVMe 队列/门铃/DMA）；`address_translation.c` = FTL；
   `request_schedule/allocation.c` = 调度；`garbage_collection.c` = GC。
+- **请求路径（公开描述）**：host command 在 FTL 内转成 **Slice Requests**，再转 DMA / NAND
+  request；channel / way 调度也在 FTL/调度器内。细节以仓库源码为准，本目录未逐行核对。
 - **怎么读**：把它当「另一种分层切法」看，别当规范看。
 
 <a id="ref-a2"></a>
@@ -170,6 +181,8 @@ docs/reference/
 #### B3. SimpleSSD（arXiv:1705.06419）
 - **是什么**：**gem5 全系统 SSD 仿真**（arXiv:1705.06419），FTL + NAND 模型一体。
 - **价值**：FTL 与 NAND 模型的分层接口设计。
+- **请求路径（论文原文）**：HIL 把请求转发给 FTL；FTL 按 **LPN** 把 host request 拆成
+  sub-request；PAL 再把请求条带化到 channel / package / die。即 **切分在 FTL，物理分散在 PAL**。
 
 <a id="ref-b4"></a>
 #### B4. Amber（arXiv:1811.01544）
@@ -320,6 +333,92 @@ docs/reference/
 - 公开结果只确认 Linux 定义了 `NAND_CMD_CACHEDPROG 0x15`；**没有完整的 49h/44h/48h 开源序列实现**。
 - **权威依据**仍是 Micron MTG Table 18 / Figure 74 的 FAILC 语义（`E1` 与外部 datasheet）；
   本仓的增量确认（第 i+1 条确认第 i 页）是**本仓自拟**，不是行业标准形态。
+
+### G. 请求切分 / 多 FTL 实例 / DRAM-less 对照
+
+> 用于回答「host request 在哪一层切分」。结论先行：**没有唯一主流放置**；不同架构把
+> 切分放在 HIL、FTL 或 PAL/FIL。**DRAM-less 与 single/multi FTL 是两个正交维度**：
+> DRAM-less 决定映射表放哪（NAND + SRAM/HMB cache），不决定 FTL 实例数；单 FTL 可以管理
+> 多个 LUN。查到的 DRAM-less 资料以**单 FTL 管理所有 LUN** 为基线，切分在 FTL/PAL；
+> 多 FTL 实例多见于多核 / arrayed / 分区 SSD，与 DRAM-less 不矛盾，但不是这些资料的默认基线。
+
+<a id="ref-g1"></a>
+#### G1. FMMU（arXiv:1704.03168）
+
+- **是什么**：硬件自动 Flash Map 管理单元；HIL 侧有 **request chopper** 与 dependency checker。
+- **原文**：“The request chopper splits a request into several sub-requests with a predefined size.”
+  目的：让大 host command 在有限 RAM 下进入 FTL。
+- **对本仓**：证明「HIL 切 host request」有先例，但它是**按大小切**以省 RAM，
+  不是本仓的「按 FTL 实例边界切」。
+- **URL**：<https://arxiv.org/html/1704.03168v1>
+
+<a id="ref-g2"></a>
+#### G2. PipeSSD（ACM TOS）
+
+- **是什么**：多核 SSD 固件的流水线设计；NVMe Fetch 阶段把请求切成 **page-level sub-request**，
+  FTL 做地址翻译，FIL 再按物理页地址分发到 flash channel。
+- **对本仓**：另一种「前端切分」样本；切分粒度是页，不是 FTL 实例。
+- **URL**：<https://dl.acm.org/doi/pdf/10.1145/3649329.3657384>
+
+<a id="ref-g3"></a>
+#### G3. DeepFlash（FAST '20）
+
+- **是什么**：多核 SSD 固件把传统 FTL 拆成 Queue-gather / Trans-apply / Flash-scatter 三段；
+  地址分区并行，flash 侧可按通道分配核心。
+- **对本仓**：说明「FTL 内部可拆成流水线阶段」；多核/多通道扩展时，切分与分发可以由
+  流水线阶段承担，而不是把整个 FTL 实例化到每个 die。
+- **URL**：<https://www.usenix.org/system/files/fast20-zhang_jie.pdf>
+
+<a id="ref-g4"></a>
+#### G4. FlashBlox（FAST '17）
+
+- **是什么**：把 SSD 切成多个 vSSD，每个 vSSD 绑定专用 channel/die，并有自己的 FTL 管理。
+- **对本仓**：**多 FTL 实例 / 分区 FTL** 的直接对照；适合多租户/性能隔离，不是典型
+  单盘 DRAM-less 的默认形态。
+- **URL**：<https://sites.cc.gatech.edu/~jhuang95/papers/flashblox-fast17.pdf>
+
+<a id="ref-g5"></a>
+#### G5. Remap-Based Inter-Partition Copy for Arrayed SSDs（IEEE TC 2022）
+
+- **是什么**：arrayed SSD 有多个 FTL controller，每个跑自己的 FTL 实例、管理一段分区地址空间；
+  跨分区 copy 不能简单 remap。
+- **对本仓**：证明「一台设备内多个 FTL 实例、LBA 空间分区」在文献中存在；跨实例请求
+  必然要在分区边界拆开。
+- **DOI**：<https://doi.org/10.1109/TC.2021.3099694>
+
+<a id="ref-g6"></a>
+#### G6. Exploiting Intra-Request Slack to Improve SSD Performance（ASPLOS '17）
+
+- **是什么**：一个 host request 的 sub-request 会被送到不同 flash chip；请求完成时间由
+  **最后一个 sub-request** 决定，早完成的 sub-request 等待窗口即 intra-request slack。
+- **对本仓**：支撑「HIL 聚合多个 sub-request / group 完成」的完成模型；不规定切分放在哪层。
+- **DOI**：<https://dl.acm.org/doi/10.1145/3037697.3037728>
+
+<a id="ref-g7"></a>
+#### G7. DFTL（ASPLOS '09）
+
+- **是什么**：demand-based FTL；映射表常驻 NAND，SRAM 只放 CMT（cached mapping table）与
+  GTD（global translation directory），miss 时按需加载 translation page。
+- **对本仓**：**DRAM-less 单 FTL + 映射 cache** 的经典形态；本仓 region cache / journal /
+  checkpoint 属于同一分支，不是多 FTL 实例。
+- **DOI**：<https://doi.org/10.1145/1508244.1508271>
+
+<a id="ref-g8"></a>
+#### G8. HMB in DRAM-less NVMe SSDs（PLoS ONE 2020）
+
+- **是什么**：实测商用 DRAM-less NVMe SSD 主要把 **HMB 当作地址映射表 cache**，不是读 cache
+  或写缓冲。
+- **对本仓**：本仓无 HMB（USB MSC），对应退化为「SRAM region cache + NAND 映射表」；
+  DRAM-less 的核心仍是**单 FTL 的映射表分层**，不是 per-die FTL 实例。
+- **DOI**：<https://doi.org/10.1371/journal.pone.0229645>
+
+<a id="ref-g9"></a>
+#### G9. Prefetching Mapping Table Entries to Speed Up Address Translation in DRAM-Less SSDs（ACM TOS 2026）
+
+- **是什么**：DRAM-less SSD 的映射表 cache 预取；综述 DFTL 的 CMT/GTD 与 NAND translation page。
+- **对本仓**：DRAM-less 映射路径的近期对照；说明主流优化点是 cache 命中/预取，不是
+  增加 FTL 实例数。
+- **DOI**：<https://doi.org/10.1145/3789202>
 
 ---
 
