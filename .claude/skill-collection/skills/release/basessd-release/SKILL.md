@@ -17,7 +17,7 @@ description: 发布 / 交付：版本、changelog、许可、构建/CI、打包�
 1. 版本与横幅：版本号、镜像时间戳。
 2. changelog：只追加，指向提交/版本。
 3. 许可：根 LICENSE/NOTICE、vendor 许可、第三方资料。
-4. 构建门：`make all` / `make release` / `make tests UT=FC|FTL|HIL`。
+4. 构建门（提交 / 推送前全量，P11）：`make all` / `make release` / `make tests UT=FC|FTL|HIL`。
 5. CI：与 `.github/workflows` 一致；失败不发布。
 6. 打包 / 回滚：发布物、回滚方式、证据。
 7. 提交 / 推送 / 打 tag：由用户决定（R3）。
@@ -32,7 +32,7 @@ description: 发布 / 交付：版本、changelog、许可、构建/CI、打包�
 - 不做未经用户授权的提交 / 推送 / tag（R3）。
 
 ## 命令
-`make all` / `make release` / `make tests UT=...`；CI 见 `.github/workflows/`。
+按 P11：提交 / 推送前全量 `make all` / `make release` / `make tests UT=...`；CI 见 `.github/workflows/`。
 
 ## 按需知识
 - `docs/guides/open_source_checklist.md`

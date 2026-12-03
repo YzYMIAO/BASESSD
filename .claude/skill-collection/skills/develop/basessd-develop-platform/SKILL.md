@@ -18,7 +18,7 @@ description: 修改平台 / 移植层（时钟、定时器、看门狗、日志�
 2. 分边界：抽象接口零 HAL 类型 → 共享逻辑零 SoC 头 → `*_port.c` 只碰 HAL/MMIO。
 3. 缓存/DMA：Clean / Invalidate、32B 对齐；ISR：PRIMASK、短、不阻塞。
 4. 时钟/时序：查 datasheet / HAL 源码，不凭记忆；失败回滚。
-5. 构建：`make all` / `make release`。
+5. 构建（P11，按需）：默认不构建；用户要求 / 上板 / 提交时只跑对应目标（`make all` / `make release`；提交推送前全量）。
 6. 时序/缓存/中断类改动 → 上板（`basessd-verify-board`）。
 7. 证据与台账。
 
@@ -34,7 +34,7 @@ description: 修改平台 / 移植层（时钟、定时器、看门狗、日志�
 - 代码审查 → `basessd-review`。
 
 ## 命令
-`make all` / `make release`；上板见 `basessd-verify-board`；命令细节查 `make help`。
+按需（P11）：`make all` / `make release`；提交推送前全量。上板见 `basessd-verify-board`；命令细节查 `make help`。
 
 ## 按需知识
 - `.claude/rules/platform.md`
@@ -54,7 +54,7 @@ description: 修改平台 / 移植层（时钟、定时器、看门狗、日志�
 - ISR 里做长事务 / 日志。
 
 ## 完成
-三关零新告警；有上板证据；契约文档已同步；未提交未推送（R3）。
+被要求构建时零新告警（P11）；有上板证据；契约文档已同步；未提交未推送（R3）。
 
 - [ ] 服务与边界写清
 - [ ] 缓存 / 中断 / 时钟影响写清

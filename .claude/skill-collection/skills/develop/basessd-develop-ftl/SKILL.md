@@ -27,12 +27,15 @@ description: 修改 FTL 层代码的流程与检查清单。用户说「改 FTL�
 - **文件 / 头布局**：按 H51；`.c` / `.h` 段序见 `docs/guides/coding_rules.md`。搬函数 / 拆模块时先出布局表，不按历史顺序堆。注册表（callback / task / command / desc）放实现后、入口前，不为表补整批 handler 原型。
 - **批量**：同类改动一次改完；机械改动走脚本；不顺便验证（R8）。
 
-## 2. 验证（R2）
+## 2. 验证（R2 / P11）
+
+**默认不构建。** 用户要求上板验证 / 编译验证 / 提交推送时，只跑对应目标：
 
 ```bash
-make all            # debug，零新告警
-make release        # 体积 + release 专属告警（判据 10）
-make tests UT=FTL   # FTL 单测
+make tests UT=FTL   # 上板跑 FTL UT：只跑这一档
+make all            # 需要 debug 镜像时
+make release        # 需要 release 镜像（体积 / release 告警）时
+make all && make release && make tests UT=FC|FTL|HIL   # 提交 / 推送前全量
 ```
 
 ⚠ **`make tests` 只证链接，不证正确。** 碰了 **建链语义 / 位图 / 地址** 三类量
@@ -65,5 +68,5 @@ make tests UT=FTL   # FTL 单测
 - [ ] 唯一闸门 / 一套坐标
 - [ ] 文件 / 头布局按 H51
 - [ ] 新断言有负例
-- [ ] 三关零新告警
+- [ ] 被要求构建时零新告警（P11）
 - [ ] 建链语义 / 位图 / 地址已上板

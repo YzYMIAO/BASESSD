@@ -67,8 +67,8 @@ description: 架构与分层决策：新增或重构结构、模块拆解 / 文�
 ### 2.6 分批与验证
 
 1. 先低风险：diag / stats / test → 再热路径。
-2. move-only 分阶段；每批 build/test；不在搬移中改行为。
-3. `make all` / `make release` / `make tests UT=...`；`types-check`；map/size/ITCM。
+2. move-only 分阶段；不在搬移中改行为。
+3. 构建按 P11：默认不构建；用户要求 / 上板 / 提交时再跑对应目标（`make all` / `make release` / `make tests UT=...`；提交推送前全量）；`types-check`、map/size/ITCM 按需。
 4. 按 R2：建链语义 / 位图 / 地址变化必须上板；R1 标「未上板」。
 
 ## 3. 稳定约束

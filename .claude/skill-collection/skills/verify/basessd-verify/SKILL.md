@@ -32,7 +32,7 @@ description: 验证设计：测试矩阵、负例、证据与验收判据。用�
 - 代码审查 → `basessd-review`。
 
 ## 命令
-`make tests UT=<FC|FTL|HIL>`；上板见 `basessd-verify-board`。
+`make tests UT=<FC|FTL|HIL>`（P11：按需构建）；上板见 `basessd-verify-board`。
 
 ## 按需知识
 - `docs/guides/testing_guide.md`

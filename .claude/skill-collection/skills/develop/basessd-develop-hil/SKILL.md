@@ -19,7 +19,7 @@ description: 修改 HIL / USB MSC / CLI 的流程与验收。用户说「改 USB
 3. 完成/超时/abort：tombstone、reclaimable、迟到完成不覆盖 TIMEOUT。
 4. USB：BOT 单命令、deferred error、mount/umount 会话代次。
 5. CLI：长命令不阻塞主循环；参数按外部输入校验。
-6. 构建：`make all` / `make release` / `make tests UT=HIL`。
+6. 构建（P11，按需）：默认不构建；用户要求 / 上板 / 提交时只跑对应目标（`make tests UT=HIL` / `make all` / `make release`；提交推送前全量）。
 7. USB/CLI 行为变化 → 上板端到端（`basessd-verify-board`）。
 
 ## 产物格式
@@ -34,7 +34,7 @@ description: 修改 HIL / USB MSC / CLI 的流程与验收。用户说「改 USB
 - 代码审查 → `basessd-review`。
 
 ## 命令
-`make tests UT=HIL`；上板见 `basessd-verify-board`；命令细节查 `make help`。
+按需（P11）：`make tests UT=HIL` / `make all` / `make release`；提交推送前全量。上板见 `basessd-verify-board`；命令细节查 `make help`。
 
 ## 按需知识
 - `.claude/rules/hil.md`
@@ -53,7 +53,7 @@ description: 修改 HIL / USB MSC / CLI 的流程与验收。用户说「改 USB
 - 长命令阻塞主循环。
 
 ## 完成
-三关零新告警；有 HIL UT 证据；USB/CLI 端到端已上板；未提交未推送（R3）。
+被要求构建时零新告警（P11）；有 HIL UT 证据；USB/CLI 端到端已上板；未提交未推送（R3）。
 
 - [ ] 拆分 / 完成 / 超时路径写清
 - [ ] HIL UT 有证据

@@ -6,7 +6,7 @@ description: 修改 FC/NAND 层代码的流程与验收。用户说「改 FC」�
 # FC / NAND 改动
 
 ## Quick Start
-用 basessd-develop-fc 改 <desc 链 / ECC / timing>：先读 `fc_nand_design.md` 与 `rules/fc-nand.md`，再 `make tests UT=FC`。
+用 basessd-develop-fc 改 <desc 链 / ECC / timing>：先读 `fc_nand_design.md` 与 `rules/fc-nand.md`；需要验证时再按 P11 跑 `make tests UT=FC`。
 
 ## 入口
 - 目标在 `src/fc/`、`src/nand/`、`include/fc/`、`include/nand/`。
@@ -18,7 +18,7 @@ description: 修改 FC/NAND 层代码的流程与验收。用户说「改 FC」�
 2. 读设计文档与 `rules/fc-nand.md`；需要协议依据时查 `include/nand/onfi_1_0.h` / datasheet。
 3. grep 已有 UOP / handler / helper，不另造第二套坐标。
 4. 改代码：desc 链上界、池配对、ECC/CRC、状态读取、timing 回滚。
-5. 构建：`make all` / `make release` / `make tests UT=FC`。
+5. 构建（P11，按需）：默认不构建；用户要求 / 上板 / 提交时只跑对应目标（`make tests UT=FC` / `make all` / `make release`；提交推送前全量）。
 6. 碰建链语义 / 位图 / 地址 → 上板（`basessd-verify-board`）。
 7. 证据与台账（R1 / R11）。
 
@@ -34,7 +34,7 @@ description: 修改 FC/NAND 层代码的流程与验收。用户说「改 FC」�
 - 代码审查 → `basessd-review`。
 
 ## 命令
-`make all` / `make release` / `make tests UT=FC`；命令细节查 `make help`，上板见 `basessd-verify-board`。
+按需（P11）：`make tests UT=FC` / `make all` / `make release`；提交推送前全量。命令细节查 `make help`，上板见 `basessd-verify-board`。
 
 ## 按需知识
 - `.claude/rules/fc-nand.md`
@@ -53,9 +53,9 @@ description: 修改 FC/NAND 层代码的流程与验收。用户说「改 FC」�
 - timing 失败不回滚。
 
 ## 完成
-三关零新告警；有生效证据；建链语义/位图/地址已上板；未提交未推送（R3）。
+被要求构建时零新告警（P11）；有生效证据；建链语义/位图/地址已上板；未提交未推送（R3）。
 
 - [ ] 坐标 / 链 / 时序变化写清
 - [ ] 新检查有负例
-- [ ] 三关零新告警
+- [ ] 被要求构建时零新告警（P11）
 - [ ] 建链语义 / 位图 / 地址已上板

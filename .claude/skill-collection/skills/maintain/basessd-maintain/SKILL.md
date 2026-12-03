@@ -31,7 +31,7 @@ description: 维护 / 变更 / 回归：缺陷分类、影响范围、兼容性�
 - 发布 → `basessd-release`。
 
 ## 命令
-按影响面走 `make tests UT=...`；上板见 `basessd-verify-board`。
+按影响面选 `make tests UT=...`（P11：用户要求 / 上板 / 提交时才构建）；上板见 `basessd-verify-board`。
 
 ## 按需知识
 - `CLAUDE.md` R11
