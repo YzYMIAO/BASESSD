@@ -19,13 +19,13 @@
 |---|---|---:|
 | 待决策 | 需要用户裁决 | 0 |
 | 待定位 | 根因未明 | 9 |
-| 待验证 | 实现完成，缺板端证据 | 1 |
+| 待验证 | 实现完成，缺板端证据 | 2 |
 | 待实现 | 功能/验证未开始 | 26 |
 | 进行中 | 已做一部分 | 7 |
 | 待外部 | 等硬件/测试源/第三方 | 23 |
 | 信息 | 判定结论/维护不变量 | 27 |
 
-> 已闭合 / 不实现：415 / 46 → [known_closed_items.md](known_closed_items.md)
+> 已闭合 / 不实现：416 / 46 → [known_closed_items.md](known_closed_items.md)
 <!-- /ledger-stats:end -->
 
 ### 0.2 待用户裁决（待决策）
@@ -41,6 +41,7 @@
 |---|---|---|---|
 | RISK-BBT-02 | 风险 | 磨损均衡 / BBT / 坏块 | 工厂扫描对列读失败页的判坏行为未实测 |
 | RISK-MD-26 | 风险 | 元数据（metadata / checkpoint） | 运行期候选池重算后 Journal 重扫忽略读错误 |
+| ISS-HIL-13 | 缺口 | HIL（USB MSC / host 请求表 / controller） | HIL 超时表示统一后未构建、未上板 |
 
 ### 0.4 等外部条件（待外部）
 
@@ -99,7 +100,7 @@
 | 8. FTL↔FC 接口 / handle 契约 | 0 | 0 | 0 | 2 | 0 | 1 | 0 | 3 |
 | 9. FC-NAND（队列 / 池 / 引擎 / ECC / CRC / PAA） | 0 | 0 | 0 | 2 | 0 | 2 | 0 | 4 |
 | 10. NAND / FMC / 拓扑 / 时序 | 0 | 3 | 0 | 1 | 1 | 11 | 2 | 18 |
-| 11. HIL（USB MSC / host 请求表 / controller） | 0 | 0 | 0 | 3 | 0 | 0 | 7 | 10 |
+| 11. HIL（USB MSC / host 请求表 / controller） | 0 | 0 | 1 | 3 | 0 | 0 | 7 | 11 |
 | 12. CLI / 观测 / 调试 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | 13. 平台（timer / watchdog / logging / fault capture / build） | 0 | 0 | 0 | 3 | 0 | 0 | 5 | 8 |
 | 14. UT / 测试基础设施 | 0 | 0 | 0 | 1 | 1 | 2 | 5 | 9 |
@@ -862,6 +863,7 @@
 | ISS-HIL-10 | 缺口 | 信息 | `usb_msc.c` 的 `#include "cli.h"` 无任何引用（死依赖） | 2026-12-02 静态核对；未改 |
 | ISS-HIL-11 | 缺口 | 信息 | controller / request 可读性与守卫缺口（L1 未覆盖） | 2026-12-04 HIL 22/22 + 全量 318/318 |
 | ISS-HIL-12 | 缺口 | 信息 | HIL 校验与 status→sense 双路径：`OUT_OF_RANGE` + 单点映射已落地 | 2026-12-04 HIL `submit_edges`/`trim_edges` 通过；USB 越界 sense 未复跑 |
+| ISS-HIL-13 | 缺口 | 待验证 | HIL 超时表示未统一：裸时间戳 / 双起点 / 无符号减法 | 2026-12-04 代码落地；未构建、未上板 |
 
 ### 详情
 
@@ -964,6 +966,24 @@
 - **历史/验证**：2026-12-02 落地：`make all` / `make release` / `make tests UT=HIL` 通过，`make check` 全绿；C10 回扫 USB / CLI / UT 的 `INVALID_ARGUMENT` 消费点。
   - 2026-12-04 板端：`/hil/` 22/22（`submit_edges` / `trim_edges` 覆盖 `OUT_OF_RANGE`）+
     release 全量 318/318。USB 越界 READ/WRITE 的 sense 未在本镜像复跑 ⇒ 降为信息项。
+
+#### ISS-HIL-13 HIL 超时表示未统一
+
+- **后果**：USB 槽用命令到达时刻兼作请求 deadline，controller 用 submit 时刻；同一命令
+  两个起点、同一个 5 s 常量，排障时无法区分排队超时与执行超时；`start_ms == 0` 当
+  「未提交」哨兵，时钟倒退按无符号差会误判超时。
+- **缓解**：`ssd_req_s` 改为 `timer_deadline_s deadline`（controller submit arm，
+  `SSD_REQUEST_TIMEOUT_MS`）；USB 槽改为 `timer_deadline_s command_deadline`（命令到达
+  arm，`SSD_SLOT_COMMAND_TIMEOUT_MS`，覆盖排队 + 执行 + 多 range UNMAP）；统一用
+  `timer_deadline_expired` / `timer_time_due` 的有符号差，删除 `ssd_request_expired`；
+  controller / USB / CLI 按域分工判定。
+- **下一步**：构建 `make all` / `make tests UT=HIL`；板端回归 USB 读写 + FLUSH/TRIM
+  超时注入（CLI 占用 mutex 时排队、UNMAP 多 range、会话切换）；通过后闭合。
+- **证据**：`include/hil/ssd_request.h`（deadline 字段 + 不变量 6）；
+  `src/hil/controller.c:ssd_controller_submit / ssd_controller_service`；
+  `src/hil/usb_msc.c:usb_msc_slot_alloc / usb_msc_task / usb_msc_unmap_step`；
+  `src/hil/cli.c:cli_pending_poll`；`tests/unit/test_hil.c:test_hil_request_timeout_boundary`。
+- **历史/验证**：2026-12-04 代码落地；未构建、未上板。
 
 ## 12. CLI / 观测 / 调试
 
@@ -1632,8 +1652,6 @@
 - **证据**：上列 HAL/CMSIS 行号；`docs/design/fc_nand_design.md:99/248/1710`。
 - **历史/验证**：
   - 2026-11-28 代码复核（FMC ECC 寄存器/HAL API）→ 登记待做。
-
----
 
 # 附录 A：登记规则
 

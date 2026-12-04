@@ -31,7 +31,7 @@
 | 未实现 / 未验证的设计项 | `docs/design/known_open_items.md` | §6 只给链接 |
 | 每次运行结果与证据 | `build/test-results/` + `docs/guides/testing_guide.md` §8.7 | §5.4 只给目录与四件套 |
 | 分层与跨层测试流程 | `docs/guides/testing_guide.md` | 本文沿用其 L0~L6 坐标 |
-| USB 主机侧矩阵 | `docs/guides/usb_msc_verify.md` | §2.5 / §6 只给入口 |
+| USB 主机侧矩阵 | `docs/guides/usb_msc_verify.md` | §2.4 / §6 只给入口 |
 
 > HIL 是**主机接口层**，不是 FTL 的一部分：本文不重复 FTL 的 L2P/GC/CP 契约；
 > FTL 行为由 `ftl_ut_design.md` 覆盖，HIL 只钉「请求解析、归属、拆分、回执」这一层。
@@ -111,7 +111,7 @@
 
 - 生命周期是 `RESET → INITIALIZING → READY / FAILED`；`READY → FAILED` 是运行时
   致命错误预留；`FAILED` 是终态；非法转换被忽略；`state_transition(NULL, …)` 安全返回。
-- `init` 对每个 `die < DIE_MAX` 都要求槽非空，且 `slot->topo.ch/ce/lun` 必须等于
+- `init` 对每个 `die < DIE_MAX` 都要求槽非空，且 `ftl_topo_get(slot)->ch/ce/lun` 必须等于
   `die_2_ch/ce/lun(die)`；缺失或拓扑不符 → `INVALID_ARGUMENT` + `FAILED`。
   稀疏拓扑不实现：定稿要求全 die 非空（已闭合，`known_closed_items.md` RISK-CTRL-03）。
 - `host_lba_max` 默认 `FTL_LBA_MAX`；boot 可按实际坏块扣减。它是 host 容量口径的
@@ -122,13 +122,13 @@
   `complete_flag` / `completion_status` / `group_status` / `group_done`，再按 opcode 分派。
 - READ/WRITE 提交前做 LBA 范围与 `buffer_size` 校验（`block_count * 512B`），
   然后一次设备级 FTL 组提交；
-  FLUSH/TRIM 是异步命令，`flush_req` / `trim_req` 单飞行，重复提交返回 `BUSY`。
+  FLUSH/TRIM 是异步命令，`flush_req` / `trim.req` 单飞行，重复提交返回 `BUSY`。
 - 未知 opcode → `NOT_SUPPORTED`。进入 opcode 分支后的参数拒绝都要置
   `complete_flag = 1` 并写 `completion_status`，否则调用者会永久等待；guard 级拒绝
   （controller/request NULL、非 READY）只返回 `INVALID_ARGUMENT`，此时调用者没有
   可用的请求对象。
 - FLUSH 提交只为各 present die 调 `ftl_flush_begin`；TRIM 只登记
-  `trim_req/trim_lba/trim_started`。完成由 `ssd_controller_service` 每轮推进后回执。
+  `trim.req/trim.lba/trim.started`。完成由 `ssd_controller_service` 每轮推进后回执。
 - `is_complete` 要求请求非空（H55/H58）；NULL 是调用者契约错误，由 ASSERT 守。
 - `cancel_flush` 摘掉 `flush_req` 并清各实例 flush job，避免旧 job 完成时写到已复用的
   请求对象上；当前无 UT。
@@ -146,7 +146,7 @@
 | 完成轮询 | flag 0 → 0；flag 1 → 1；NULL 是契约错误（ASSERT） | `is_complete` | — |
 | FLUSH 异步完成 | submit → 泵到 `complete_flag=1` → `status=OK`、`flush_req == NULL` | `flush_job` | 无失败注入 |
 | FLUSH 单飞行 | 第一条在飞时第二条 → `BUSY`、`complete_flag=1`；第一条最终 OK | `flush_busy` | — |
-| TRIM 非法范围 | OOB → `OUT_OF_RANGE`；count=0 → `INVALID_ARGUMENT`；`complete_flag=1`、`trim_req` 保持 NULL | `trim_edges` | — |
+| TRIM 非法范围 | OOB → `OUT_OF_RANGE`；count=0 → `INVALID_ARGUMENT`；`complete_flag=1`、`trim.req` 保持 NULL | `trim_edges` | — |
 | TRIM 单飞行 | 第一条在飞时第二条 → `BUSY`、`complete_flag=1`；第一条最终 OK | `trim_busy` | — |
 | `cancel_flush` | 摘掉回执指针并取消各 die 后端 flush job，旧请求不再被完成 | 无 | 未覆盖 |
 | 多 die 归属 | 写准入 / TRIM 按 `ftl_lba_region_owner_die(lba)` 选 home 后端；data die 以 L2P PBA 为准 | 间接覆盖 | 1 die，多 die 未测（ISS-HIL-03） |
@@ -165,8 +165,9 @@
 
 **设计要点**
 
-- 一条 host 请求只建一个 FTL 完成组；HIL 不再有 `ssd_request_split` /
-  `sub_requests_remaining` / `aggregate_status`。
+- 一条 host 请求只建一个 FTL 完成组；HIL 请求对象不再有 `ssd_request_split` /
+  `sub_requests_remaining`；组状态走 `ssd_req_s.group_status`（`aggregate_status`
+  仍是 FTL 组内部字段）。
 - controller 填 `io.on_complete = ssd_request_group_complete`、
   `io.status_out = &request->group_status`，然后一次提交 FTL。
 - 组完成回调置 `group_done`；未超时时把 `group_status` 写进 `completion_status`
@@ -243,7 +244,7 @@
 | FLUSH 异步完成 | 泵到 `complete_flag=1`，`status=OK` | `flush_job` | 无失败注入 |
 | FLUSH 单飞行 | 第二条 `BUSY` + `complete_flag=1`；第一条最终 OK | `flush_busy` | — |
 | TRIM 不复活 | 写 4 LBA → TRIM → 回读全零 | `trim_job` | 无掉电后复验 |
-| TRIM 非法范围 | OOB / count=0 拒绝，`trim_req` 不登记 | `trim_edges` | — |
+| TRIM 非法范围 | OOB / count=0 拒绝，`trim.req` 不登记 | `trim_edges` | — |
 | TRIM 单飞行 | 第二条 `BUSY`；第一条最终 OK | `trim_busy` | — |
 | 尾窗对齐 | `hil_lba_base` 8 对齐且 `> 8`；不碰文件系统区 | 所有 io 用例 | 容量 <8 LBA 时前置断言失败 |
 
@@ -341,7 +342,7 @@
 
 ### 3.2 FLUSH / TRIM 单飞行
 
-- FLUSH 和 TRIM 各只有一条在飞请求指针（`flush_req` / `trim_req`）；第二个请求必须
+- FLUSH 和 TRIM 各只有一条在飞请求指针（`flush_req` / `trim.req`）；第二个请求必须
   返回 `BUSY`，并立即置自己的 `complete_flag`，不能覆盖第一条的完成回执对象。
 - 单飞行判据依赖「提交与提交之间没有主循环 service 推进」：用例在两次 submit 之间不
   泵 controller，才能稳定构造在飞状态。若后台 timer/ISR 推进了 service，可能不成立
@@ -425,7 +426,7 @@
 
 - `INV-FC`：FC 池 `sq/hsq/cq/command/descriptor/buffer` 全 0；
   与 `ftl_ut_design.md` §4.4 的 `INV-FC` 同义。
-- `INV-REQ`：`ftl_op_req_count() == 0`、`flush_req == NULL`、`trim_req == NULL`。
+- `INV-REQ`：`ftl_op_req_count() == 0`、`flush_req == NULL`、`trim.req == NULL`。
   **HIL 专用**：它不等同 FTL 的 `INV-PEND`（后者还查 `pend_slot` / `pend_group`）。
 - `INV-JOB`：CP / migrate / metadata / journal / wbuf / cache 序列 / cache inflight 全 idle。
   **HIL 专用聚合**：它对应 FTL `INV-MD` + `INV-CACHE` 的可观测子集，不覆盖 FTL 的

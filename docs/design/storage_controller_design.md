@@ -532,6 +532,22 @@ bulk streams 做 tag 匹配，USB 2.0 用 Read/Write Ready IU 关联命令与完
 队列。本仓的 HIL 就是这个形态，对照见
 `docs/design/hil_design.md` §9。
 
+#### 6.2.1 与本仓 HIL 的逐项对照
+
+| 主流机制 | NVMe | SATA AHCI | eMMC CMDQ | 本仓 HIL |
+|---|---|---|---|---|
+| 提交队列 | SQ（多队列） | 命令列表 | Task Descriptor List | 固定 tag 表 |
+| 门铃 | SQ tail doorbell | 命令 issue | `CMD44/45` | **无** |
+| 命令标识 | command tag | tag | task tag | entry 的 tag（= 数组下标） |
+| 完成队列 | CQ | 命令完成 | Task 完成 | 完成标志轮询 |
+| 完成通知 | MSI-X 中断 | 中断 | 中断 | **无中断**，主循环轮询 |
+| 数据描述符 | PRP / SGL | 数据地址 | 数据地址 | CPU 指针（host 缓冲） |
+| 并发度 | 多队列 / 多 tag | NCQ 深度 | 多 task | 一个前端在飞；槽视角：2 数据 + 1 控制 |
+| 超时 / 中止 | abort / timeout | 超时 | — | 请求级 deadline + 尽力中止；无 host 发起的中止命令 |
+
+设计判据：设备侧固件拿到的都是**已解析请求**；HIL 只负责排队、执行、回完成，
+物理访问与数据搬运归 FTL / FC。
+
 ### 6.3 描述符：数据缓冲怎么指
 
 - **PRP (Physical Region Page)**：物理页列表（NVMe）。
