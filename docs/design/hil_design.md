@@ -45,7 +45,7 @@ HIL 不再保存 LUN 路由表，也不做子请求拆分；写策略按 page �
 | 你想知道 | 读本文 |
 |---|---|
 | HIL 负责什么、不负责什么 | [§1](#s1) |
-| 术语、一层总览、主循环 | [§2](#s2) |
+| 术语、一层总览、主循环 / 运行时状态机 | [§2](#s2) |
 | 请求对象、tag、完成状态字段 | [§3](#s3) |
 | READ / WRITE / FLUSH / TRIM 怎么提交；启动时容量 / 默认分区怎么定 | [§4](#s4) |
 | FTL 组完成怎么变成一次 host 回执 | [§5](#s5) |
@@ -235,6 +235,160 @@ runtime pump 的**固定顺序**：
 顺序不变量：**controller 必须在 USB 任务之前推进**，USB 前端才能在同一轮看到
 完成标志并回 CSW / 回数据。CLI 的同步命令在自己的 handler 里调用同一个 runtime pump，
 因此「CLI 等待」也走同一套顺序，不另抄一份。
+
+---
+
+<a id="s2-5" name="s2-5"></a>
+### 2.5 运行时状态机与主机写路径
+
+§2.4 给的是每轮顺序。本节回答两件事：**运行期在 while 里怎么循环**，以及**一条主机写
+在各阶段把信息/数据放在哪、又从哪取、下发到哪**。
+
+#### 2.5.1 外层生命周期（上电 → 终态）
+
+```mermaid
+stateDiagram-v2
+    [*] --> RESET
+    RESET --> INITIALIZING: main 启动编排
+    INITIALIZING --> READY: 全部 die 后端 boot + controller 初始化通过
+    INITIALIZING --> FAILED: 后端 / 拓扑 / NAND 初始化失败
+    READY --> FAILED: 运行期致命错误（预留）
+    READY --> ASSERT_CONSOLE: 断言 / abort
+    INITIALIZING --> ASSERT_CONSOLE: 断言 / abort
+    ASSERT_CONSOLE --> [*]: 复位
+    FAILED --> [*]: 复位（运行期不自动重试）
+```
+
+这张图只描述**上电与终态**。进入 READY 之后不是“等某个状态”，而是下面这个循环。
+
+#### 2.5.2 运行期：while 循环状态机（左输入 / 中循环 / 右下层）
+
+相位本身不保存状态；真正的状态在各模块里跨轮存活（2.5.3）。左栏是输入源，中栏是每轮
+固定相位，右栏是解析后下发到的下层与回执路径。
+
+```mermaid
+flowchart LR
+    subgraph IN["输入"]
+        direction TB
+        HOST["PC Host<br/>CBW / WRITE 数据"]
+        CLI["CLI 行输入<br/>wr / rd / tr / fl / test"]
+        TICK["timer 到期"]
+    end
+
+    subgraph LOOP["主循环（while，每轮）"]
+        direction TB
+        A["① stack_guard_check"] --> B["② cli_service_poll<br/>解析 / 执行命令"]
+        B --> C["③ ssd_runtime_pump"]
+        C --> C1["3.1 ftl_service_pump<br/>fc_service + 完成抽干"]
+        C1 --> C2["3.2 逐 die ftl_service<br/>写确认 / host 补发 / wbuf idle"]
+        C2 --> C3["3.3 全局派发<br/>READ → WRITE → 后台 job → CP 步 → flush item"]
+        C3 --> C4["3.4 controller service<br/>FLUSH / TRIM"]
+        C4 --> C5["3.5 usb_msc_task<br/>检查在飞槽 / 回收完成 / 回 CSW"]
+        C5 --> C6["3.6 usb_device_task<br/>TinyUSB 协议栈 / 回调"]
+        C6 --> C7["3.7 timer_scheduler_poll<br/>bg credit / GC-WL 求值"]
+        C7 -->|"下一轮"| A
+    end
+
+    subgraph OUT["下发 / 完成"]
+        direction TB
+        CTL["Controller<br/>入口校验 → 建 FTL 组"]
+        FTL["FTL 设备级组<br/>pending groups[gi] / slots[]"]
+        WB["wbuf / cache 写序列"]
+        FC["FC 命令 / desc / buf 池"]
+        NAND["NAND 页"]
+    end
+
+    HOST -->|"CBW + 数据（DMA 进 ring）"| C6
+    CLI -->|"命令行"| B
+    TICK -.->|"周期任务"| C7
+
+    B -->|"wr/rd/tr/fl/wp/format：host_io → submit；test 走 FTL 层泵"| CTL
+    C5 -->|"USB 槽回调：host_io → submit"| CTL
+    CTL -->|"ftl_submit_read / write"| FTL
+    C2 -->|"组 drain / 写确认"| FTL
+    C3 -->|"host 阶段：READ → WRITE"| FTL
+    FTL --> WB
+    WB --> FC
+    FC --> NAND
+
+    NAND -.->|"完成 → ftl_op_drain"| C1
+    FTL -.->|"组完成 → complete_flag"| C5
+    C5 -.->|"CSW / 读数据"| HOST
+    C4 -.->|"FLUSH / TRIM 完成"| CTL
+```
+
+循环约束：
+
+- **主循环是唯一驱动源**：ISR 只置标志/计数，NAND、FTL、USB 的业务推进都在主循环上下文。
+- **controller 服务先于 USB 任务**；否则前端同一轮看不到完成标志，CSW 时序会坏。
+- 同步 CLI 命令（`wr/rd/tr/fl/wp/format`）在 handler 内重入同一个 runtime pump，
+  等待期间 USB 仍被服务；`test` 是例外：只跑 FTL 层泵（timer + FTL/FC + 全局派发），
+  不推进 controller/USB，跑破坏性用例前要拔掉主机。
+
+#### 2.5.3 跨轮存活的状态
+
+| 状态 | 所在结构 | 谁推进 |
+|---|---|---|
+| 主机请求 / 完成闸门 | host entry（固定 tag 表）+ `ssd_req_s`（`completion_status` / `complete_flag` / `group_done`） | 前端回调、组回调、`usb_msc_task` |
+| FTL 设备级组 | 全局 pending：`groups[gi]`（lba / total / next / run_die / run_page / run_lba / outstanding / aggregate_status）与 `slots[]`（每个在飞子操作） | 全局派发的 host 阶段（group drain） |
+| cache 写序列 | `cache_stream.seq`（active / kind / write.count / write_inflight / owner） | `ftl_service_pump` 抽完成、`ftl_service` 序列收尾、wbuf idle |
+| 页打包窗口 | wbuf：`open` / `base` / `occupied` / `owners` / 8 个 FC buffer id | `wb_handle`（APPEND / FLUSH / DROP） |
+| L2P 脏映射 | 每 die owner cache：CMT / line / `region_dirty_bitmap` | 写确认、L2P flush item |
+| 元数据 / 恢复 job | CP handle（phase / epoch / barrier）、MD job、MIG job、Journal job | 全局派发 / 完成回调 / timer |
+| USB 前端 | `usb_msc_slot`（state / session_gen / lba / offset / length / buf / ring 引用） | `usb_msc_task` / TinyUSB 回调 |
+
+#### 2.5.4 一条主机写：控制信息与数据的落点、取用、下发
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant H as PC 主机
+    participant U as TinyUSB / MSC 回调
+    participant S as usb_msc_slot + 16 KiB chunk ring
+    participant E as host entry + ssd_req
+    participant C as controller
+    participant G as FTL pending 组
+    participant W as wbuf / cache 序列
+    participant F as FC 命令 / desc / buf 池
+    participant N as NAND
+    participant L as L2P / Journal / BST
+
+    H->>U: CBW + WRITE(10) 数据
+    U->>S: DMA 进 ring（槽接管 buf）
+    S->>E: host_io_begin：分配 entry（tag）+ 占 host mutex
+    S->>C: submit（ssd_req：opcode / lba / count / buffer）
+    C->>G: ftl_submit_write：建设备级组（lba / total / next）
+    loop 每轮 runtime pump
+        G->>W: host 组 drain：cache program 优先，否则 wbuf append
+        W->>F: 数据拷入 FC buffer，建 desc / 命令
+        F->>N: SQ → NAND 编程
+        N-->>F: 完成
+        F-->>W: ftl_service_pump 抽完成
+        W->>L: 写确认：Journal → L2P（CMT / line）→ BST valid_count
+        W-->>G: pending 子操作完成（outstanding--）
+    end
+    G-->>E: 组完成：group_status → completion_status / complete_flag
+    E-->>S: usb_msc_task 看到完成标志
+    S-->>H: CSW；host_io_end 释放 entry / mutex
+```
+
+| 阶段 | 信息 / 数据放在哪 | 谁取 | 下发到哪 |
+|---|---|---|---|
+| USB 接收 | `usb_msc_slot`（lba / offset / length / state）；数据在两块 16 KiB chunk ring | TinyUSB 回调 → `usb_msc_task` | ring → 槽 |
+| 受理 | host entry（固定 tag 表）+ host mutex；`entry->request` 是 `ssd_req_s` | 前端回调 | controller submit |
+| FTL 登记 | 全局 pending 的 `groups[gi]` + `slots[]`；组游标是 die-major（run_die / run_page / run_lba） | 全局派发的 host 阶段 | wbuf / cache 序列 |
+| 数据落 FC | cache 序列：逐页拷入 FC buffer，desc 链成命令；wbuf：APPEND 时已拷入 FC buffer，窗口满 / 切换 / 空闲时编程 | group drain / `wb_handle` | FC SQ / HSQ → NAND |
+| 完成记账 | 完成回调：Journal append → L2P（CMT / line）→ BST valid_count；组 `outstanding--` | `ftl_service_pump` 抽完成 + 逐 die `ftl_service` 的写确认步 | L2P / Journal / BST |
+| 回执 | `aggregate_status` → `completion_status` → `complete_flag=1` | `usb_msc_task` | CSW 回主机，`host_io_end` 归还 |
+
+补充：
+
+- **写回执是早回执**：非 FUA 写在数据进 ring / 组受理后即可回 CSW；迟到失败置 deferred
+  error，由下一条命令上报。FUA 写把回执推迟到组完成。
+- **CLI 写**：`wr` 用 CLI 静态 pattern 缓冲，同样经 host entry → controller → FTL；
+  handler 自己泵 runtime pump 等完成。`test` 直接调 FTL 接口，用测试缓冲，不经过 USB。
+- **读路径**不同点：数据由 FTL 写进 ring 的 stage，`read_ready` 按 512 B 段置就绪位，
+  `usb_msc_task` 只交付连续前缀（见 §7.1）。
 
 ---
 
