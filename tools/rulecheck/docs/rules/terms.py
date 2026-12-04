@@ -1,7 +1,8 @@
-"""术语首次出现格式（warning，不失败）。
+"""术语首现格式与禁用机翻词检查。
 
-只检查一组常用术语：首次出现应写成 `English term (中文译名)`。
-术语表仍是各文档附录；这里只做提示，不替代人工评审。
+首现格式：`专业中文（English）`（warning）。
+禁用词：机翻/OCR 常见污染，直接 error。
+术语表本身在 docs/glossary.md，由 glossary.py 检查覆盖。
 """
 
 from __future__ import annotations
@@ -14,22 +15,55 @@ from rulecheck.docs.model import parse_document
 from rulecheck.docs.rules.layering import collect_docs
 from rulecheck.registry import Finding, Rule
 
-TERMS = (
-    "garbage collection",
-    "wear leveling",
-    "write amplification",
-    "write-back",
-    "program-before-map",
-    "deferred write completion",
-    "logical-to-physical",
-    "read disturb",
-    "predictive failure analysis",
-    "volatile write cache",
-    "read recovery",
-    "over-provisioning",
-    "super block",
-)
-BILINGUAL_RX = re.compile(r"\([^)]*[一-鿿][^)]*\)")
+TERMS = {
+    "garbage collection": "垃圾回收",
+    "wear leveling": "磨损均衡",
+    "write amplification": "写放大",
+    "write-back": "写回",
+    "program-before-map": "先编程后映射",
+    "deferred write completion": "待入账",
+    "logical-to-physical": "逻辑到物理映射",
+    "read disturb": "读干扰",
+    "predictive failure analysis": "预测性失效分析",
+    "volatile write cache": "易失写缓存",
+    "read recovery": "读恢复",
+    "over-provisioning": "预留空间",
+    "super block": "超级块",
+    "die": "裸片",
+    "flush": "缓存同步",
+    "backend": "后端",
+    "plane": "平面",
+    "block": "块",
+    "page": "页",
+    "channel": "通道",
+    "host request": "主机请求",
+    "host entry": "主机请求表项",
+    "host mutex": "主机互斥锁",
+    "group status": "组状态",
+    "completion status": "完成状态",
+    "complete flag": "完成标志",
+    "session generation": "会话代次",
+    "descriptor": "描述符",
+    "doorbell": "门铃",
+}
+
+FORBIDDEN = {
+    "模具": "die（裸片）",
+    "冲洗": "flush（缓存同步）",
+    "冲洗复位": "FLUSH 撤销",
+    "颈部": "backend（后端）",
+}
+
+INLINE_CODE_RX = re.compile(r"`[^`]*`")
+
+
+def _first_use_is_bilingual(line: str, english: str, chinese: str) -> bool:
+    """同一行是否出现 `中文（English...）`（允许缩写/说明夹在括号内）。"""
+    pattern = re.compile(
+        rf"{re.escape(chinese)}[^。；\n]{{0,20}}[（(][^）)]*{re.escape(english)}[^）)]*[）)]",
+        re.IGNORECASE,
+    )
+    return pattern.search(line) is not None
 
 
 def _check_file(root: Path, path: Path) -> list[Finding]:
@@ -37,29 +71,47 @@ def _check_file(root: Path, path: Path) -> list[Finding]:
         rel = str(path.relative_to(root))
     except ValueError:
         rel = str(path)
-    if policy.category_of(rel) != "design":
-        return []
 
     findings: list[Finding] = []
     seen: set[str] = set()
+    is_design = policy.category_of(rel) == "design"
+    is_glossary = rel == "docs/glossary.md"
+
     for doc_line in parse_document(path.read_text(encoding="utf-8", errors="ignore")):
-        if doc_line.skip or doc_line.text.lstrip().startswith(("# ", "## ", "### ", "- [")):
+        if doc_line.skip:
             continue
-        for term in TERMS:
-            if term in seen:
+
+        if not is_glossary:
+            for bad, good in FORBIDDEN.items():
+                if bad in doc_line.text:
+                    findings.append(
+                        Finding(
+                            path=path,
+                            line=doc_line.number,
+                            message=f"禁用机翻词 `{bad}`；应为 `{good}`",
+                            severity="error",
+                            category="terms",
+                        )
+                    )
+
+        if not is_design:
+            continue
+        if doc_line.text.lstrip().startswith(("# ", "## ", "### ", "- [")):
+            continue
+
+        text = INLINE_CODE_RX.sub("", doc_line.text)
+        for english, chinese in TERMS.items():
+            if english in seen:
                 continue
-            pattern = re.compile(rf"\b{re.escape(term)}\b", re.IGNORECASE)
-            match = pattern.search(doc_line.text)
-            if not match:
+            if not re.search(rf"\b{re.escape(english)}\b", text, re.IGNORECASE):
                 continue
-            seen.add(term)
-            tail = doc_line.text[match.end() :]
-            if not BILINGUAL_RX.match(tail.lstrip()):
+            seen.add(english)
+            if not _first_use_is_bilingual(text, english, chinese):
                 findings.append(
                     Finding(
                         path=path,
                         line=doc_line.number,
-                        message=f"术语 `{match.group(0)}` 首次出现应给中文译名（English (中文)）",
+                        message=f"术语 `{english}` 首现应写 `{chinese}（{english}）`",
                         severity="warning",
                         category="terms",
                     )
@@ -83,18 +135,21 @@ def selftest() -> tuple[bool, str]:
         root = Path(td)
         design = root / "docs/design/ftl_design.md"
         design.parent.mkdir(parents=True)
-        design.write_text("garbage collection (垃圾回收) 是核心。\n", encoding="utf-8")
+        design.write_text("垃圾回收（garbage collection）是核心。\n", encoding="utf-8")
         if check(root, None):
             failures.append("bilingual first use flagged")
         design.write_text("garbage collection 是核心。\n", encoding="utf-8")
-        if not check(root, None):
-            failures.append("missing translation not caught")
+        if not any("首现应写" in item.message for item in check(root, None)):
+            failures.append("missing bilingual form not caught")
+        design.write_text("模具是常见机翻。\n", encoding="utf-8")
+        if not any("禁用机翻词" in item.message for item in check(root, None)):
+            failures.append("forbidden term not caught")
     return (not failures, "; ".join(failures))
 
 
 RULE = Rule(
     rule_id="DOC-TERM",
-    title="术语首次出现格式",
+    title="术语首现格式与禁用机翻词",
     kind="doc",
     check=check,
     selftest=selftest,

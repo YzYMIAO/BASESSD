@@ -19,8 +19,8 @@ rulecheck/
     rules/refs.py        # 规则编号 / CLAUDE.md 引用
     rules/symbols.py     # 裸符号密度（warning）
     rules/template.py    # ADR 字段 + 模块七段（warning）
-    rules/terms.py       # 全称术语首次双语（warning）
-    rules/glossary.py    # 术语表核心缩写覆盖（warning）
+    rules/terms.py       # 术语首现「中文（English）」+ 禁用机翻词（error）
+    rules/glossary.py    # docs/glossary.md 核心缩写覆盖（warning）
   semantic/        # 预留：clang-tidy / clang AST 规则
   manual/          # 预留：人审判据登记
 ```
