@@ -681,14 +681,8 @@ RISK-XXX-NN | 镜像横幅（__DATE__ __TIME__）| 触发步骤 | 期望/实际 
 
 ### 12.3 术语
 
-| 中文 | 主流英文 | 说明 |
-|---|---|---|
-| 正例 / 负例 | positive / negative test case | 正常路径 / 故障或非法输入路径 |
-| 故障注入 | fault injection | 主动制造故障 |
-| 注入点 / 缝 | fault injection point / seam | 代码中允许注入的边界 |
-| 链接期包装 | link-time wrapping（`-Wl,--wrap`） | 测试构建替换符号、生产源码不动（**本仓自拟的落地方式**） |
-| 宏隔离 | compile-time isolation | `#if defined(FC_NAND_TEST_ENABLE)` 整体裁掉（**本仓自拟**） |
-| 故障目录 | fault catalog | §12.5 的分类 + 各层 seam 表 |
+测试术语（正例 / 负例 / 故障注入 / 注入点 / 链接期包装 / 宏隔离 / 故障目录）见
+[`../glossary.md`](../glossary.md)。
 
 > 「W / H 机制」是本文简写（W = wrap，H = 静态 hook），**本仓自拟**，不冒充行业术语。
 > NAND 语义（FAIL_CACHE 指提交序前一页、`7Ah` 状态字节）以 MT29F4G08 datasheet 为准

@@ -794,33 +794,8 @@ NAND die（写入时可能再叠 on-die ECC）
 
 ## 十二、术语表
 
-| 术语 | 全称 / 含义 |
-|---|---|
-| **HIL** | Host Interface Layer，主机接口层 |
-| **FTL** | Flash Translation Layer，闪存转换层 |
-| **FC** | Flash Channel Controller，闪存通道控制器（硬件） |
-| **L2P / P2L** | Logical-to-Physical / Physical-to-Logical 映射 |
-| **GC** | Garbage Collection，垃圾回收 |
-| **WL** | Wear Leveling，磨损均衡 |
-| **WAF** | Write Amplification Factor，写放大 |
-| **OP** | Over-Provisioning，预留空间 |
-| **CW** | Codeword，ECC 编解码单位 |
-| **LUN** | Logical Unit，可独立执行命令的 die |
-| **RBER/UBER** | Raw/Uncorrectable Bit Error Rate |
-| **P/E** | Program/Erase cycle，擦写次数 |
-| **SQ/CQ** | Submission/Completion Queue |
-| **PRP/SGL** | Physical Region Page / Scatter-Gather List |
-| **MSI-X** | 中断机制 |
-| **ZNS** | Zoned Namespace |
-| **FDP** | Flexible Data Placement |
-| **OCSSD** | Open-Channel SSD（已被 ZNS 取代） |
-| **BBT** | Bad Block Table |
-| **DFTL** | Demand-based FTL（页级表按需分页） |
-| **HMB** | Host Memory Buffer |
-| **分片 / sharding** | 把逻辑地址空间按固定粒度（本仓 = 1 region = 512 LBA）切给多个存储实例 |
-| **归属 / ownership** | 给定 LBA/region 或物理坐标，选出所属实例；本仓代码的 `route` 即此义 |
-| **地址交织 / interleaving** | 地址轮流分散到多个 die/channel 以获得并行；本仓 `region % DIE_MAX` 即 region 级交织 |
-| **地址翻译 / address translation** | LBA → PBA 的映射（L2P）；与“选哪个实例”是两件事 |
+统一术语表见 [`../glossary.md`](../glossary.md)。本节不再维护副本；正文首次出现按
+「专业中文（English）」书写。
 
 ---
 

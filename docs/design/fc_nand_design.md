@@ -88,8 +88,8 @@
 编解码、时序与多平面。FC 层与 NAND 层要把这套机制在一个 MCU 上实现出来，并让上层 FTL
 只看到「提交一条命令、拿回一份完成」。
 
-目标器件是单 die SLC NAND：1 通道 × 1 片选 × 1 LUN × 2 plane × 2048 block × 64 page，
-每页 4 个 code word (CW, 码字)，1 CW = 528 B（512 B 用户数据 + 16 B 保护字段），
+目标器件是单裸片（die）SLC NAND：1 通道 × 1 片选 × 1 LUN × 2 平面（plane）× 2048 块（block）× 64 页（page），
+每页 4 个码字（code word, CW），1 CW = 528 B（512 B 用户数据 + 16 B 保护字段），
 ONFI 1.0 协议。
 
 约束来自三端：
@@ -111,9 +111,9 @@ ONFI 1.0 协议。
 | P2 | 固定资源 | 命令 / 描述符 / 缓冲三池 + 空闲链表，16 位 ID 引用，分配释放 O(1)，无动态内存 |
 | P3 | 执行模型 | SQ / HSQ / CQ + 门铃式提交 + 显式服务泵；单线程轮询，不用中断推进 NAND |
 | P4 | 数据面 | 描述符链 → Dispatch 防火墙 → UOP 微码；页数据 MDMA、短传输 PIO |
-| P5 | 器件契约 | ONFI 1.0 命令表 + 器件扩展操作 + multi-plane；boot 后切 ONFI Mode 5 时序 |
+| P5 | 器件契约 | ONFI 1.0 命令表 + 器件扩展操作 + 多平面（multi-plane）；boot 后切 ONFI Mode 5 时序 |
 | P6 | 并发 | 每 LUN 一条定深 4 的 FIFO + ISSUE / WAIT / FETCH 相位机，只重叠等待时间 |
-| P7 | 可靠性 | 软件 BCH + CRC-32 + 加扰；RAID 功能代码完成但不编译（`CONFIG_FC_RAID = 0`） |
+| P7 | 可靠性 | 软件 BCH 码（BCH） + CRC-32 + 加扰；RAID 功能代码完成但不编译（`CONFIG_FC_RAID = 0`） |
 
 | 要点 | 主要章节 |
 |---|---|
@@ -216,7 +216,7 @@ NAND 公共面规则：
 | HIL | HIL 模块 + 主循环 | 主机前端、请求表示与分片（选实例）；架构见 `docs/design/hil_design.md` |
 | FTL | FTL 模块 | L2P、GC、磨损均衡、掉电恢复 |
 | FC（硬件） | **FC 模块 + NAND 模块** | 两者合起来才等于行业的一个硬件 FC |
-| DRAM | FC 缓冲池 + FTL 的 SRAM 数组 | DRAM-less：缓冲池就是片上页缓冲 |
+| DRAM | FC 缓冲池 + FTL 的 SRAM 数组 | 无 DRAM（DRAM-less）：缓冲池就是片上页缓冲 |
 
 FC 与 NAND 的分界是 FC 的内部再拆分：
 
@@ -245,7 +245,7 @@ FC 与 NAND 的分界是 FC 的内部再拆分：
 
 | 约束 | 后果 |
 |---|---|
-| 无外置 DRAM，1 MB 内 SRAM | 缓冲池即页缓冲；池深度是硬预算（§5.5） |
+| 无外置 DRAM，1 MB 内 SRAM | 缓冲池即页缓冲；池深度是硬配额（§5.5） |
 | FMC 是共享总线控制器，无 NAND 专用 DMA 请求线 | 页数据用 mem2mem MDMA，短传输仍 PIO；单通道无并行搬运（§3.9、§7.2） |
 | 无硬件 ECC 外设 | 软件 BCH；纠错能力与吞吐受 CPU 限制（§3.6） |
 | 主循环单线程、NAND 不用中断推进 | 服务泵必须显式、可重入性由单线程保证（§3.1） |
@@ -267,7 +267,7 @@ FC 与 NAND 的分界是 FC 的内部再拆分：
 | FMC 硬件后端 | 三个窗口、R/B# 轮询、MDMA/PIO 数据阶段 | §3.9 |
 | ONFI 命令表与协议属性 | OP 码、UOP 序列、属性 helper | §3.10 |
 | 器件模型、探针与器件级操作 | 几何、时序、RESET / READ_ID / 参数页 | §3.11 |
-| Multi-plane 与器件扩展操作 | two-plane、cache、copy-back、页缓冲拼装 | §3.12 |
+| Multi-plane 与器件扩展操作 | 双平面（two-plane）、cache、回拷（copy-back）、页缓冲拼装 | §3.12 |
 | 拓扑、并发与多 LUN | ISSUE / WAIT / FETCH 相位机 | §3.13 |
 | ONFI 时序模式与 FMC PCC | 时序换算与切换 | §3.14 |
 
@@ -348,7 +348,7 @@ flowchart TB
 | 主机写 | FTL 组写命令 | 编码管线、页缓冲拼装 | §4.6 |
 | cache run | FTL cache 批次 | 命令链 + 链锁 | §3.5、§4.4 |
 | 上电 | 主函数 | 初始化级联、探针、放行闩锁 | §4.1 |
-| 恢复 | FTL boot / read retry | 高优先级队列、同步等待 | §4.4 |
+| 恢复 | FTL boot / 读重试（read retry） | 高优先级队列、同步等待 | §4.4 |
 
 ---
 
@@ -387,9 +387,9 @@ flowchart TB
 
 | | 低位优先布局 | 用途 | 定义方 |
 |---|---|---|---|
-| **PAA**（physical array address，物理阵列地址） | `[cw:2][page:6][plane:1][block:11][lun]` | 芯片地址；FC 层唯一的物理地址 | MT29F4G08 的 BA6 / PA 规则，不可改 |
-| **PBA**（physical block address，物理块地址） | `[cw:2][plane:1][page:6][block:11][lun][ce:2][ch:2]` | 系统物理地址，FTL 内部使用 | 本仓自选 |
-| **LBA**（logical block address，逻辑块地址） | `[ch:ce:lun:block:page:plane:cw]` | 逻辑地址，主机寻址单位 = 512 B 扇区 | 本仓自选 |
+| **物理阵列地址（physical array address, PAA）** | `[cw:2][page:6][plane:1][block:11][lun]` | 芯片地址；FC 层唯一的物理地址 | MT29F4G08 的 BA6 / PA 规则，不可改 |
+| **物理块地址（physical block address, PBA）** | `[cw:2][plane:1][page:6][block:11][lun][ce:2][ch:2]` | 系统物理地址，FTL 内部使用 | 本仓自选 |
+| **逻辑块地址（logical block address, LBA）** | `[ch:ce:lun:block:page:plane:cw]` | 逻辑地址，主机寻址单位 = 512 B 扇区 | 本仓自选 |
 
 PBA 的字段序单独画一张（与上表逐字段一致；本器件 LUN 宽度为 0）：
 
@@ -486,7 +486,7 @@ title PAA（本器件 LUN_ADDR_WIDTH = 0，共 20 bit）
 | `[0,4)` | META：本 CW 的扇区 LBA | FC 数据路径 | ECC + 步骤 4 自洽 / 精确比对 +（加扰开启时）种子耦合 |
 | `[4,8)` | CRC-32（覆盖 USER） | FC 数据路径 | ECC——CRC 字段本身不自我覆盖 |
 | `[8,520)` | USER 512 B | FTL 搬入 | ECC + CRC-32 |
-| `[520,528)` | ECC parity | FC 数据路径 | ECC（它本身就是 ECC 的产物，没有第二层） |
+| `[520,528)` | 奇偶校验位（parity） | FC 数据路径 | ECC（它本身就是 ECC 的产物，没有第二层） |
 
 各模块处理的数据范围——**边界不同，因为各自要解决的问题不同**：
 
@@ -495,7 +495,7 @@ title PAA（本器件 LUN_ADDR_WIDTH = 0，共 20 bit）
 | CRC-32 | USER 512 B | 值写 `[4,8)` | 只保护用户数据 |
 | 加扰 | `[8,520)` | 原地 | META / CRC 必须保持明文，读路径才能自举种子（§2.6） |
 | ECC（BCH） | `[0,520)` → `[520,528)` | 输入 520 B，parity 写 8 B | 覆盖 META / CRC / USER |
-| RAID XOR | 全 528 B | 原地读 | 保护含 parity 的整条 CW |
+| RAID 异或（XOR） | 全 528 B | 原地读 | 保护含 parity 的整条 CW |
 
 - 取 USER 首址返回 USER 区首址（FTL 用）；取 CW 基址返回 CW 首址（FC 数据路径用）。
 - **加扰不含 parity**：parity 在 ECC 编码后才生成；加扰它会在解码前被 ECC 覆盖，白做。
@@ -513,7 +513,7 @@ title PAA（本器件 LUN_ADDR_WIDTH = 0，共 20 bit）
 | RAW 读 | OFF | OFF | — | 无——**刻意**（坏页也要原始数据） |
 
 **行业对照**：T10 PI / DIF 的 guard 用 CRC-16，也只盖逻辑块数据；「地址对不对」靠
-reference tag 与期望值比对，不靠 CRC——与本仓步骤 4 同一思路。判据不是「CRC 该盖哪些字节」，
+参考标签（reference tag）与期望值比对，不靠 CRC——与本仓步骤 4 同一思路。判据不是「CRC 该盖哪些字节」，
 而是「**这个字段出错时，能不能用别的手段发现**」：期望值已知 → 比对；期望值未知 →
 需要**独立**校验；字段本身无冗余 → 只能靠 ECC。
 
@@ -522,7 +522,7 @@ reference tag 与期望值比对，不靠 CRC——与本仓步骤 4 同一思�
 
 **`EMPTY` 的判据**：整条 CW（528 B）的 1 比特占比 ≥ 99%。阈值来自上界推导——
 加扰页 ≈50%，不加扰的元数据页即便 USER 全 0xFF 也必写非 FF ⇒ 上界 ≈97%，擦除页 100%；
-取 99% 既容忍擦除页读扰动，也不误判编程过的页。
+取 99% 既容忍擦除页读干扰（read disturb），也不误判编程过的页。
 
 `EMPTY` 只在**解码路径**产生：全 0xFF 不是合法 BCH 码字，解码必然失败；若不单独识别就会
 报成 `UNC`，GC 读到半写块的空洞页时会把整块误标坏块。识别在解码失败之后进行，置
@@ -678,7 +678,7 @@ FTL，边界逐渐消失。
 ④ 下发失败 / CQ 满 / 时间源缺失 → IO_ERROR；失败命令统一合成 NAND_FAIL 完成
 ```
 
-调用方三选一：主循环泵（controller 非 READY 时裸调）、FTL 实例服务（每轮 ≤ 服务预算）、
+调用方三选一：主循环泵（controller 非 READY 时裸调）、FTL 实例服务（每轮 ≤ 服务配额）、
 FTL 同步提交等待（仅结构性顺序路径：boot / format / 扫描 / CLI）。
 
 #### 3.1.5 失败语义
@@ -699,7 +699,7 @@ FTL 同步提交等待（仅结构性顺序路径：boot / format / 扫描 / CLI
 | 显式服务泵，单线程轮询 | 企业主控是硬件队列 + 固件调度器 / 中断 | MCU 无多队列硬件；显式泵使推进可确定、可重放，符合「控制器自跑」在软件里的显式化 |
 | 单一公共头 | 主控对外是一组寄存器表 | 判据是硬件 FC 寄存器表（§6.2.3）；不按「裸池原语」重构（反例见 §6.2.5） |
 | 无影子寄存器 | 主流控制器用状态寄存器 | 软硬件同源时，影子寄存器会变成第二套真值；直接读结构更短 |
-| 不把 FC 整体下沉到 FTL | DRAM-less 主控的 buffer manager 在控制器侧 | 请求自包含要求「造请求者拥有 buffer 池」（§3.7） |
+| 不把 FC 整体下沉到 FTL | 无 DRAM（DRAM-less）主控的缓冲管理器（buffer manager） 在控制器侧 | 请求自包含要求「造请求者拥有 buffer 池」（§3.7） |
 
 #### 3.1.7 常量与阈值
 
@@ -709,7 +709,7 @@ FTL 同步提交等待（仅结构性顺序路径：boot / format / 扫描 / CLI
 | 描述符池深度 | 256 | 最多 32 条满额命令同时在链 |
 | 缓冲池深度 | 128 | 最多 16 条满额命令同时持有数据 |
 | 链长上限 | 4 | 等于每 LUN FIFO 深度 |
-| 服务预算 | 4 次 FC 服务 / 轮 | 单轮不让后台饿死前台 |
+| 服务配额 | 4 次 FC 服务 / 轮 | 单轮不让后台饿死前台 |
 
 <a id="s3-2" name="s3-2"></a>
 
@@ -755,7 +755,7 @@ NAND 命令是异步的：命令、描述符与数据缓冲的生命周期跨越
    把挂链放在 buffer 分配之前，链就恒是「所有已分配 desc 的完整记录」——任何一步失败后
    沿链释放即完整回收，**不需要回滚逻辑**。代价是链上允许出现「无 buffer」的 desc，
    走链的读者必须容忍。
-2. **池闸门单点**：入池 / 出池只经池模块的闸门与账本访问器；四本账不得各自手工维护。
+2. **池闸门单点**：入池 / 出池只经池模块的闸门与账本访问器；块池账本不得各自手工维护。
 3. **ID 唯一且可校验**：16 位 ID，全 1 为无效；ID→指针只在 FC 内部发生。
 4. **命令释放幂等**：FREE 状态重复释放允许；越界或仍在飞的命令由闸门拒绝且不释放资源。
 
@@ -802,7 +802,7 @@ buffer 已归还、引用已失效。
 
 | 方案 | 判据 | 结论 |
 |---|---|---|
-| `buffer_id` + ID 池 | 生命周期有主：buffer 池是唯一 owner，ID 在池内可校验 | **采用** |
+| `buffer_id` + ID 池 | 生命周期有主：buffer 池是唯一归属，ID 在池内可校验 | **采用** |
 | 裸数据指针 | 上层持指针跨异步完成，完成时 buffer 可能已归还（UAF） | 否决 |
 | 双模（ID 或指针二选一） | 两套生命周期语义并存，调用点必须知道自己在哪一档 | 否决 |
 
@@ -827,7 +827,7 @@ buffer 已归还、引用已失效。
 
 **① IU 的大小由 page / 每页码字数决定，不是固定的 4 KiB。**
 - 主流 16 KiB page 常见 4 个 4 KiB LDPC 码字（SM2264、SM2268XT、DERA EMEI 等
-  4 KB codeword 控制器）；8 / 16 KiB page 使用 2 KB 或 4 KB 码字的分法也存在。
+  4 KB 码字（codeword）控制器）；8 / 16 KiB page 使用 2 KB 或 4 KB 码字的分法也存在。
 - 本仓 2 KiB page / 4 = 512 B；器件要求 4-bit / 512 B 的 ECC 也落在同一粒度。
   **IU = 512 B 与主流是同一比例**（page / 每页码字数）；4 KiB 只是 16 KiB page 下的
   具体值，不是判据本身。
@@ -865,7 +865,7 @@ buffer 已归还、引用已失效。
 - 随机访问的主要单位不再是 IU（例如 IU 变大、访问整页化）时重新评估。
 
 **行业依据**：主控的 ECC buffer + 数据缓冲结构见 Intel NAND 控制器的 ECC buffer /
-读 FIFO / 写 FIFO、Qualcomm NAND 控制器的内部码字缓冲 + 页级 DMA、Macronix ECC engine
+读 FIFO / 写 FIFO、Qualcomm NAND 控制器的内部码字缓冲 + 页级 DMA、Macronix ECC 引擎（ECC engine）
 的按 steps 批量 DMA。协议层的 T10 PI / DIF（§2.4）把 guard / tag 定义为独立字段，
 但控制器仍把它们与用户数据一起放在码字缓冲里送 NAND——**语义分离不等于 RAM 必须
 两块缓冲**。
@@ -954,7 +954,7 @@ buffer 已归还、引用已失效。
 | 位 | 名 | 含义 |
 |---|---|---|
 | 0 | `FC_CMD_STATUS_NAND_FAIL` | 70h FAIL（后一次读状态） |
-| 1 | `FC_CMD_STATUS_FAIL_CACHE` | 70h FAILC（上一页 cache program） |
+| 1 | `FC_CMD_STATUS_FAIL_CACHE` | 70h FAILC（上一页缓存编程（cache program）） |
 | 2 | `FC_CMD_STATUS_TIMEOUT` | 忙等超时 |
 | 3 | `FC_CMD_STATUS_DATA_ERROR` | 任一 CW：UNC / CRC / RAID（类别看 desc） |
 | 4 | `FC_CMD_STATUS_META_ERROR` | 任一 CW：META |
@@ -1208,7 +1208,7 @@ flowchart TB
 | 填充轮次 + 每 LUN 保序 | 主控调度器按通道 / die 并行 | 单通道下保序是硬件顺序的软件表达；多 LUN 时按 die 并发（§3.13） |
 | HSQ 优先只影响扫描顺序 | 主流按 QoS / 优先级仲裁 | 不抢已进 FIFO 的命令，避免同 LUN 顺序倒挂 |
 | 链 = 连续槽 + 跨轮次锁 | 主流描述符链本身即原子单元 | 本仓 FIFO 是软件定深队列，链必须靠锁维持连续性 |
-| 无 busy 表 | 主流有 per-channel busy 寄存器 | 「忙」可从 LUN 剩余槽查询导出，第二份表必然漂移 |
+| 无 busy 表 | 主流有每通道（channel）busy 寄存器 | 「忙」可从 LUN 剩余槽查询导出，第二份表必然漂移 |
 | 不做读写混合 QoS | 企业级做读写调度 | 单 LUN 下无第二个 LUN 可切，保护近乎无效（§7.2） |
 
 #### 3.5.7 常量与阈值
@@ -1262,7 +1262,7 @@ NAND 介质会出错：随机位错、误纠、地址错位、系统性图样。
 调这些原语就能验算法，不必建链，也不必用配置位组合出「只开 CRC」这类状态。
 ECC 配置由引擎自身持有，原语不带配置参数——管线与单测看到同一个入口。
 
-⚠ 留在管线里（原语覆盖不到）的：gate 判断、全成功分支、链遍历、META 写回、
+⚠ 留在管线里（原语覆盖不到）的：准入控制（admission control）判断、全成功分支、链遍历、META 写回、
 状态赋值、错误码透传——这些要验必须建链。
 
 ⚠ **提交出去的命令绝不能再手工调这些原语**：FC 自己会跑整条管线，重复编码 = 数据损坏。
@@ -1725,7 +1725,7 @@ UOP 引擎只描述「做什么」，不描述「怎么写寄存器」。平台�
 | 数据窗口 | FMC 数据基址 |
 | 命令窗口 | 基址 + 命令线偏移 |
 | 地址窗口 | 基址 + 地址线偏移 |
-| R/B# 端口 / 引脚 | 本 target 的忙闲输入 |
+| R/B# 端口 / 引脚 | 本目标（target）的忙闲输入 |
 
 时序配置（PCC）不在配置结构里——它是 FMC 寄存器，由板级模块在初始化时按器件时序表换算并
 写死（§3.14）。
@@ -1937,7 +1937,7 @@ two-plane cache 码全部来自器件 datasheet（§3.12）。文档与代码不
 
 **目标表**按 (ch, ce) 记录探测成功的器件；**引擎放行闩锁**控制命令提交是否放行：
 
-| 门控 | 位置 | 作用 |
+| 准入控制 | 位置 | 作用 |
 |---|---|---|
 | 放行闩锁 | NAND 引擎 | 提交 / 链提交的放行条件；轮询不检查 |
 | controller 状态 | 主循环 | 非 READY = 裸 FC 服务；READY = 全局泵 + 逐实例服务 |
@@ -1980,7 +1980,7 @@ two-plane cache 码全部来自器件 datasheet（§3.12）。文档与代码不
 |---|---|---|
 | 驱动只做「板怎么接」 | 主流器件驱动也含命令序列 | 命令序列集中在协议表，换器件只换几何 / 时序 / ID；序列复用 |
 | 探针绕过队列 | 主控启动期也有旁路通道 | 队列尚未放行；探针必须能先于 FC 提交可用 |
-| 双门控（放行 + controller 状态） | 主控有独立的「通道使能」与「固件就绪」 | 两个语义不同：前者放行硬件命令，后者切主循环行为 |
+| 双重准入控制（放行 + controller 状态） | 主控有独立的「通道使能」与「固件就绪」 | 两个语义不同：前者放行硬件命令，后者切主循环行为 |
 
 #### 3.11.7 常量与阈值
 
@@ -2418,8 +2418,8 @@ flowchart TB
 | 参数页 | 最高 | 器件自报几何 / 时序，无法重建，只能从硅片读 |
 | 块信息 | 第二 | 每 plane 4 KB 备份；数据未被覆盖时恢复 |
 | FTL 目录 | 第三 | 大量块信息的主要来源 |
-| Checkpoint | 高 | 电压差失败后的第二落点 |
-| Journal | 中 | 损坏时块信息接管 |
+| 检查点（Checkpoint） | 高 | 电压差失败后的第二落点 |
+| 日志（Journal） | 中 | 损坏时块信息接管 |
 | FTAB | 低 | 仅在 Journal 损坏且目录不可用时参与 |
 | 主机数据 | — | 不可重建 |
 
@@ -2452,7 +2452,7 @@ runtime pump 的顺序：
 |---|---|---|
 | ① | 全局泵 | FC 服务（≤ 4 次）+ FTL 完成排空 |
 | ② | 实例服务 | 每实例：元数据池 / 确认结算 / 补发 / 后台调度 |
-| ③ | controller 服务 | FLUSH / TRIM 异步命令推进 |
+| ③ | controller 服务 | 缓存同步（FLUSH）/ 解除映射（TRIM）异步命令推进 |
 | ④ | USB MSC 任务 → USB 设备任务 | 先检查在飞请求，再跑协议栈 |
 | ⑤ | timer 调度 | CP / GC / BBT / 状态周期任务 |
 
@@ -2593,7 +2593,7 @@ flowchart TB
 | 3 | FC 服务 ① | 先推进 NAND（首轮无完成） |
 | 4 | FC 服务 ② | 扫描队列，按 LUN 剩余槽取命令 |
 | 5 | single → 请求构建 | 置 ACTIVE；构建请求 |
-| 6 | dispatch 提交 | 门控通过 → 入 per-LUN FIFO → 加载型任务 |
+| 6 | dispatch 提交 | 准入控制通过 → 入 per-LUN FIFO → 加载型任务 |
 | 7 | 下一轮 poll | 队头事务发起（加载型）→ ISSUE |
 | 8 | UOP 引擎 | 00h / 地址 / 30h / CONFIRM → END |
 | 9 | 逐 LUN 推进 | 等最短忙期到点，切等待型 + 取数型 |
@@ -2994,8 +2994,8 @@ classDiagram
 
 | 形态 | 提交 | 完成 | 描述符 |
 |---|---|---|---|
-| NVMe | SQ 写命令 + doorbell | CQ + MSI-X | PRP / SGL |
-| eMMC CMDQ | Task Descriptor List（CMD44 / 45） | Task 完成 + 中断 | 数据地址 / 方向 / 块数 |
+| NVMe | SQ 写命令 + 门铃（doorbell） | CQ + MSI-X | PRP / SGL |
+| eMMC CMDQ | 任务描述符列表（Task Descriptor List，CMD44 / 45） | Task 完成 + 中断 | 数据地址 / 方向 / 块数 |
 | OCSSD / ZNS | 裸写指针 / zone 追加 | 完成队列 | 极简，设备侧几乎无 FTL |
 
 共同点：设备侧固件拿到的是**已解析的请求**（地址 + 数据缓冲 + 操作类型）；「访问哪些物理单元」
@@ -3134,7 +3134,7 @@ FC 模块与 NAND 模块的分界是 **FC 的内部再拆分**：
 
 | 维度 | 行业做法 | 本仓限制 | 选择与代价 |
 |---|---|---|---|
-| L2P 表 | DRAM 常驻全表 | 无 DRAM | 全表落 NAND，片上用 region cache + CLOCK 替换；miss 时读一个 region |
+| L2P 表 | DRAM 常驻全表 | 无 DRAM | 全表落 NAND，片上用映射区间（region）缓存 + CLOCK 替换；miss 时读一个 region |
 | 通道并行 | 命令级并发 | 单条并行总线 | ISSUE / WAIT / FETCH 软件近似：只重叠等待时间，不并行搬数据 |
 | ECC | 硬件 LDPC 引擎 | MCU 无 ECC 外设 | 软件 BCH；吞吐受 CPU 限制，纠错能力只够 SLC |
 | 数据搬移 | per-channel DMA | 无专用请求线 | 页数据 mem2mem MDMA；短传输 PIO；无 per-channel DMA |
@@ -3247,28 +3247,7 @@ MPU 区、DMA、事务级 target id、每通道 R/B# 中断（§3.13.4）。
 
 ### 8.D 术语表
 
-| 缩写 | 全称 | 含义 |
-|---|---|---|
-| HIL | Host Interface Layer (主机接口层) | 协议解析、队列管理、完成回执 |
-| FTL | Flash Translation Layer (闪存转换层) | 映射、GC、掉电恢复 |
-| FC | Flash Channel Controller (闪存通道控制器) | 本仓用软件复现的硬件控制器 |
-| L2P | logical-to-physical (逻辑到物理映射表) | 逻辑地址 → 物理地址的映射 |
-| PAA | physical array address (物理阵列地址) | FC 层唯一的芯片内地址；不含 ch / ce |
-| PBA | physical block address (物理块地址) | 系统物理地址，FTL 内部使用；带 ch / ce |
-| LBA | logical block address (逻辑块地址) | 主机寻址单位，512 B 扇区 |
-| CW | codeword (码字) | 528 B 编解码单位：META + CRC + USER + ECC parity |
-| META | metadata (元数据) | 每个 CW 前 4 字节，存该 CW 的扇区 LBA |
-| SB | super block (超级块) | 跨 plane 的逻辑擦除单元 |
-| BBT | bad block table (坏块表) | 坏块记录 |
-| GC | garbage collection (垃圾回收) | 回收无效页、搬移有效页 |
-| WL | wear leveling (磨损均衡) | 均衡各块擦写次数 |
-| CP | checkpoint (检查点) | 映射表与状态的周期落盘 |
-| VWC | volatile write cache (易失写缓存) | 写先回执、后落盘的缓存语义 |
-| ECC | error correction code (纠错码) | 本仓为软件 BCH |
-| RAID | redundant array of independent disks (独立磁盘冗余阵列) | 本仓为 CW 间 XOR 条带 |
-| ONFI | Open NAND Flash Interface (NAND 开放接口标准) | 命令集与时序标准 |
-| LUN | logical unit number (逻辑单元号) | 器件内独立寻址单元 |
-| CE | chip enable (片选) | 器件级选通信号 |
-| R/B# | Ready/Busy# (忙闲输出) | 低 = 忙 |
+统一术语表见 [`../glossary.md`](../glossary.md)。本节不再维护副本；正文首次出现按
+「专业中文（English）」书写。
 
 <!-- /doc-policy -->

@@ -2024,9 +2024,8 @@ threshold 是磨损差值，不是固定周期。
 
 #### 4.9.1 定义与口径
 
-- **OP（over-provisioning）**：物理容量中**不暴露给 host** 的部分，用作 GC 腾挪、
-  坏块替换、元数据、WL 余量。
-- **WAF（write amplification factor）**：实际写入 NAND 的数据量 / host 写入量。
+预留空间（over-provisioning, OP）与写放大（write amplification factor, WAF）的术语
+定义见 [`../glossary.md`](../glossary.md)；本节只给口径与公式。
 
 ```text
 OP  = (物理可用块 − 用户可见块) / 物理可用块

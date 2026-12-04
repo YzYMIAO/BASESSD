@@ -26,6 +26,7 @@
 | 风险、缺口、验证状态 | `design/known_open_items.md` | 设计文档不写编号，只在「限制」章链接 |
 | 版本决策史、被否方案 | `design/revision_history/` | 设计文档不写日期、版本号、变更叙事 |
 | 测试用例、上板结果、吞吐 | `*_ut_design.md` / `guides/testing_guide.md` | 设计文档不写测量值 |
+| 专业术语 / 中英对照 / 禁用机翻 | `docs/glossary.md` | 设计文档只链接，不维护副本 |
 
 ## 3. 文档类型与写法
 
@@ -104,15 +105,16 @@
 
 ### 6.1 首次出现格式
 
-`English term (中文专业译名)`：
+`专业中文译名（English term）`：
 
-- 名词：`garbage collection (垃圾回收)`、`wear leveling (磨损均衡)`、
-  `write amplification (写放大)`；
-- 动作 / 策略：`write-back (写回)`、`program-before-map (先编程后映射)`、
-  `deferred write completion (待入账)`；
-- 缩写：`logical-to-physical (L2P) mapping (逻辑到物理映射)`，后续可单用 `L2P`。
+- 名词：`垃圾回收（garbage collection）`、`磨损均衡（wear leveling）`、
+  `写放大（write amplification）`；
+- 动作 / 策略：`写回（write-back）`、`先编程后映射（program-before-map）`、
+  `待入账（deferred write completion）`；
+- 缩写：`逻辑到物理映射（logical-to-physical, L2P）`，后续可单用 `L2P`。
 
-首次出现给双语，其后可用英文或中文，但**同一文档内保持一致**。
+首次出现给双语，其后可用英文或中文，但**同一文档内保持一致**。术语与禁用机翻见
+[`../glossary.md`](../glossary.md)。
 
 ### 6.2 自造词
 
@@ -123,7 +125,7 @@
 ### 6.3 一致性
 
 - 一个概念只保留一个规范译名；同义词只保留一个。
-- 附录术语表是权威；正文第一次出现给双语，后续按术语表。
+- [`../glossary.md`](../glossary.md) 是权威；正文第一次出现给双语，后续按术语表。
 - 禁止无定义混用：`region` / `区域`、`block` / `块`、`page` / `页`。
 - 大小写：普通名词小写；专有名按官方写法；复合形容词用连字符
   （`write-back cache (写回缓存)`），动词短语不用（`write back (写回)`）。
@@ -554,8 +556,8 @@ warning 不阻塞 `docs-check`；`--strict` 可升级为失败：
 - `DOC-SYMBOL`：一行 ≥3 个裸符号的密度提示 + `tools/doc_symbols_allow.txt` + 段内例外；
 - `DOC-ADR`：ADR 字段完整性；
 - `DOC-MODULE`：模块七段模板完整性；
-- `DOC-TERM`：常用术语首次出现的中文译名（全称术语；缩写由术语表负责）；
-- `DOC-GLOSSARY`：术语表必须覆盖核心缩写（L2P / PBA / PAA / META / SB / BBT / GC / WL / CP / VWC）；
+- `DOC-TERM`：常用术语首次出现的「中文（English）」格式（warning）；禁用机翻词为 error；
+- `DOC-GLOSSARY`：`docs/glossary.md` 必须覆盖核心缩写（L2P / PBA / PAA / META / SB / BBT / GC / WL / CP / VWC）；
 - `DOC-LINK`：内部链接与锚点（归档跳过）。
 
 ```sh
@@ -578,7 +580,7 @@ python3 tools/check_docs.py --path docs/design/ftl_design.md --strict
 
 1. **附录常量表**：保留所有能解释策略的常量（名称 / 值 / 语义），重点是提升可读性、
    不重复字段表、不冗余。
-2. **术语表**：留在各设计文档附录，不单独建 `docs/glossary.md`。
+2. **术语表**：集中在 `docs/glossary.md`；各设计文档只链接，不维护副本。
 3. **不拆分** FTL 设计文档。
 
 ### 15.2 裸标识符检查

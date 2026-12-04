@@ -18,6 +18,7 @@
 | 断言 / 日志 / 故障捕获 / CLI | `design/common/`：`assertion_guidelines.md`、`logging.md`、`fault_capture.md`、`cli.md` |
 | C 编码规则细则 | `guides/coding_rules.md`（H1~H53 细则）+ `guides/coding_rules_generic.md`（通用 15 章） |
 | 写 / 审文档 | `guides/doc_authoring.md`（分层、模板、术语、引用、图表、可读性）→ `guides/mermaid_authoring.md`（GitHub 渲染约束与排障） |
+| **专业术语 / 中英对照 / 禁用机翻** | `glossary.md`（全仓唯一术语表；正文首现按「专业中文（English）」） |
 | 技能分层 / 维护 skill | `.claude/skill-collection/README.md` → `docs/skill-map.md` |
 | 设计原则 / 学习 | `design/storage_controller_design.md`（设计要点手册）；CW 布局事实见 `design/ftl_design.md` §2.1/§2.2 |
 | **存储主控 SoC 介绍** | `design/controller_target_features.md`（硬件功能块 + FTL/固件功能块 + 消费/企业差异 + 当前平台案例 + 候选平台） |
@@ -40,6 +41,7 @@ docs/
 ├── design/                    ← 主设计 + common/ 公共设施 + revision_history/ 决策史 + known_open_items / known_closed_items（阅读顺序见 design/README.md）
 ├── guides/                    ← 环境 / 调试 / 开源发布 / USB 上板验证 / 测试方法指南（非设计）
 ├── reference/                 ← 资料区：论文 / 网页链接清单（不含 PDF/HTML 原文）
+├── glossary.md                ← 存储领域术语表（中英对照 + 禁用机翻）
 ├── architecture.md            ← 软件架构总览
 ├── boot_flow.md               ← 固件启动流程（复位 → main）
 └── hardware_contract.md       ← 硬件契约（STM32H743 + MT29F4G08，含 NAND 组织模型）

@@ -16,6 +16,7 @@
 | 平台 / 移植 | `platform_design.md` | — | — |
 | 测试通用方法 | `../guides/testing_guide.md`（§12 = 负例与注入框架） | — | — |
 | 公共设施 / 横切规则 | [`common/README.md`](common/README.md)（assert / fault / logging / cli / timer / munit） | — | `common/munit_adapter.md` |
+| 术语 / 中英对照 | [`../glossary.md`](../glossary.md)（专业中文（English）/ 禁用机翻） | — | — |
 | 设计原则 / 学习 | `storage_controller_design.md`（设计要点手册） | — | — |
 | **存储主控 SoC 介绍** | `controller_target_features.md`（硬件功能块 + FTL/固件功能块 + 消费/企业差异 + 当前平台案例 + 候选平台） | — | — |
 

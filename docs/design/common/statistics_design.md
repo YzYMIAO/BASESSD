@@ -54,13 +54,8 @@ l2p_cache_stats_s  ──base──┐   { "hit_count", off, U32, COUNTER }  ┌
 
 ## 3. 术语
 
-| 术语 | 含义 |
-|---|---|
-| group | 一个模块（或一个实例）的一组统计 |
-| name table | 组内的字段描述：名字、相对 base 的偏移、宽度、种类 |
-| counter | 单调累计；`stats --clear` 只清这一类 |
-| gauge | 瞬时值（如 `command_used`、`free_count`），**不清零**、由 owner 维护 |
-| registry | 中央注册表：只存 group 描述（指针 + 名字表），不存值 |
+统计框架术语（统计组 / 名字表 / 计数器 / 瞬时值 / 注册表）见
+[`../../glossary.md`](../../glossary.md)。
 
 ---
 
