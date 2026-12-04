@@ -55,6 +55,26 @@ typedef struct CACHE_READ_BUILD_S
     DWORD       n_pairs;
 } cache_read_build_s;
 
+/* cache program（流式写序列）
+ *
+ * 写序列的 START（49h FIRST）只在序列头，END（48h）只在断点；窗口之间全 44h。
+ * 页的**最终结论滞后一页**：第 i 页由第 i+1 条命令的 FAIL_CACHE 确认，最后一页
+ * 由 END 的 FAIL 确认（见 ftl_cache_write_member_finish）。
+ */
+
+// 一个写窗口的构建上下文；只在 ftl_cache_write_try 内使用。
+typedef struct CACHE_WRITE_BUILD_S
+{
+    fc_cmd_s *cmds[FTL_CACHE_WRITE_MAX_PAGES];
+    DWORD     pba[FTL_CACHE_WRITE_MAX_PAGES][PLANE_NUM];
+    BYTE      pend_idx[FTL_CACHE_WRITE_MAX_PAGES];
+    BYTE      n_cmd;
+    BYTE      n_alloc;
+    BYTE      n_pend;
+    DWORD     copy_batch; /* 本窗口异步拷贝批次号（0 = 无） */
+    DWORD     lba_step;   /* 同一 die 相邻页的 LBA 步长（单 die = FTL_LBA_PER_PAIR） */
+} cache_write_build_s;
+
 /* route 2：L2P 归属 = region owner；readiness / inflight / prefetch 都按 owner cache，
  * 不能拿 data die 的 cache（两者可以不同）。 */
 static BOOL cache_l2p_resident(DWORD lba)
@@ -80,26 +100,6 @@ static void cache_prefetch_region(DWORD global_region)
         SSD_DISCARD(l2p_region_prefetch(cache, global_region));
     }
 }
-
-/* cache program（流式写序列）
- *
- * 写序列的 START（49h FIRST）只在序列头，END（48h）只在断点；窗口之间全 44h。
- * 页的**最终结论滞后一页**：第 i 页由第 i+1 条命令的 FAIL_CACHE 确认，最后一页
- * 由 END 的 FAIL 确认（见 ftl_cache_write_member_finish）。
- */
-
-// 一个写窗口的构建上下文；只在 ftl_cache_write_try 内使用。
-typedef struct CACHE_WRITE_BUILD_S
-{
-    fc_cmd_s *cmds[FTL_CACHE_WRITE_MAX_PAGES];
-    DWORD     pba[FTL_CACHE_WRITE_MAX_PAGES][PLANE_NUM];
-    BYTE      pend_idx[FTL_CACHE_WRITE_MAX_PAGES];
-    BYTE      n_cmd;
-    BYTE      n_alloc;
-    BYTE      n_pend;
-    DWORD     copy_batch; /* 本窗口异步拷贝批次号（0 = 无） */
-    DWORD     lba_step;   /* 同一 die 相邻页的 LBA 步长（单 die = FTL_LBA_PER_PAIR） */
-} cache_write_build_s;
 
 /* ── batch ── */
 

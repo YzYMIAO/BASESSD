@@ -477,7 +477,9 @@ BOOL ftl_debug_dump(const char *module)
             }
         }
         LOGI_IF(flt.all || flt.cache, LOG_TAG_FTL "DBG d=%hhu cache load=%hhu flush=%hhu cmt=%lu cmt_owner=%lu persisted=%lu flags def=%d bg=%d l2p=%d md=%d\r\n", die, f->cache->inflight.load, f->cache->inflight.flush, f->cache->stats.cmt_dirty, (die < FTL_DIE_MAX) ? f->cache->cmt_dirty_owner[die] : 0U, jrn_persisted_seq(f->journal), f->dev->flags.deferred_error, f->dev->flags.bg_suspend, f->dev->flags.l2p_defer, f->dev->flags.md_load_failed);
+#if SSD_STATS_ENABLE
         LOGI_IF(flt.all || flt.cache, LOG_TAG_FTL "DBG d=%hhu cache defer inflight=%lu resource=%lu md_slot=%lu build=%lu submit=%lu cmt_wb=%lu\r\n", die, f->cache->stats.flush_defer_inflight, f->cache->stats.flush_defer_resource, f->cache->stats.flush_defer_md_slot, f->cache->stats.flush_defer_build, f->cache->stats.flush_defer_submit, f->cache->stats.cmt_wb_defer);
+#endif
 
         if (flt.all || flt.cache)
         {

@@ -7,9 +7,10 @@
 #include "controller.h"
 
 #include "assertion.h"
-#include "delay.h"    /* delay_now_ms：请求级 deadline */
+#include "delay.h"    /* delay_time_now_us：请求延迟统计 */
 #include "lifetime.h" /* 终身计数：FLUSH / TRIM 成功计数 */
 #include "log.h"
+#include "timer.h" /* timer_deadline_s / timer_time_due：请求级 deadline */
 
 #include <stddef.h>
 #include <string.h>
@@ -63,7 +64,7 @@ static void ssd_controller_flush_service(ssd_ctl_s *controller)
 }
 
 /**
- * @brief 以给定状态完成当前 TRIM 请求并清空 trim_req。
+ * @brief 以给定状态完成当前 TRIM 请求并清空 trim.req。
  *
  * @param controller Controller 上下文
  * @param status     回执状态
@@ -71,9 +72,9 @@ static void ssd_controller_flush_service(ssd_ctl_s *controller)
 static void ssd_controller_trim_complete(ssd_ctl_s *controller, ssd_status_e status)
 {
     /* 已超时的请求保留 host 侧 TIMEOUT，不被迟到完成覆盖。 */
-    if (controller->trim_req->timed_out == false)
+    if (controller->trim.req->timed_out == false)
     {
-        ssd_request_complete_now(controller->trim_req, status);
+        ssd_request_complete_now(controller->trim.req, status);
 #if SSD_STATS_ENABLE
         if (status != SSD_STATUS_OK)
         {
@@ -86,39 +87,39 @@ static void ssd_controller_trim_complete(ssd_ctl_s *controller, ssd_status_e sta
         }
     }
 #if SSD_STATS_ENABLE
-    ssd_request_note_latency(controller->trim_req);
+    ssd_request_note_latency(controller->trim.req);
 #endif
-    controller->trim_req     = NULL;
-    controller->trim_started = false;
+    controller->trim.req     = NULL;
+    controller->trim.started = false;
 }
 
 /**
- * @brief 按 die 段推进在飞 TRIM（begin/step），全部完成时回执 trim_req。
+ * @brief 按 die 段推进在飞 TRIM（begin/step），全部完成时回执 trim.req。
  *
  * @param controller Controller 上下文
  */
 static void ssd_controller_trim_service(ssd_ctl_s *controller)
 {
-    if (controller->trim_req == NULL)
+    if (controller->trim.req == NULL)
     {
         return;
     }
 
-    const DWORD end = controller->trim_req->start_lba + controller->trim_req->block_count;
+    const DWORD end = controller->trim.req->start_lba + controller->trim.req->block_count;
 
-    if (controller->trim_lba >= end)
+    if (controller->trim.lba >= end)
     {
         ssd_controller_trim_complete(controller, SSD_STATUS_OK);
         return;
     }
 
-    const DWORD run_end = ssd_controller_die_run_end(controller->trim_lba, end);
-    ftl_ctx_s  *tftl    = ftl_ctx_get(ftl_lba_region_owner_die(controller->trim_lba));
+    const DWORD run_end = ssd_controller_die_run_end(controller->trim.lba, end);
+    ftl_ctx_s  *tftl    = ftl_ctx_get(ftl_lba_region_owner_die(controller->trim.lba));
 
-    if (!controller->trim_started)
+    if (!controller->trim.started)
     {
-        const DWORD        lba   = controller->trim_lba;
-        const DWORD        count = run_end - controller->trim_lba;
+        const DWORD        lba   = controller->trim.lba;
+        const DWORD        count = run_end - controller->trim.lba;
         const ftl_status_e bst   = ftl_trim_begin(tftl, lba, count);
 
         if (bst == FTL_AGAIN)
@@ -130,7 +131,7 @@ static void ssd_controller_trim_service(ssd_ctl_s *controller)
             ssd_controller_trim_complete(controller, SSD_STATUS_IO_ERROR);
             return;
         }
-        controller->trim_started = true;
+        controller->trim.started = true;
     }
 
     const ftl_status_e st = ftl_trim_step(tftl);
@@ -145,10 +146,10 @@ static void ssd_controller_trim_service(ssd_ctl_s *controller)
         return;
     }
 
-    controller->trim_started = false;
-    controller->trim_lba     = run_end;
+    controller->trim.started = false;
+    controller->trim.lba     = run_end;
 
-    if (controller->trim_lba >= end)
+    if (controller->trim.lba >= end)
     {
         ssd_controller_trim_complete(controller, SSD_STATUS_OK);
     }
@@ -275,12 +276,12 @@ ssd_status_e ssd_controller_init(ssd_ctl_s *controller, ftl_ctx_s *const *lun_by
 #endif
 
     controller->flush_req    = NULL;
-    controller->trim_req     = NULL;
-    controller->trim_lba     = 0U;
-    controller->trim_started = false;
+    controller->trim.req     = NULL;
+    controller->trim.lba     = 0U;
+    controller->trim.started = false;
     controller->host_lba_max = FTL_LBA_MAX;
 
-    memset(&controller->host_req_table, 0, sizeof(controller->host_req_table));
+    ssd_host_io_table_init(&controller->host_req_table);
 
     /* 重复 init：状态机忽略 READY→INITIALIZING，成功时保持 READY；这里只清空
      * 请求表（供 UT / 设备重初始化使用）。 */
@@ -329,7 +330,7 @@ BOOL ssd_controller_is_complete(const ssd_req_s *request)
 {
     ASSERT(request != NULL);
 
-    const BOOL complete = (request->complete_flag != 0U);
+    const BOOL complete = (request->complete_flag != false);
 
     return complete;
 }
@@ -348,7 +349,7 @@ BOOL ssd_controller_request_can_release(const ssd_ctl_s *controller, const ssd_r
 
     const BOOL group_done = (request->group_done != false);
     const BOOL flush_done = (controller->flush_req != request);
-    const BOOL trim_done  = (controller->trim_req != request);
+    const BOOL trim_done  = (controller->trim.req != request);
 
     switch (request->opcode)
     {
@@ -450,13 +451,15 @@ ssd_status_e ssd_controller_submit(ssd_ctl_s *controller, ssd_req_s *request)
     /* 主机 IO 到来后的后台让归属 ftl_service 的档位判定（pending/groups → IDLE/
      * NORMAL/BUSY）承担；Controller 只负责受理，不维护调度钩子。 */
 
-    /* 清零完成标志 / 状态聚合 / deadline */
-    request->complete_flag     = 0U;
+    /* 清零完成标志 / 状态聚合；重新 arm 命令执行 deadline */
+    request->complete_flag     = false;
     request->completion_status = SSD_STATUS_OK;
     request->group_status      = SSD_STATUS_OK;
     request->group_done        = false;
-    request->start_ms          = delay_now_ms();
     request->timed_out         = false;
+
+    const DWORD now_ms = platform_now_ms();
+    timer_deadline_arm(&request->deadline, now_ms, SSD_REQUEST_TIMEOUT_MS);
 
     /* 组装 IO 请求模板（lba/buffer 由各路径覆盖）。
      * status_out 是 FTL 组完成写入口；指向 group_status，由 group_complete 回调在未超时时
@@ -539,7 +542,7 @@ ssd_status_e ssd_controller_submit(ssd_ctl_s *controller, ssd_req_s *request)
             /* TRIM 是**异步命令**：submit 只登记范围，ssd_controller_service 每轮
              * 按 die 段调 ftl_trim_begin/step；完成后置 complete_flag。
              * 单飞行：同类请求已有一条在飞时返回 BUSY。 */
-            if (controller->trim_req != NULL)
+            if (controller->trim.req != NULL)
             {
                 ssd_request_complete_now(request, SSD_STATUS_BUSY);
                 return SSD_STATUS_BUSY;
@@ -555,9 +558,9 @@ ssd_status_e ssd_controller_submit(ssd_ctl_s *controller, ssd_req_s *request)
                 return SSD_STATUS_OUT_OF_RANGE;
             }
 
-            controller->trim_req       = request;
-            controller->trim_lba       = request->start_lba;
-            controller->trim_started   = false;
+            controller->trim.req       = request;
+            controller->trim.lba       = request->start_lba;
+            controller->trim.started   = false;
             request->completion_status = SSD_STATUS_OK;
 #if SSD_STATS_ENABLE
             ssd_request_note_cmd(request->opcode);
@@ -613,14 +616,16 @@ void ssd_controller_service(ssd_ctl_s *controller)
     ASSERT(controller != NULL);
 
     /* 请求级 deadline：FLUSH 可撤销；TRIM 没有 host 侧 cancel 接口，超时后
-     * 中止该 LUN 后端的 TRIM job 并立即摘掉 trim_req（前端据此 reclaim）。 */
-    const DWORD now_ms = delay_now_ms();
+     * 中止该 LUN 后端的 TRIM job 并立即摘掉 trim.req（前端据此 reclaim）。 */
+    const DWORD now_ms = platform_now_ms();
 
     if (controller->flush_req != NULL)
     {
-        if ((controller->flush_req->timed_out == false) && (ssd_request_expired(controller->flush_req->start_ms, now_ms) != false))
+        if ((controller->flush_req->timed_out == false) && (timer_deadline_expired(&controller->flush_req->deadline, now_ms) != false))
         {
-            LOGW(LOG_TAG_CTRL "FLUSH timeout %lums\r\n", (now_ms - controller->flush_req->start_ms));
+            const DWORD overdue_ms = now_ms - controller->flush_req->deadline.at;
+
+            LOGW(LOG_TAG_CTRL "FLUSH timeout (overdue %lums)\r\n", overdue_ms);
             ssd_request_mark_timeout(controller->flush_req);
         }
 
@@ -630,27 +635,29 @@ void ssd_controller_service(ssd_ctl_s *controller)
         }
     }
 
-    if (controller->trim_req != NULL)
+    if (controller->trim.req != NULL)
     {
-        if ((controller->trim_req->timed_out == false) && (ssd_request_expired(controller->trim_req->start_ms, now_ms) != false))
+        if ((controller->trim.req->timed_out == false) && (timer_deadline_expired(&controller->trim.req->deadline, now_ms) != false))
         {
-            LOGW(LOG_TAG_CTRL "TRIM timeout %lums\r\n", (now_ms - controller->trim_req->start_ms));
-            ssd_request_mark_timeout(controller->trim_req);
+            const DWORD overdue_ms = now_ms - controller->trim.req->deadline.at;
+
+            LOGW(LOG_TAG_CTRL "TRIM timeout (overdue %lums)\r\n", overdue_ms);
+            ssd_request_mark_timeout(controller->trim.req);
         }
 
-        if (controller->trim_req->timed_out != false)
+        if (controller->trim.req->timed_out != false)
         {
-            if (controller->trim_started != false)
+            if (controller->trim.started != false)
             {
-                ftl_ctx_s *tftl = ftl_ctx_get(ftl_lba_region_owner_die(controller->trim_lba));
+                ftl_ctx_s *tftl = ftl_ctx_get(ftl_lba_region_owner_die(controller->trim.lba));
 
                 ASSERT(tftl != NULL);
                 ftl_trim_abort(tftl);
             }
 
             /* host 回执已给；TRIM job 已中止，立即摘指针让前端 reclaim。 */
-            controller->trim_req     = NULL;
-            controller->trim_started = false;
+            controller->trim.req     = NULL;
+            controller->trim.started = false;
         }
     }
 

@@ -13,6 +13,12 @@
 
 #include <string.h>
 
+void ssd_host_io_table_init(ssd_host_req_table_s *table)
+{
+    ASSERT(table != NULL);
+    memset(table, 0, sizeof(*table));
+}
+
 /**
  * @brief 尝试占用 host mutex（同一前端可重复占用，计数递增）。
  *

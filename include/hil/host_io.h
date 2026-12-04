@@ -69,6 +69,16 @@ typedef struct SSD_HOST_IO_S
 } ssd_host_io_s;
 
 /**
+ * @brief 初始化 host 请求表（清零 entry / used / mutex 账本）。
+ *
+ * @param table 请求表（非空）
+ *
+ * @note 表由 controller 持有存储，但**只有本模块**维护它的不变量；controller
+ *       初始化时也必须经本入口，不得直接 memset 表内部字段。
+ */
+void ssd_host_io_table_init(ssd_host_req_table_s *table);
+
+/**
  * @brief 分配 entry 并尝试占用 host mutex（同一前端可重复调用）。
  *
  * @param io    上下文（首次使用前需清零）

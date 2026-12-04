@@ -17,6 +17,16 @@ typedef enum SSD_CTRL_STATE_E
     SSD_CONTROLLER_FAILED        /* 终态：初始化失败或运行时致命错误 */
 } ssd_ctrl_state_e;
 
+/* 在飞 TRIM 的进度：req == NULL 即空闲；started = 当前 die 段已调用 begin。
+ * 与 FTL 的 trim job 是两个层级：本结构是 HIL 的 die 段游标，FTL job 是段内游标；
+ * 只有本结构推进到下一段时，FTL 才会收到新的 begin。 */
+typedef struct SSD_CTRL_TRIM_S
+{
+    ssd_req_s *req;     /* 在飞 TRIM 请求（NULL = 无） */
+    DWORD      lba;     /* 当前未处理的全局 LBA */
+    BOOL       started; /* 当前 die 段已调用 ftl_trim_begin */
+} ssd_ctrl_trim_s;
+
 typedef struct SSD_CONTROLLER_S
 {
     ssd_ctrl_state_e state; /* 当前生命周期状态 */
@@ -27,11 +37,8 @@ typedef struct SSD_CONTROLLER_S
     ssd_req_s *flush_req;
 
     /* 在飞的 TRIM 请求（NULL = 无）。TRIM 是异步命令：submit 只登记范围，
-     * ssd_controller_service 每轮按 die 段推进 ftl_trim_step；完成时置 complete_flag。
-     * trim_lba 是当前未处理的全局 LBA；trim_started = 当前 die 段已调用 begin。 */
-    ssd_req_s *trim_req;
-    DWORD      trim_lba;
-    BOOL       trim_started;
+     * ssd_controller_service 每轮按 die 段推进 ftl_trim_step；完成时置 complete_flag。 */
+    ssd_ctrl_trim_s trim;
 
     /* 主机可见 LBA 上限（HIL 容量口径）。默认 = FTL_LBA_MAX；开机时按实际
      * 坏块扣减（本仓自拟的容量折中：主流是固定容量 + OP 吸收坏块，不动态缩容）。

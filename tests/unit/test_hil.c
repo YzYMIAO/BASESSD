@@ -207,7 +207,7 @@ static void hil_quiesce(void)
         memset(&rs, 0, sizeof(rs));
         fc_resource_stats_get(&rs);
 
-        if ((rs.sq_used == 0U) && (rs.hsq_used == 0U) && (rs.cq_used == 0U) && (rs.command_used == 0U) && (rs.descriptor_used == 0U) && (rs.buffer_used == 0U) && (ftl_op_req_count() == 0U) && (g_ctrl.flush_req == NULL) && (g_ctrl.trim_req == NULL) && hil_ftl_idle(ftl))
+        if ((rs.sq_used == 0U) && (rs.hsq_used == 0U) && (rs.cq_used == 0U) && (rs.command_used == 0U) && (rs.descriptor_used == 0U) && (rs.buffer_used == 0U) && (ftl_op_req_count() == 0U) && (g_ctrl.flush_req == NULL) && (g_ctrl.trim.req == NULL) && hil_ftl_idle(ftl))
         {
             break;
         }
@@ -234,7 +234,7 @@ static void hil_quiesce(void)
                          ftl->cache->inflight.flush,
                          ftl_op_req_count(),
                          (g_ctrl.flush_req != NULL),
-                         (g_ctrl.trim_req != NULL));
+                         (g_ctrl.trim.req != NULL));
     }
 
     ftl->dev->flags.bg_suspend = saved;
@@ -606,7 +606,7 @@ static MunitResult test_hil_is_complete(const MunitParameter params[], void *dat
     /* NULL 是调用者契约错误（H55/H58：NULL 不承载状态），由 ASSERT 守；这里只测非空请求。 */
     munit_assert_uint8(ssd_controller_is_complete(&req), ==, 0U);
 
-    req.complete_flag = 1U;
+    req.complete_flag = true;
     munit_assert_uint8(ssd_controller_is_complete(&req), ==, 1U);
 
     hil_trace_detail("is_complete: NULL -> 1; flag 0 -> 0; flag 1 -> 1");
@@ -770,13 +770,13 @@ static MunitResult test_hil_trim_edges(const MunitParameter params[], void *data
     munit_assert_int(ssd_controller_submit(&g_ctrl, &req), ==, SSD_STATUS_OUT_OF_RANGE);
     munit_assert_uint8(req.complete_flag, ==, 1U);
     munit_assert_int(req.completion_status, ==, SSD_STATUS_OUT_OF_RANGE);
-    munit_assert_ptr_null(g_ctrl.trim_req);
+    munit_assert_ptr_null(g_ctrl.trim.req);
 
     hil_req_init(&req, SSD_REQUEST_TRIM, hil_lba_base(), 0U, NULL, 0U);
     munit_assert_int(ssd_controller_submit(&g_ctrl, &req), ==, SSD_STATUS_INVALID_ARGUMENT);
     munit_assert_uint8(req.complete_flag, ==, 1U);
     munit_assert_int(req.completion_status, ==, SSD_STATUS_INVALID_ARGUMENT);
-    munit_assert_ptr_null(g_ctrl.trim_req);
+    munit_assert_ptr_null(g_ctrl.trim.req);
 
     hil_trace_detail("trim edges: OOB -> OUT_OF_RANGE; count=0 -> INVALID_ARGUMENT; complete_flag=1, trim_req not registered");
     hil_trace_summary("hil trim: invalid range rejected at entry");
@@ -811,7 +811,7 @@ static MunitResult test_hil_trim_job(const MunitParameter params[], void *data)
     munit_assert_int(ssd_controller_submit(&g_ctrl, &req), ==, SSD_STATUS_OK);
     munit_assert_true(hil_wait(&req, HIL_IO_TIMEOUT_MS));
     munit_assert_int(req.completion_status, ==, SSD_STATUS_OK);
-    munit_assert_ptr_null(g_ctrl.trim_req);
+    munit_assert_ptr_null(g_ctrl.trim.req);
 
     memset(s_hil_rd, 0xFF, sizeof(s_hil_rd));
     hil_req_init(&req, SSD_REQUEST_READ, lba, HIL_IO_LBAS, s_hil_rd, sizeof(s_hil_rd));
@@ -850,7 +850,7 @@ static MunitResult test_hil_trim_busy(const MunitParameter params[], void *data)
 
     munit_assert_true(hil_wait(&req1, HIL_IO_TIMEOUT_MS));
     munit_assert_int(req1.completion_status, ==, SSD_STATUS_OK);
-    munit_assert_ptr_null(g_ctrl.trim_req);
+    munit_assert_ptr_null(g_ctrl.trim.req);
 
     hil_trace_detail("trim busy: req1 accepted; req2 rejected BUSY complete_flag=1; req1 finished OK");
     hil_trace_summary("hil trim: single-flight backpressure held");
@@ -858,15 +858,11 @@ static MunitResult test_hil_trim_busy(const MunitParameter params[], void *data)
     return MUNIT_OK;
 }
 
-/* 把 start_ms 推到 deadline 之外：避免等真实 5 s。start_ms=0 是「未提交」语义，
- * 回绕到 0 时再退 1 ms（now - 1 仍 >= 5000 才算到期）。 */
+/* 把请求 deadline 推到当前时刻（at = now）：避免等真实 5 s。 */
 static void hil_age_request(ssd_req_s *req)
 {
-    req->start_ms = platform_now_ms() - (SSD_REQUEST_TIMEOUT_MS + 1U);
-    if (req->start_ms == 0U)
-    {
-        req->start_ms = 1U;
-    }
+    req->deadline.at    = platform_now_ms();
+    req->deadline.armed = true;
 }
 
 /* request_timeout_latched — 超时后迟到完成不得覆盖 TIMEOUT。
@@ -912,8 +908,8 @@ static MunitResult test_hil_request_timeout_latched(const MunitParameter params[
 
 /* request_timeout_flush — FLUSH 到期由 controller 判定并撤销。
  *
- * 判据：start_ms 超期后 service 置 TIMEOUT；flush_req 摘链；请求可 reclaim。
- * ⚠ 不等真实 deadline：直接把 start_ms 推老。 */
+ * 判据：deadline 到期后 service 置 TIMEOUT；flush_req 摘链；请求可 reclaim。
+ * ⚠ 不等真实 deadline：直接把 deadline 推到当前时刻。 */
 static MunitResult test_hil_request_timeout_flush(const MunitParameter params[], void *data)
 {
     ssd_req_s *req = &s_hil_timeout_req;
@@ -938,7 +934,7 @@ static MunitResult test_hil_request_timeout_flush(const MunitParameter params[],
     munit_assert_ptr_null(g_ctrl.flush_req);
     munit_assert_true(ssd_controller_request_can_release(&g_ctrl, req));
 
-    hil_trace_detail("timeout flush: start_ms aged -> TIMEOUT, flush_req cleared, can_release");
+    hil_trace_detail("timeout flush: deadline aged -> TIMEOUT, flush_req cleared, can_release");
     hil_trace_summary("hil timeout: FLUSH deadline detected and cancelled");
 
     return MUNIT_OK;
@@ -946,7 +942,7 @@ static MunitResult test_hil_request_timeout_flush(const MunitParameter params[],
 
 /* request_timeout_trim — TRIM 到期由 controller 判定并中止。
  *
- * 判据：start_ms 超期后 service 置 TIMEOUT；trim_req 摘链；请求可 reclaim。
+ * 判据：deadline 到期后 service 置 TIMEOUT；trim_req 摘链；请求可 reclaim。
  * 若 trim 已开始，service 会先 ftl_trim_abort 再摘链；此处不断言是否已开始。 */
 static MunitResult test_hil_request_timeout_trim(const MunitParameter params[], void *data)
 {
@@ -960,7 +956,7 @@ static MunitResult test_hil_request_timeout_trim(const MunitParameter params[], 
 
     hil_req_init(req, SSD_REQUEST_TRIM, lba, HIL_IO_LBAS, NULL, 0U);
     munit_assert_int(ssd_controller_submit(&g_ctrl, req), ==, SSD_STATUS_OK);
-    munit_assert_ptr_equal(g_ctrl.trim_req, req);
+    munit_assert_ptr_equal(g_ctrl.trim.req, req);
 
     hil_age_request(req);
     ssd_controller_service(&g_ctrl);
@@ -970,10 +966,10 @@ static MunitResult test_hil_request_timeout_trim(const MunitParameter params[], 
     munit_assert_uint8(req->complete_flag, ==, 1U);
 
     hil_quiesce();
-    munit_assert_ptr_null(g_ctrl.trim_req);
+    munit_assert_ptr_null(g_ctrl.trim.req);
     munit_assert_true(ssd_controller_request_can_release(&g_ctrl, req));
 
-    hil_trace_detail("timeout trim: start_ms aged -> TIMEOUT, trim_req cleared, can_release");
+    hil_trace_detail("timeout trim: deadline aged -> TIMEOUT, trim_req cleared, can_release");
     hil_trace_summary("hil timeout: TRIM deadline detected and cleared");
 
     return MUNIT_OK;
@@ -995,35 +991,35 @@ static MunitResult test_hil_uart_dma_init_returns(const MunitParameter params[],
 
 /* request_timeout_boundary — 请求级 deadline 的边界语义。
  *
- * 覆盖 ssd_request_expired 的 0 / 边界 / 无符号回绕 / 时钟倒退，以及
+ * 覆盖 timer_deadline_s 的 unarmed / 边界 / 无符号回绕 / 时钟倒退，以及
  * ssd_request_mark_timeout 的三个可见字段。
- * 判据：时钟缺失（now=0）不判超时；deadline 是 >=；回绕按无符号差值；
- * 时钟倒退当前判超时——这是有意钉住现状，读码时不要当 bug 改。 */
+ * 判据：unarmed 恒不超时；到期用有符号差（timer_time_due）；时钟倒退判未到期。
+ * ⚠ 时钟倒退是有意钉住 timer_time_due 的语义：不再按旧的无符号差判超时。 */
 typedef struct HIL_TIMEOUT_CASE_S
 {
-    DWORD start_ms;
+    DWORD at;
     DWORD now_ms;
+    BOOL  armed;
     BOOL  expect;
 } hil_timeout_case_s;
 
-/* deadline 边界表参数：到期相关值从 SSD_REQUEST_TIMEOUT_MS 派生，改超时不需重算。
- * WRAP_* 用 32-bit 无符号回绕构造「start 在 2^32 尾部、now 已绕回」的差值。 */
+/* 到期时刻从 SSD_REQUEST_TIMEOUT_MS 派生，改超时不需重算。
+ * WRAP_DUE 用 32-bit 回绕构造「到期时刻在 2^32 尾部」的场景。 */
 #define HIL_TIMEOUT_BASE_MS    (100U)
-#define HIL_TIMEOUT_OTHER_MS   (1234U) /* 任意非零时刻（未提交用例的 now） */
+#define HIL_TIMEOUT_DUE_MS     (HIL_TIMEOUT_BASE_MS + SSD_REQUEST_TIMEOUT_MS)
 #define HIL_TIMEOUT_WRAP_START (0xFFFFFF00UL)
-#define HIL_TIMEOUT_WRAP_SHORT ((HIL_TIMEOUT_WRAP_START + SSD_REQUEST_TIMEOUT_MS - 1U) & UINT32_MAX)
-#define HIL_TIMEOUT_WRAP_LONG  ((HIL_TIMEOUT_WRAP_START + SSD_REQUEST_TIMEOUT_MS) & UINT32_MAX)
+#define HIL_TIMEOUT_WRAP_DUE   ((HIL_TIMEOUT_WRAP_START + SSD_REQUEST_TIMEOUT_MS) & UINT32_MAX)
 
 static MunitResult test_hil_request_timeout_boundary(const MunitParameter params[], void *data)
 {
     static const hil_timeout_case_s timeout_cases[] = {
-        {                    0U,                              HIL_TIMEOUT_OTHER_MS, false}, /* 未提交 */
-        {   HIL_TIMEOUT_BASE_MS,                                                0U, false}, /* 时钟缺失 */
-        {   HIL_TIMEOUT_BASE_MS, HIL_TIMEOUT_BASE_MS + SSD_REQUEST_TIMEOUT_MS - 1U, false}, /* 差 deadline-1 */
-        {   HIL_TIMEOUT_BASE_MS,      HIL_TIMEOUT_BASE_MS + SSD_REQUEST_TIMEOUT_MS,  true}, /* 刚好 deadline：>= */
-        {HIL_TIMEOUT_WRAP_START,                            HIL_TIMEOUT_WRAP_SHORT, false}, /* 无符号回绕，差 deadline-1 */
-        {HIL_TIMEOUT_WRAP_START,                             HIL_TIMEOUT_WRAP_LONG,  true}, /* 无符号回绕，差 deadline */
-        {   HIL_TIMEOUT_BASE_MS,                          HIL_TIMEOUT_BASE_MS - 1U,  true}, /* 时钟倒退 */
+        {  HIL_TIMEOUT_DUE_MS,   HIL_TIMEOUT_DUE_MS - 1U,  true, false}, /* 到期前 1 ms */
+        {  HIL_TIMEOUT_DUE_MS,        HIL_TIMEOUT_DUE_MS,  true,  true}, /* 刚好到期 */
+        {  HIL_TIMEOUT_DUE_MS,                        0U,  true, false}, /* 时钟缺失：未到 */
+        {HIL_TIMEOUT_WRAP_DUE, HIL_TIMEOUT_WRAP_DUE - 1U,  true, false}, /* 回绕前 1 ms */
+        {HIL_TIMEOUT_WRAP_DUE,      HIL_TIMEOUT_WRAP_DUE,  true,  true}, /* 回绕后到期 */
+        {  HIL_TIMEOUT_DUE_MS,  HIL_TIMEOUT_BASE_MS - 1U,  true, false}, /* 时钟倒退：未到期 */
+        {  HIL_TIMEOUT_DUE_MS,        HIL_TIMEOUT_DUE_MS, false, false}, /* unarmed */
     };
     ssd_req_s req;
 
@@ -1034,7 +1030,13 @@ static MunitResult test_hil_request_timeout_boundary(const MunitParameter params
 
     for (BYTE i = 0U; i < (sizeof(timeout_cases) / sizeof(timeout_cases[0])); i++)
     {
-        munit_assert_int(ssd_request_expired(timeout_cases[i].start_ms, timeout_cases[i].now_ms), ==, timeout_cases[i].expect);
+        timer_deadline_s deadline;
+
+        memset(&deadline, 0, sizeof(deadline));
+        deadline.at    = timeout_cases[i].at;
+        deadline.armed = timeout_cases[i].armed;
+
+        munit_assert_int(timer_deadline_expired(&deadline, timeout_cases[i].now_ms), ==, timeout_cases[i].expect);
     }
 
     memset(&req, 0, sizeof(req));
@@ -1045,7 +1047,7 @@ static MunitResult test_hil_request_timeout_boundary(const MunitParameter params
 
     const DWORD case_cnt = sizeof(timeout_cases) / sizeof(timeout_cases[0]);
 
-    hil_trace_detail("timeout boundary: %lu cases (0/edge/wrap/backward) held; mark_timeout sets TIMEOUT + flag", case_cnt);
+    hil_trace_detail("timeout boundary: %lu cases (unarmed/edge/wrap/backward) held; mark_timeout sets TIMEOUT + flag", case_cnt);
     hil_trace_summary("hil timeout: deadline boundary semantics held");
 
     return MUNIT_OK;

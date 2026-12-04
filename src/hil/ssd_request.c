@@ -20,12 +20,6 @@
 /* host 失败回执的限流日志（无命令池/队列依赖，统计关闭也保留）。 */
 static log_ratelimit_s s_bad_status_log;
 
-/** @brief 复位 host 失败回执的日志限流（controller init 调用一次）。 */
-void ssd_request_log_init(void)
-{
-    log_ratelimit_init(&s_bad_status_log, LOG_RATE_SLOW_INTERVAL_MS);
-}
-
 #if SSD_STATS_ENABLE
 typedef struct HIL_REQUEST_STATISTICS_S
 {
@@ -68,6 +62,12 @@ static const stats_hist_name_s s_stats_hil_hist_names[] = {
 STATS_CHECK_HIST_FIELD(hil_request_stats_s, cmd_us);
 STATS_CHECK_HIST_FIELD(hil_request_stats_s, rd_page_us);
 #endif /* SSD_STATS_ENABLE */
+
+/** @brief 复位 host 失败回执的日志限流（controller init 调用一次）。 */
+void ssd_request_log_init(void)
+{
+    log_ratelimit_init(&s_bad_status_log, LOG_RATE_SLOW_INTERVAL_MS);
+}
 
 /**
  * @brief 请求 opcode 的短名（日志用）
@@ -301,5 +301,5 @@ void ssd_request_complete_now(ssd_req_s *request, ssd_status_e status)
     ASSERT(request != NULL);
 
     request->completion_status = status;
-    request->complete_flag     = 1U;
+    request->complete_flag     = true;
 }

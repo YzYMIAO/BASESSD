@@ -26,7 +26,7 @@ typedef struct FTL_TRIM_JOB_S
     BOOL             active;
     DWORD            lba;
     DWORD            end;
-    DWORD            start_lba; /* 完成时 trim_lba 已到 end，不能反推 */
+    DWORD            start_lba; /* 完成时 lba 已到 end，不能反推 */
     timer_ms_t       start_ms;  /* 观测 elapsed */
     timer_deadline_s deadline;  /* 无进展等待 deadline */
 } ftl_trim_job_s;

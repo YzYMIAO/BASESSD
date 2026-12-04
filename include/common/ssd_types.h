@@ -20,7 +20,7 @@ typedef enum SSD_STATUS_E
     SSD_STATUS_IO_ERROR         = 3U,
     SSD_STATUS_NOT_SUPPORTED    = 4U,
     SSD_STATUS_BUSY             = 5U, /* 同类请求已有一条在飞（如第二条 FLUSH） */
-    SSD_STATUS_TIMEOUT          = 6U, /* HIL 请求超过 SSD_REQUEST_TIMEOUT_MS 仍未完成 */
+    SSD_STATUS_TIMEOUT          = 6U, /* HIL 命令执行超过 SSD_REQUEST_TIMEOUT_MS 仍未完成 */
     SSD_STATUS_OUT_OF_RANGE     = 7U  /* host LBA 区间越界（与参数非法区分） */
 } ssd_status_e;
 

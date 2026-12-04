@@ -12,15 +12,18 @@
 #include "ftl_type.h" /* ftl_io_req_s */
 #include "ssd_types.h"
 #include "stats.h" /* SSD_STATS_ENABLE（统计专用声明/调用按档裁剪） */
+#include "timer.h" /* timer_deadline_s / timer_time_due */
 
 #include <stddef.h>
 
 /* HIL controller 的前向 typedef（host_io.h 等模块头使用）。 */
 typedef struct SSD_CONTROLLER_S ssd_ctl_s;
 
-/* 请求级 deadline：HIL 对 host 命令的 liveness 上界。
+/* 命令执行 deadline：controller submit → FTL 组完成。
  * 必须大于最坏正常路径（GC + NAND 超时）；超时只表示「不再等主机回执」，
- * 不代表 FTL 在飞资源已释放（见 timed_out 的生命周期契约）。 */
+ * 不代表 FTL 在飞资源已释放（见 timed_out 的生命周期契约）。
+ * USB 前端另有槽级 host 命令 deadline（命令到达 → 回执），覆盖排队与多 range
+ * UNMAP；两者不是同一语义，不共用起点。 */
 #define SSD_REQUEST_TIMEOUT_MS (5000U)
 
 /* HIL 主机请求类型（与 SCSI / CLI 命令解耦的内部表示）。 */
@@ -56,9 +59,9 @@ typedef struct SSD_REQUEST_S
     size_t           buffer_size;       /* buffer 容量（controller 入口校验） */
     ssd_status_e     completion_status; /* host 可见完成状态（只由 HIL 写） */
     ssd_status_e     group_status;      /* FTL 组完成写入的状态（回调后转 completion_status） */
-    BYTE             complete_flag;     /* 1 = 本请求已完成（USB/CLI 轮询） */
+    BOOL             complete_flag;     /* true = 本请求已完成（USB/CLI 轮询） */
     BOOL             group_done;        /* FTL 组已回执（超时后 can_release 用） */
-    DWORD            start_ms;          /* 提交时刻（controller 写；前端算 deadline） */
+    timer_deadline_s deadline;          /* 命令执行 deadline（controller submit 时 arm；前端只读） */
     BOOL             timed_out;         /* HIL 已放弃 host 回执；迟到完成不得改状态 */
 #if SSD_STATS_ENABLE
     DWORD start_us;    /* 提交时刻（µs，命令延迟直方图） */
@@ -69,6 +72,19 @@ typedef struct SSD_REQUEST_S
     void (*on_page_ready)(void *ctx, DWORD lba, DWORD count);
     void *on_page_ready_ctx;
 } ssd_req_s;
+
+/*
+ * 请求生命周期不变量（HIL 唯一写者；前端只读）：
+ *   1. complete_flag == true ⇒ completion_status 已是终态，且**先写状态后置标志**；
+ *   2. group_status 只由 FTL 组回调写；completion_status 只由 HIL 写；
+ *   3. timed_out == true ⇒ completion_status == TIMEOUT；此后迟到的组完成只置
+ *      group_done，不得改写 completion_status；
+ *   4. READ/WRITE 的 entry 可释放 ⇔ group_done == true；
+ *      FLUSH/TRIM 可释放 ⇔ controller 已摘掉对应在飞指针；
+ *   5. complete_flag 不表示 FTL/controller 已释放引用；前端必须按第 4 条回收；
+ *   6. deadline 只在 controller submit 时 arm；前端只读，超时判定用
+ *      timer_deadline_expired()，不得用 0 当「未提交」哨兵。
+ */
 
 /** @brief 复位 host 失败回执的日志限流（controller init 调用一次；统计关闭也保留）。 */
 void ssd_request_log_init(void);
@@ -107,18 +123,6 @@ void ssd_request_note_latency(ssd_req_s *request);
  */
 void ssd_request_note_page_latency(const ssd_req_s *request, DWORD us);
 #endif
-
-/**
- * @brief 请求是否超过 deadline
- *
- * @param start_ms 提交时刻（0 = 未提交）
- * @param now_ms   当前毫秒时基（0 = 时钟缺失，不判超时）
- * @return true = 已超时
- */
-static inline BOOL ssd_request_expired(DWORD start_ms, DWORD now_ms)
-{
-    return (start_ms != 0U) && (now_ms != 0U) && ((now_ms - start_ms) >= SSD_REQUEST_TIMEOUT_MS);
-}
 
 /**
  * @brief 标记 host 侧超时（只改可见状态；FTL 在飞资源由 can_release 判定）

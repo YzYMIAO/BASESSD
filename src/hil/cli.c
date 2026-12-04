@@ -35,6 +35,7 @@
 #include "stack_guard.h"
 #include "stats.h"
 #include "syscalls.h" /* syscalls_heap_used：堆与栈共用 DTCM */
+#include "timer.h"    /* timer_deadline_expired（请求级 deadline） */
 #include "usart.h"
 #include "usb_msc.h"
 #include "watchdog.h" /* storage_wdg_kick：长同步命令的有界喂狗 */
@@ -1765,7 +1766,9 @@ static void cli_stat(int argc, char *argv[])
         LOGI("l2p[%hhu][%hhu][%hhu] line hint=%lu/%lu\r\n", ch, ce, lun, ftl->cache->stats.hint_hits, ftl->cache->stats.hint_misses);
     }
 
+#if SSD_STATS_ENABLE
     usb_msc_io_stats_print(); /* WRITE(10) 分块直方图 */
+#endif
 }
 
 #if SSD_STATS_ENABLE
@@ -2297,7 +2300,9 @@ static void cli_pending_poll(void)
     const BOOL complete = ssd_controller_is_complete(request);
 
     /* 请求级 deadline：只对未完成、未超时的请求判超时。 */
-    if ((complete == false) && (request->timed_out == false) && (ssd_request_expired(request->start_ms, delay_now_ms()) != false))
+    const DWORD now_ms = platform_now_ms();
+
+    if ((complete == false) && (request->timed_out == false) && (timer_deadline_expired(&request->deadline, now_ms) != false))
     {
         ssd_request_mark_timeout(request);
 

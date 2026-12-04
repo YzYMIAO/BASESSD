@@ -2,6 +2,7 @@
 #define SSD_USB_MSC_H
 
 #include "ssd_types.h" /* BOOL */
+#include "stats.h"     /* SSD_STATS_ENABLE（统计专用声明按档裁剪） */
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -51,6 +52,8 @@ void usb_msc_task(void);
  * （≤ CFG_TUD_MSC_EP_BUFSIZE，当前 16 KB）。<=512B 占多数说明主机按单扇区
  * 下发；<=4K 说明仍是 4 KB 块；<=16K 说明 16 KB 端点缓冲生效。
  */
+#if SSD_STATS_ENABLE
 void usb_msc_io_stats_print(void);
+#endif
 
 #endif /* SSD_USB_MSC_H */
