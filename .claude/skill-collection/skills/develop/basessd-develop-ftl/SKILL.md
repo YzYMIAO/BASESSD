@@ -70,3 +70,7 @@ make all && make release && make tests UT=FC|FTL|HIL   # 提交 / 推送前全�
 - [ ] 新断言有负例
 - [ ] 被要求构建时零新告警（P11）
 - [ ] 建链语义 / 位图 / 地址已上板
+
+## 术语
+
+统一见 `docs/glossary.md`（专业中文（English）/ 禁用机翻）。

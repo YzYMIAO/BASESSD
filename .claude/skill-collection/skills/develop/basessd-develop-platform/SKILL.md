@@ -37,7 +37,8 @@ description: 修改平台 / 移植层（时钟、定时器、看门狗、日志�
 按需（P11）：`make all` / `make release`；提交推送前全量。上板见 `basessd-verify-board`；命令细节查 `make help`。
 
 ## 按需知识
-- `.claude/rules/platform.md`
+
+- `docs/glossary.md`（专业中文（English）/ 禁用机翻）- `.claude/rules/platform.md`
 - `docs/design/platform_design.md`
 - `docs/hardware_contract.md`
 - `docs/design/common/{timer,logging,fault_capture}.md`

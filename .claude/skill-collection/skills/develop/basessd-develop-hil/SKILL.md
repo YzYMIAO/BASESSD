@@ -37,7 +37,8 @@ description: 修改 HIL / USB MSC / CLI 的流程与验收。用户说「改 USB
 按需（P11）：`make tests UT=HIL` / `make all` / `make release`；提交推送前全量。上板见 `basessd-verify-board`；命令细节查 `make help`。
 
 ## 按需知识
-- `.claude/rules/hil.md`
+
+- `docs/glossary.md`（专业中文（English）/ 禁用机翻）- `.claude/rules/hil.md`
 - `docs/design/hil_design.md`（§6 = USB / CLI 前端）
 - `docs/design/common/cli.md`
 - `docs/design/known_open_items.md`

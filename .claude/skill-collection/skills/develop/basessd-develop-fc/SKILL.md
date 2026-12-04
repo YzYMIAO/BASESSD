@@ -37,7 +37,8 @@ description: 修改 FC/NAND 层代码的流程与验收。用户说「改 FC」�
 按需（P11）：`make tests UT=FC` / `make all` / `make release`；提交推送前全量。命令细节查 `make help`，上板见 `basessd-verify-board`。
 
 ## 按需知识
-- `.claude/rules/fc-nand.md`
+
+- `docs/glossary.md`（专业中文（English）/ 禁用机翻）- `.claude/rules/fc-nand.md`
 - `docs/design/fc_nand_design.md`
 - `include/nand/onfi_1_0.h`（命令/状态定义）
 - `docs/design/known_open_items.md`
