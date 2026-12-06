@@ -276,7 +276,7 @@
 
 | 设计点 | 判据 | 代表用例 | 缺口 |
 |---|---|---|---|
-| USB BOT / SCSI 映射 | PC 枚举、READ/WRITE、fsync、UNMAP、热插拔 | PC 主机矩阵（`docs/guides/usb_msc_verify.md`） | 整个模块不在固件 UT |
+| USB BOT / SCSI 映射 | PC 枚举、READ/WRITE、fsync、UNMAP、热插拔；写 chunk 在飞时切到读（方向拆分后的关键交替） | PC 主机矩阵（`docs/guides/usb_msc_verify.md`） | 整个模块不在固件 UT |
 | host mutex（单一互斥锁） | 同一时刻只有一个前端提交 controller | 手工观察（未上板） | RISK-HOST-20 |
 | host 超时 / 中止 | 命令不悬挂；复位/拔出可恢复 | 无 | RISK-HOST-21 |
 | CLI 同步命令 | `wr/rd/tr/fl` 在命令返回前完成 | 手工 CLI | 无逐条 UT |
