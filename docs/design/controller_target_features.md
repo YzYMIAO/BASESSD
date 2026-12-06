@@ -3778,7 +3778,7 @@ Checkpoint + Journal replay / PFR
 
 ### 9.1 引导与掉电恢复
 
-> 迁入自 `ftl_design.md` 模块主流对照（现 §3.14.8）。
+> 迁入自 `ftl_design.md` 模块主流对照（现 §3.14.6）。
 
 DRAM-less 主控普遍采用「快照 + 增量日志 + 全盘扫描兜底」三段式：快照限定恢复上界，
 日志补 post-snapshot 增量，扫描处理元数据损坏。**本仓自定**的部分是块元数据快照的
@@ -3789,7 +3789,7 @@ DRAM-less 主控普遍采用「快照 + 增量日志 + 全盘扫描兜底」三�
 
 ### 9.2 分配器 / BST / Super Block
 
-> 迁入自 `ftl_design.md` 模块主流对照（现 §3.9.8）。
+> 迁入自 `ftl_design.md` 模块主流对照（现 §3.9.6）。
 
 每块一个 metadata/descriptor、Free Pool + OP + Spare 的池化、Super Block 跨 plane 条带化，
 是主流 SSD 控制器的共同形态（OpenSSD 全局表、SPDK FTL 内嵌表）。**本仓自定**的是
@@ -3799,7 +3799,7 @@ DRAM-less 主控普遍采用「快照 + 增量日志 + 全盘扫描兜底」三�
 
 ### 9.3 坏块表
 
-> 迁入自 `ftl_design.md` 模块主流对照（现 §3.10.8）。
+> 迁入自 `ftl_design.md` 模块主流对照（现 §3.10.6）。
 
 坏块表 + 预留替换块（sparing）而不是 block remap 表，是主流做法：ONFI Multi-Plane 命令
 每个 plane 有独立行地址，坏块导致两块编号不同不影响并行操作，因此不需要“两层映射”。
@@ -3813,7 +3813,7 @@ metadata spare 补缺），record 靠 sequence 扫描定位，不维护 logical�
 
 ### 9.4 元数据目录
 
-> 迁入自 `ftl_design.md` 模块主流对照（现 §3.6.13）。
+> 迁入自 `ftl_design.md` 模块主流对照（现 §3.6.11）。
 
 “固定根（root/目录检查点）+ 专用元数据块池 + 日志区 + Directory”是主控固件的常见形态：
 固定根给启动一个确定的查找起点，日志区吸收高频更新，Directory 追踪最新位置。
@@ -3832,7 +3832,7 @@ DRAM-less 侧的关键同构是 **flash reverse-mapping**：不常驻逐页有�
 
 ### 9.5 L2P Cache
 
-> 迁入自 `ftl_design.md` 模块主流对照（现 §3.5.9）。
+> 迁入自 `ftl_design.md` 模块主流对照（现 §3.5.7）。
 
 DRAM-less 主控的 L2P cache 普遍采用“按需加载 + 近似 LRU（CLOCK/2Q）+ write-back”，
 并用日志/快照保一致性；区别在 cache 行数、替换算法、是否共享与是否做 read-ahead。
@@ -3843,7 +3843,7 @@ DRAM-less 主控的 L2P cache 普遍采用“按需加载 + 近似 LRU（CLOCK/2
 
 ### 9.6 Journal
 
-> 迁入自 `ftl_design.md` 模块主流对照（现 §3.7.9）。
+> 迁入自 `ftl_design.md` 模块主流对照（现 §3.7.7）。
 
 “写前日志 + 定期快照截断”是数据库与闪存 FTL 共用的崩溃恢复形态；DRAM-less FTL
 把 L2P 增量写进 Journal、用 Checkpoint 限定回放长度，是主流做法（DFTL 等）。
@@ -3855,7 +3855,7 @@ DFTL 的 mapping page 是 512 条 × 4 B、整页回写；本仓的 `JSEG` 页�
 
 ### 9.7 Checkpoint
 
-> 迁入自 `ftl_design.md` 模块主流对照（现 §3.8.9）。
+> 迁入自 `ftl_design.md` 模块主流对照（现 §3.8.7）。
 
 “全量快照 + 日志截断 + 崩溃安全的提交顺序”是主流 FTL/数据库的通用恢复模型。
 块元数据快照（per-block metadata snapshot）对应企业级 SSD 的 block descriptor/accounting
@@ -3865,7 +3865,7 @@ snapshot。**本仓自定**的是 16-bit/块 + 8 B/块的紧凑编码、21 页/r
 
 ### 9.8 Host 提交 / group / pending
 
-> 迁入自 `ftl_design.md` 模块主流对照（现 §3.1.11）。
+> 迁入自 `ftl_design.md` 模块主流对照（现 §3.1.9）。
 
 “请求拆分 + 完成组 + 子操作表 + 背压/待入账”是主控固件数据面的标准形态：host 命令被拆成
 介质命令，完成按命令 id 回收，组完成只通知一次。**本仓自定**的是 32 项固定表、
@@ -3876,7 +3876,7 @@ snapshot。**本仓自定**的是 16-bit/块 + 8 B/块的紧凑编码、21 页/r
 
 ### 9.9 完成派发面
 
-> 迁入自 `ftl_design.md` 模块主流对照（现 §3.2.8）。
+> 迁入自 `ftl_design.md` 模块主流对照（现 §3.2.7）。
 
 NVMe/主控数据面的基本模型是「提交队列 + 完成队列 + 命令 ID 旁表」：完成项只带命令 ID
 和状态，host/主控用 ID 找回请求上下文；FTL 再把“完成该由谁收尾”映射到服务函数。
@@ -3892,7 +3892,7 @@ NVMe/主控数据面的基本模型是「提交队列 + 完成队列 + 命令 ID
 
 ### 9.10 页打包写缓冲
 
-> 迁入自 `ftl_design.md` 模块主流对照（现 §3.3.7）。
+> 迁入自 `ftl_design.md` 模块主流对照（现 §3.3.5）。
 
 写缓冲/页打包是主控数据面的常规优化：消费级用 SLC cache/写缓冲，企业级用 write
 coalescing。本仓没有 SLC cache（介质本身就是 SLC），只做**同窗口页打包**；
@@ -3902,7 +3902,7 @@ coalescing。本仓没有 SLC cache（介质本身就是 SLC），只做**同窗
 
 ### 9.11 FTL service 与请求调度
 
-> 迁入自 `ftl_design.md` 模块主流对照（现 §3.4.11）。
+> 迁入自 `ftl_design.md` 模块主流对照（现 §3.4.10）。
 
 “主循环 + 请求调度器 + 独立后台策略/配额 + 每任务优先级”是主控固件的常见形态
 （SPDK core poller、企业级后台核）。**本仓自定**的是 10 项任务表、三级负载→固定配额
@@ -3910,7 +3910,7 @@ coalescing。本仓没有 SLC cache（介质本身就是 SLC），只做**同窗
 
 ### 9.12 GC 策略与迁移引擎
 
-> 迁入自 `ftl_design.md` 模块主流对照（现 §3.12.9）。
+> 迁入自 `ftl_design.md` 模块主流对照（现 §3.12.7）。
 
 GC 触发看自由块水位、victim 按有效性比例选、后台异步回收，是主流 FTL 的共同形态
 （SPDK 的 free band 水位、DRAM-less 的空间压力触发）。本仓额外加了磨损/温度/年龄三项，
@@ -3922,7 +3922,7 @@ poller 里——这条差异已登记。
 
 ### 9.13 读恢复
 
-> 迁入自 `ftl_design.md` 模块主流对照（现 §3.13.8）。
+> 迁入自 `ftl_design.md` 模块主流对照（现 §3.13.6）。
 
 read retry（soft-decode）、邻居页辅助、RAID/XOR 是企业级 SSD 读恢复的常见组成。
 本仓**裁剪**为「单次读 + CRC 重读一次 + 块退役」是器件/配置约束（0x89 保留、SLC
@@ -3933,7 +3933,7 @@ read retry（soft-decode）、邻居页辅助、RAID/XOR 是企业级 SSD 读恢
 
 ### 9.14 FTL↔FC 接口
 
-> 迁入自 `ftl_design.md` 模块主流对照（现 §3.15.9）。
+> 迁入自 `ftl_design.md` 模块主流对照（现 §3.15.7）。
 
 “FTL 只表达逻辑请求、HAL/FC 负责介质命令与数据保护”是主控分层的通用形态；
 描述符链 + 完成状态是 NVMe/ONFI 数据面的常见实现。**本仓自定**的是 CW 子集位图建链、
@@ -3943,7 +3943,7 @@ read retry（soft-decode）、邻居页辅助、RAID/XOR 是企业级 SSD 读恢
 
 ### 9.15 cache 序列
 
-> 迁入自 `ftl_design.md` 模块主流对照（现 §3.16.9）。
+> 迁入自 `ftl_design.md` 模块主流对照（现 §3.16.8）。
 
 设备 cache 序列（`0x31/0x3F`、`15h/10h`）的器件语义见 Linux MTD rawnand 与 MT29F4G08
 datasheet（`docs/reference/README.md` §F1 / §C4；）。
@@ -3971,7 +3971,7 @@ L2P 区域写回现在按 **WAL 次序**等覆盖其映射的 Journal 条目先�
 所以正常完成的 flush 是「日志 + 数据」的完整屏障。只有**超时路径**仍是 best-effort
 （`FTL_FLUSH_TIMEOUT_MS`，元数据真卡死时主机不能永不完成），那一路不是绝对屏障。
 
-Journal 顺序映射页的形态出处（DFTL translation page）与差异见 §3.7.9 / §3.16.5。
+Journal 顺序映射页的形态出处（DFTL translation page）与差异见 §3.7.7 / §3.16.5。
 
 ## 附录：候选平台数据（§7 选型用）
 

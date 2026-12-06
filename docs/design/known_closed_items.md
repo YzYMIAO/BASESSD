@@ -696,7 +696,7 @@
 - **后果**：① 所有写段（含末段）回执；设备序列跨 host 命令延续；② 顺序页跨命令续用到 63 pair 再断（`sw` ≈ 1/63 pair）；③ padding END 收尾；④ deferred error 由下一条命令上报。回执点 = FTL 页编程完成（早回执）；序列边界不变（`next_lba`、≈63 页/段），组的完成点与未确认页的可见性见 RISK-CACHE-27/28。
 - **缓解**：五关构建零新告警（2026-11-01）；`info` 仍看 `sw=`/`pc=`/`jf=`。
 - **下一步**：上板判据：`pages/starts≈63` 不退化、`aborts=0`、H2testw 415 MB 0 错误、写完立刻读回正确；旧模型 2026-10-31 的 415/415 MB + `sw=1663/1610`（62.8）只作基线。
-- **证据**：`docs/design/ftl_design.md` §3.16.5/§3.16.8；`src/ftl/cache_batch.c` / `ftl.c` / `journal.c`。
+- **证据**：`docs/design/ftl_design.md` §3.16.5/§3.16.7；`src/ftl/cache_batch.c` / `ftl.c` / `journal.c`。
 - **历史/验证**：
   - 2026-11-01 release -O2 全量 `test` 156/156（含 media 36/36 与 `/bench/speed` 5/5） → UT 路径已上板；H2testw/USB 端到端未跑
   - 2026-10-31 旧模型 H2testw 415/415 MB、`sw=1663/1610`（62.8） → 上板通过
@@ -1979,7 +1979,7 @@
 - **后果**：`docs/design/fc_nand_design.md` 有多处仍描述重构前的 FC 实现，按文档核对或改代码会被引到错误结论：① §3.1.4 服务轮次称「有完成 → 返回」，实际 `fc_service` 同轮继续填充（`src/fc/fc.c:1614-1642`）；② §3.1.4 初始化表把空闲链表链接列在 ⑦，实际在 ① `fc_pool_init` 内，且把命令状态表写成「位图」；③ §4.1「FC 资源装配」12 步含不存在的符号（延时函数 / 能力标志 / IO 引擎 / 完成索引 / IO 队列 / 放行参数），实际 `fc_init` 为 6 步；④ §4.1 启动级联把 NAND 硬件初始化排在 FC 初始化之前，实际 `fc_init` → `fc_nand_init` → `fc_boot_arm`（`src/main.c:573-576`）；⑤ §4.2 走读第 12 步把解码顺序写成「解扰 / ECC / CRC / META」，实际先 ECC 再解扰（`src/fc/fc_data_path.c:519,591`）；⑥ §4.6 把完整页读（12）列为「直接进 CW buffer」并保留不存在的「直写」模式，实际 12 / 28 经页缓冲再拆回（`src/fc/fc_nand_dispatch.c:1215-1222,1050-1062`）；⑦ §5.5 命令状态表写 64 × 8 B，DWARF `FC_COMMAND_STATE_E` byte_size = 1（`-fshort-enums`，`config.mk:172`）。
 - **闭合**（2026-11-27，仅文档）：按代码逐条改文字——§3.1.4 服务轮次改为同轮 poll + fill，初始化表改为 `fc_init` 实际的 7 步（空闲链在 ①、⑦ 是统计注册、RAID 步骤标注 `CONFIG_FC_RAID`）；§3.14.4/§3.14.5 高速切换失败改为「恢复低速 FMC → NAND 回 Mode 0，回滚失败只告警」；§4.1 启动级联把 `fc_init` 排到 NAND 硬件初始化之前；§4.1 资源装配改为 6 步 + 可选 RAID，删除不存在的节点与 ⑥→⑪ 围栏；§4.2 解码顺序改为 ECC 在前；§4.6 改「直读（逐 CW）」只留 8 / 41，完整页读（12 / 28）归入页缓冲中转；§5.5 表尺寸改为 64 × 1 B。
 - **下一步 / 判据**：无。改 FC 初始化 / 服务轮次 / 页缓冲语义时回看 §3.1.4 / §4.1 / §4.6。
-- **证据**：`docs/design/fc_nand_design.md` §3.1.4 / §3.14.4 / §3.14.5 / §4.1 / §4.2 / §4.6 / §5.5；代码对照 `src/fc/fc.c:1504-1565,1614-1642`、`src/fc/fc_pool.c:106-150`、`src/fc/fc_nand_engine.c:707-758`、`src/main.c:573-576`、`src/fc/fc_data_path.c:519,591`、`src/fc/fc_nand_dispatch.c:605-610,1050-1062,1112-1115,1215-1222`；`arm-none-eabi-readelf --debug-dump=info build/debug/bin/debug.elf` → `FC_COMMAND_STATE_E` byte_size 1；`check_docs.py --strict` → OK。
+- **证据**：`docs/design/fc_nand_design.md` §3.1.4 / §3.14.4 / §4.1 / §4.2 / §4.6 / §5.5；代码对照 `src/fc/fc.c:1504-1565,1614-1642`、`src/fc/fc_pool.c:106-150`、`src/fc/fc_nand_engine.c:707-758`、`src/main.c:573-576`、`src/fc/fc_data_path.c:519,591`、`src/fc/fc_nand_dispatch.c:605-610,1050-1062,1112-1115,1215-1222`；`arm-none-eabi-readelf --debug-dump=info build/debug/bin/debug.elf` → `FC_COMMAND_STATE_E` byte_size 1；`check_docs.py --strict` → OK。
 - **历史/验证**：
   - 2026-11-27 文档 × 工作树（含未提交的 FC/FTL 重构）逐条核对 → 7 处确认；只登记未改。
   - 2026-11-27 用户授权一次性修缮 → 7 处按代码更正；strict 0；**纯文档，未编译、未上板；未提交、未推送**。
@@ -4039,10 +4039,10 @@
 
 - **闭合结论**：2026-11-28 复核：2026-11-21 22:58 板端 stats/H2testw 938/866；E1~E13 已落地，调度验收通过；掉电专项另列；并入已闭合。
 
-- **当前事实**：E1~E13 已全部落地，现行设计与代码定位见 `docs/design/ftl_design.md` §3.12.12；迁移期设计稿归档于 `docs/archive/ftl_scheduler_design.md`。`ftl_sched` 接管 L2P load/flush、host group、CP/META/JOURNAL/RR/GC/BBT/L2P CMT flush 后台 job、`WAIT_DEP(MD_SLOT)`、host 写 admission、command lease 单一漏斗、completion hook 与 `stats ftl.sched` / `ftl_ctx sched`；`bg_policy` 只做档位/周期触发与提交。E12（每 class 一套 scheduler credit）已驳回，理由见归档稿 Phase E12。
+- **当前事实**：E1~E13 已全部落地，现行设计与代码定位见 `docs/design/ftl_design.md` §3.4.9；迁移期设计稿归档于 `docs/archive/ftl_scheduler_design.md`。`ftl_sched` 接管 L2P load/flush、host group、CP/META/JOURNAL/RR/GC/BBT/L2P CMT flush 后台 job、`WAIT_DEP(MD_SLOT)`、host 写 admission、command lease 单一漏斗、completion hook 与 `stats ftl.sched` / `ftl_ctx sched`；`bg_policy` 只做档位/周期触发与提交。E12（每 class 一套 scheduler credit）已驳回，理由见归档稿 Phase E12。
 - **影响**：`RISK-CACHE-26` 的 `no evictable` / `flush_defer_md_slot` / `CP phase=1` 环形等待已由调度结构收口；普通路径不再靠调 FC reserve 或 timeout。
 - **方案/下一步**：22:58 镜像通过首轮验收（H2testw 938/866、0 错误；CDM 随机无 host 错误；调度计数闭合）。剩余：掉电恢复专项、多轮重复稳定性；随机读“同 region 反复驱逐/重载”的延迟抖动作为后续优化。
-- **证据**：`docs/archive/ftl_scheduler_design.md`（归档）、`docs/design/ftl_design.md` §3.12.12；`src/ftl/ftl_sched.c/h`；`src/ftl/ftl.c:ftl_service`；`docs/design/storage_controller_design.md` §6.2/§7.3/§7.4/§7.6。
+- **证据**：`docs/archive/ftl_scheduler_design.md`（归档）、`docs/design/ftl_design.md` §3.4.9；`src/ftl/ftl_sched.c/h`；`src/ftl/ftl.c:ftl_service`；`docs/design/storage_controller_design.md` §6.2/§7.3/§7.4/§7.6。
 - **历史/验证**：设计稿已建立；A0 骨架 `src/ftl/ftl_sched.c/h` 已加入（静态 work item 队列 + 空 `ftl_sched_run`，未接管 host/FC 路径）；A1 已把后台预算器统一为 `src/ftl/ftl_sched.c/h` / `bg_policy_*` / `BG_POLICY_TASK_*`；B 已把 CP 的 L2P flush 从直接 `l2p_region_flush_kick` + bool 重试改为 `ftl_sched_l2p_flush_request` 登记，由 `ftl_sched_run` 在资源可用时启动，CP 只观察 pending/failed。B2 增加 `l2p_flush_wait_md`：撞到 md job busy/compact 时暂停重试，`md_handle` 从 busy 回 IDLE 时调用 `ftl_sched_md_slot_released()` 唤醒下一轮；`make all` / `make release` 通过。
   - 2026-11-21 16:23 上板：CP `phase=1` 高频 abort（suppressed 5k~8k）、`flush_defer_md_slot=46,381`、`flush_fail=1,507`。根因：`cp_job_begin()` 的 `memset(h,0,...)` 没有保留新增的 `owner`，第一次 CP 后 `h->owner=NULL`，之后 `cp_regions_flush()` 直接返回 `CP_FLUSH_FAILED`。已把 `owner` 加入窄上下文保存/恢复；`make all` / `make release` 通过，待复测。另：同镜像启动曾记录一次旧 `fc_submission_queue_push` HardFault（PC=0x0801ab96）；用户裁决**忽略，不纳入本轮**。
   - 2026-11-21 C：host 写 admission 接入 `ftl_sched`——`ftl_sched_host_write_admit()` 在 CMT dirty ≥1024 或 free <8 时拒绝新 host 写；HIL `usb_msc` 用现有 `WAIT_GATE` 暂缓 WRITE 提交（读、FLUSH、UNMAP 不经过该判据），由 `usb_msc_task` 下一轮重试；`ftl_submit_common` 对直接走 FTL 的 host 写也做 admission。host 补发改成**读组先、写组后**两轮派发，读不再被长期占着的写组挡住。
