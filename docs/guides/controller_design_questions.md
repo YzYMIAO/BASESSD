@@ -53,7 +53,7 @@
 | 4 | GC / WL / 坏块 / 读恢复 | `ftl_design.md` §3.9~§3.13 | 解释空间回收、磨损与坏块处理 |
 | 5 | HIL / 主机接口 | `storage_controller_design.md` §六、`hil_design.md` | 讲清主机请求如何拆分与完成 |
 | 6 | 调度与 QoS | `storage_controller_design.md` §七、`ftl_design.md` §3.4 | 解释前台保护、后台配额与尾延迟 |
-| 7 | 端到端可靠性 | `storage_controller_design.md` §八、`ftl_design.md` §8.C、`fc_nand_design.md` §8.C | 画出保护链并构造静默失效负例 |
+| 7 | 端到端可靠性 | `storage_controller_design.md` §八、`ftl_design.md` §7.C、`fc_nand_design.md` §8.C | 画出保护链并构造静默失效负例 |
 | 8 | 取舍复盘与迁移 | `controller_target_features.md` §8/§9、`fc_nand_design.md` §6.2/§6.3 | 做一次设计评审或接口迁移方案 |
 
 每轮学完后，用第三部分的对应链串一遍：链 1/3/7 对应可靠性与写路径，链 4 对应读恢复，
@@ -1109,7 +1109,7 @@
 
 #### 7.1 端到端保护链包含哪些层？每一层防的是「静默数据损坏」还是「可检测错误」？
 
-**读**：`docs/design/storage_controller_design.md` §八；`docs/design/ftl_design.md` §8.C
+**读**：`docs/design/storage_controller_design.md` §八；`docs/design/ftl_design.md` §7.C
 
 **简答**：保护链是主机 E2E/PI → HIL CRC/协议校验 → FTL journal/checkpoint/映射校验 → FC CRC/ECC/加扰 → NAND RAID/重试；分别防静默损坏和可检测/可纠错误。
 
@@ -1145,7 +1145,7 @@
 
 #### 7.3 什么是静默失效？为什么「跑通、零告警、断言全绿」不能证明功能生效？
 
-**读**：`CLAUDE.md` §3.2；`docs/design/ftl_design.md` §8.C；`docs/design/fc_nand_design.md` §8.C
+**读**：`CLAUDE.md` §3.2；`docs/design/ftl_design.md` §7.C；`docs/design/fc_nand_design.md` §8.C
 
 **简答**：静默失效 = 功能没生效但测试全绿；例：CRC 恒过、状态字节丢弃、plane 数组未填、断言恒真；要靠负例注入、计数器、输出对比、上板证据。
 
@@ -1289,7 +1289,7 @@
 
 #### 8.5 如果换成 TLC 且容量更大，哪些 FTL 设计需要重估？
 
-**读**：`docs/design/controller_target_features.md` §5；`docs/design/ftl_design.md` §7
+**读**：`docs/design/controller_target_features.md` §5；`docs/design/ftl_design.md` §6
 
 **简答**：TLC 需要更强 ECC/LDPC、read retry/软判决、PFA/read scrub、SLC cache、更多 OP、更慢 tPROG、更高 WAF/热；映射/cache 大小、GC/WL 策略要重估。
 

@@ -3497,7 +3497,7 @@ Checkpoint + Journal replay / PFR
 
 ## 8. FTL 架构选择（ADR）
 
-> 本节从 `ftl_design.md` 的 ADR 章节迁入，保留 ADR-1~17 编号；FTL 设计文档只保留索引。
+> 本节从 `ftl_design.md` 的 ADR 章节迁入，保留 ADR-1~17 编号；FTL 设计文档不再保留摘要索引，ADR 全文见本节。
 > 下文未注明文档名的 `§x.y` 均指 `ftl_design.md`。
 
 ### ADR-1 映射粒度：纯 CW 级页映射
@@ -3773,7 +3773,7 @@ Checkpoint + Journal replay / PFR
 
 ## 9. FTL 模块主流对照
 
-> 本节从 `ftl_design.md` 各模块的「主流对照」迁入；FTL 设计文档只保留「设计取舍」摘要。
+> 本节从 `ftl_design.md` 各模块的「主流对照」迁入；FTL 设计文档不再单独维护对照摘要。
 > 下文未注明文档名的 `§x.y` 均指 `ftl_design.md`。
 
 ### 9.1 引导与掉电恢复

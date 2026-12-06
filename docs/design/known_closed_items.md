@@ -4563,7 +4563,7 @@
 - **后果**：GC/WL 目的页仍逐 plane 单条写，没有 multi-plane 命令。
 - **缓解**：正确性无影响。
 - **下一步**：命令形式优化，需 FC 侧支持。
-- **证据**：`docs/design/ftl_design.md §7.2`。
+- **证据**：`docs/design/ftl_design.md §6.2`。
 - **历史/验证**：
   - （日期未记录）性能项 → 待后续
   - 2026-11-28 用户裁决：性能 backlog → 不实现。
@@ -4747,7 +4747,7 @@
 - **后果**：掉电后 GC 从块头重来。
 - **缓解**：正确性由 F10 + 重试覆盖。
 - **下一步**：性能优化项。
-- **证据**：`docs/design/ftl_design.md §7.2`。
+- **证据**：`docs/design/ftl_design.md §6.2`。
 - **历史/验证**：
   - （日期未记录）设计判定：性能项 → 待后续
   - 2026-11-28：GC Bitmap 性能项，未排期 → 不实现。
@@ -4863,7 +4863,7 @@
 - **不实现结论**：2026-11-28：用户裁决代码为权威，文档跟随；暂不排期；转不实现。
 
 - **当前事实**：契约正文（目标设计）与已落地签名存在偏离（`jrn_handle` trigger、`wbuf_handle` 返回码、`pending_confirm_*` 入参）。
-- **2026-11-26 文档审计补充**：`ftl_design.md` 还有一批正文-代码偏离：§4.5 `close_open_sb`、§4.6 `alloc_log_block`、§4.7 `snapshot_owner_bitmap` 不是当前符号；§5.2 mig job 漏 `WRITE_BATCH/WRITE_SETTLE_BATCH`、pending 漏 cache 类 op；§8.B `cp_handle_s.last_ms` 不存在、`rr_handle_s`/`ftl_io_req_s` 字段清单过简；§2.3.9 上电顺序图把 `bbt_init` 放在 `jrn_init`/`md_load` 之后，与 `ftl.c`/`main.c` 实际顺序相反。
+- **2026-11-26 文档审计补充**：`ftl_design.md` 还有一批正文-代码偏离：§4.5 `close_open_sb`、§4.6 `alloc_log_block`、§4.7 `snapshot_owner_bitmap` 不是当前符号；§5.2 mig job 漏 `WRITE_BATCH/WRITE_SETTLE_BATCH`、pending 漏 cache 类 op；§7.B `cp_handle_s.last_ms` 不存在、`rr_handle_s`/`ftl_io_req_s` 字段清单过简；§2.3.9 上电顺序图把 `bbt_init` 放在 `jrn_init`/`md_load` 之后，与 `ftl.c`/`main.c` 实际顺序相反。
 - **影响**：读者按文档写会调错；签名与契约谁权威未定。
 - **下一步 / 判据**： 已裁决：代码为权威；文档侧按 `docs/guides/doc_authoring.md` 做正文-代码一致性重构（§4/§5/§8 优先）；暂不排期。
 - **来源**：`docs/archive/ftl_module_contracts.md` §12；`RISK-ARCH-10`
