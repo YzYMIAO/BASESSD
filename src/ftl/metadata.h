@@ -743,7 +743,7 @@ _Static_assert((FTL_BLOCK_TOTAL % 32U) == 0U, "FTL_BLOCK_TOTAL 必须是 32 的�
  * 4 块/plane 是用户选定的预算（= 1 MiB，4 块 × 2 plane × 128 KiB）；按 BBT BAD 集分配给
  * BBT / Checkpoint / Journal（目录检查点与 L2P 日志固定区足够大，只跳过 BAD）。
  * 这是「BBT + spare 替换」的主流坏块管理形态：不做 logical→physical remap 表
- *（判据见 docs/design/ftl_design.md §3.3.8）。
+ *（判据见 docs/design/ftl_design.md §3.10.3）。
  * ⚠ 本仓自拟的具体算法（nominal 优先 + 共享 spare 补缺 + 按 sequence 扫描定位）
  *   不冒充行业统一数值。 */
 

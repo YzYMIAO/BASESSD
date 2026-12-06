@@ -21,7 +21,7 @@
  *   顺序流映射页是**本仓自拟**的页型：形态取自 DFTL 的 translation page（顺序流下
  *   LBA 可由位置隐式表达），差异是它放在 Journal 环形页里、页头带全局 page_seq 供回放
  *   定序；每页条目数从 127 提到 508 ⇒ 一次 START/END 可覆盖 ~252 KiB。
- *   详见 docs/design/ftl_design.md §3.7 / §3.16.9。
+ *   详见 docs/design/ftl_design.md §3.7 / §3.16.8。
  *
  * ⚠ **介质读回**不转断言（assertion_guidelines §六 辨析 C）：replay 读的是 NAND 页，
  *   页头可能因掉电撕裂而非法，属预期情形，返回错误/跳过而非断言。模块入口与命令
