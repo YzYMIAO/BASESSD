@@ -2,22 +2,22 @@
  * ftl_host_io.c — host I/O 提交 / group drain / 子操作下发 / 完成入口
  *
  * 职责：
- *   · host 读 / 写请求的入口校验、建组与快路径下发（read / write 共用一份提交骨架）；
- *   · 一个完成组 → 多个 FC 子操作的拆分与连续下发（pair 窗口夹取 / L2P 分组收缩）；
+ *   · host 读 / 写请求的入口校验、建组与快路径下发（读/写各自入口）；
+ *   · 一个完成组 → 多个 FC 子操作的拆分与连续下发（读/写各自组泵与子操作）；
  *   · FC 完成入口：按 {读,写}×{成功,失败} 结算子操作并推进组聚合；
  *   · 顺序流检测与 L2P 预取（host 读路径）。
  *
  * 关键机制：
- *   · 进度单位是 LBA 偏移（g->next / g->total），子操作数由 drain 现场决定；
+ *   · 进度单位是 LBA 偏移（g->next / g->total），子操作数由 read/write group pump 现场决定；
  *   · 三态返回：FTL_OK / FTL_AGAIN（瞬态背压，下轮补发）/ FTL_ERROR（映射损坏等永久失败）；
- *   · drain 的 stall 判据只认「有确定完成时刻的进展」，预算耗尽才判真卡死；
+ *   · group pump 的 stall 判据只认「有确定完成时刻的进展」，预算耗尽才判真卡死；
  *   · 顺序流检测器决定 cache 读/写序列能否开启；预取用 generation 防重入失效。
  *
  * 与其他模块：
- *   · 上游：HIL request / controller 调 ftl_submit_read|write；ftl_sched 调 ftl_host_group_drain；
+ *   · 上游：HIL request / controller 调 ftl_submit_read|write；ftl_sched 调 ftl_host_group_drain（分派到 read/write group pump）；
  *   · 下游：pending（组/子操作账本）、fc_interface（命令池 / 建链）、wbuf / cache_batch
  *     （写打包 / cache 序列）、l2p_cache（映射与预取）；
- *   · 完成路径：FC → ftl_op_drain → ftl_host_io_op_callback；成败分支实现在 ftl_confirm.c。
+ *   · 完成路径：FC → ftl_op_drain → ftl_host_io_op_callback → read/write complete；成败分支实现在 ftl_confirm.c。
  */
 
 #include "assertion.h"
@@ -40,6 +40,29 @@
 /* 写失败透明重试次数上限（H4：只重试一次覆盖「遇到一个新坏块」；第二次仍失败
  * 说明介质 / 通道有问题，如实返回 IO_ERROR，不掩盖故障）。 */
 #define FTL_WRITE_RETRY_MAX (1U)
+
+/* 组泵坐标宏。参数允许重复展开，调用点只传简单局部变量/常量（H42）。
+ * 同型强转不写；指针算术保留唯一必要的 (BYTE *) 转换。
+ * 前置：DIE_MAX > 0、run_page < page_end、remain > 0、group_start <= end。 */
+#define FTL_PAIR_PAGE_BEGIN(lba) ((lba) / FTL_LBA_PER_PAIR)
+
+#define FTL_PAIR_PAGE_END(end) (((end) + FTL_LBA_PER_PAIR - 1U) / FTL_LBA_PER_PAIR)
+
+#define FTL_PAIR_PAGE_BASE(page) ((page)*FTL_LBA_PER_PAIR)
+
+#define FTL_DIE_FIRST_PAGE(page_start, die) ((page_start) + (((die) + DIE_MAX - ((page_start) % DIE_MAX)) % DIE_MAX))
+
+#define FTL_PAIR_WINDOW_LBA(page, group_start) ((((page)*FTL_LBA_PER_PAIR) < (group_start)) ? (group_start) : ((page)*FTL_LBA_PER_PAIR))
+
+#define FTL_PAIR_PAGE_END_LBA(page, group_end) ((((page)*FTL_LBA_PER_PAIR + FTL_LBA_PER_PAIR) > (group_end)) ? (group_end) : ((page)*FTL_LBA_PER_PAIR + FTL_LBA_PER_PAIR))
+
+#define FTL_PAIR_WINDOW_COUNT(remain) (((remain) >= FTL_LBA_PER_PAIR) ? FTL_LBA_PER_PAIR : (remain))
+
+#define FTL_PAIR_WINDOW_BUFFER(base, run_lba, group_start) ((BYTE *)(base) + (((run_lba) - (group_start)) * FTL_IU_BYTES))
+
+#define FTL_DIE_PAGES_LEFT(page_end, run_page) ((((page_end)-1U - (run_page)) / DIE_MAX) + 1U)
+
+#define FTL_DIE_NEXT_PAGE(run_page) ((run_page) + DIE_MAX)
 
 /* 文件级变量 */
 static log_ratelimit_s s_cache_rd_err_log; /* cache 读命令失败（1 s） */
@@ -244,30 +267,26 @@ static void SSD_CODE_FAST __attribute__((noinline)) host_group_stall_dump(const 
 }
 
 /**
- * @brief 下发**一个**子操作（pair 窗口内的连续 LBA 段）——查/分配 PBA、建 FC 命令、注册 pending、submit。
+ * @brief 读子操作：查 L2P、按 (物理 plane, 页) 分组，下发一个 FC 读命令。
  *
  * @param ftl 实例
  * @param gi 组下标
  * @param internal_lba **全局** host LBA（扇区号，数据通路全程用全局 LBA，不预转 local）
  * @param buffer 数据缓冲
- * @param n_cw 入参兼出参（最大可提供 / 实际消费的 LBA 数）。
+ * @param n_cw 入参兼出参（本轮最多可消费 / 实际消费的 LBA 数）
  *
- * @return FTL_OK    已下发（或如未映射读般**同步完成**，不进 outstanding）
- *         FTL_AGAIN 瞬态背压（命令/desc/buffer 池满、SQ 满、pending 表满）→ 排队重试
- *         FTL_ERROR 永久失败（无可用块 / 映射表损坏）
+ * @return FTL_OK    已下发（未映射读可同步零填完成，不进 outstanding）
+ *         FTL_AGAIN 瞬态背压（命令 / desc / buffer 池满、SQ 满、pending 表满）
+ *         FTL_ERROR 永久失败（映射表损坏）
  *
- * @note ⚠ 三态分类是全局枢纽（见文件头的三态说明）。
- * · 读：逐 LBA 查 L2P，按 (物理 plane, 页) 分组——未映射、或同 plane 换了页
- * 即收缩；首个 LBA 就未映射则同步零填 1 个 LBA 并消费它。
- * · 写：按窗口内 LBA 段算 flat 位图（每个 LBA 落自己 plane 位的页 + 自己的
- * CW），一次 alc_super_open_alloc_pair 拿两个 plane 的页。
+ * @note 一个子操作不跨 pair 窗口；逐 LBA 查 L2P，未映射或同 plane 换了页即收缩。
+ *       首个 LBA 未映射时同步零填 1 个 LBA 并消费它；wbuf 命中的 LBA 直接取
+ *       写缓冲，避免读到尚未编程的陈旧映射。
  */
-static ftl_status_e host_group_subop_issue(ftl_ctx_s *ftl, WORD gi, DWORD internal_lba, void *buffer, BYTE *n_cw)
+static ftl_status_e host_read_subop_issue(ftl_ctx_s *ftl, WORD gi, DWORD internal_lba, void *buffer, BYTE *n_cw)
 {
-    pend_group_s *g = &ftl->dev->pending->groups[gi];
-
     // 夹到 pair 窗口：一个子操作不跨窗口（窗口内最多两个 plane 段、每段一个页）。
-    // ⚠ L2P region 512 对齐且 pair 窗口只有 8 个 LBA ⇒ 窗口绝不跨 region。
+    // 读路径没有写专用逻辑；窗口夹取与写路径各自保留一份，避免共享方向函数。
     BYTE n;
     {
         const DWORD window_end = ftl_lba_pair_base(internal_lba) + FTL_LBA_PER_PAIR;
@@ -275,28 +294,6 @@ static ftl_status_e host_group_subop_issue(ftl_ctx_s *ftl, WORD gi, DWORD intern
 
         n = (*n_cw < avail) ? *n_cw : avail;
     }
-
-    // 写：攒进页打包缓冲（窗口满 / 切换窗口时内部触发编程），本函数对写**到此为止**。
-    // 数据在 wb_handle(FLUSH) 里一次编程——分配/建链/提交/确认全在那里。
-    if (pend_op_is_read(g->op) == false)
-    {
-        // 回填窗口夹住后的实际消费数——调用者（ftl_host_group_drain）据此推进 g->next。
-        // ⚠ 不可漏：内部 n 可能被窗口边界夹小（internal_lba 未 8 对齐时 avail<8），
-        // 漏回填会让 g->next 越过窗口、跳过未下发的 LBA。
-        *n_cw = n;
-
-        wb_trigger_s trigger;
-        memset(&trigger, 0, sizeof(trigger));
-        trigger.kind = WBUF_TRIGGER_APPEND;
-        trigger.lba  = internal_lba;
-        trigger.data = buffer;
-        trigger.n    = n;
-        trigger.gi   = gi;
-
-        return wb_handle(ftl->wbuf, &trigger, NULL);
-    }
-
-    /* ── 以下为读路径 ── */
 
     // 命中写缓冲：该 LBA 尚未编程，从缓冲取（否则会读到陈旧 L2P 映射）。同步完成、
     // 消费 1 个 LBA（不进 outstanding）。
@@ -444,25 +441,20 @@ static ftl_status_e host_group_subop_issue(ftl_ctx_s *ftl, WORD gi, DWORD intern
     }
 
     // 本子操作覆盖的 plane 数（决定 operation 码与 plane 段）。
-    // cw_bitmap 非空由 host_group_subop_issue 的拆分子操作保证（至少 1 个 CW）。
     BYTE nplanes = ftl_cw_bitmap_plane_count(cw_bitmap);
 
-    // 资源次序：**先查 pending 表余量，再配 desc 链**。末尾要用一个 pending 槽
-    // 登记本子操作；表满却先建好链，只能整条回滚——白配一场。
-    // ⚠ 必须在 wbuf 命中分支**之后**：那条路径同步完成、不占 pending 槽，不该被表满挡住。
+    // 资源次序：**先查 pending 表余量，再配 desc 链**。
     if (pend_slot_count(ftl->dev->pending) >= FTL_PENDING_MAX)
     {
         return FTL_AGAIN;
     }
 
-    // host 读也必须走预算：否则读突发会把给后台留的命令/buffer 吃光，
-    // CP/收尾命令申请不到槽 ⇒ confirm park timeout。
+    // host 读也必须走预算：否则读突发会把给后台留的命令/buffer 吃光。
     if (ftl_fc_host_budget_ok() == false)
     {
         return FTL_AGAIN;
     }
 
-    // 分配 FC 命令槽（池空 = 瞬态）；host 读走后台额度，保留 L2P demand load 的 CRIT 槽。
     fc_cmd_s *cmd = ftl_cmd_alloc_class(FC_CMD_CLASS_BG);
     if (cmd == NULL)
     {
@@ -470,8 +462,6 @@ static ftl_status_e host_group_subop_issue(ftl_ctx_s *ftl, WORD gi, DWORD intern
     }
     const fc_cmd_id_t cmd_id = cmd->cmd_id;
 
-    // 配置命令头（multi_plane 决定 plane 段，必须早于 ftl_cmd_build_ppa_pair_cw——
-    // 后者按段校验位图）
     cmd->config.operation   = ftl_plane_read_op(nplanes);
     cmd->config.multi_plane = ftl_plane_multi_field(nplanes);
     cmd->config.cw_count    = CW_NUM - 1U;
@@ -480,28 +470,21 @@ static ftl_status_e host_group_subop_issue(ftl_ctx_s *ftl, WORD gi, DWORD intern
     cmd->config.ldpc        = FC_ECC_MODE_NORMAL;
     cmd->config.chain       = FC_CHAIN_END;
     cmd->config.page_type   = FC_PAGE_TYPE_LP;
-    // 本命令的**窗口基址**（扇区 LBA，低 3 位清零）：FC 侧 desc->meta =
-    // (meta & ~PLANE_CW_MASK) | (plane<<2) | cw ⇒ 逐 CW 铸出该 CW 的扇区 LBA。
-    // 传窗口基址（而非 internal_lba）语义更直白，两者在 FC 掩掉低 3 位后等价。
     cmd->meta               = ftl_lba_pair_base(internal_lba);
 
-    // 建 desc 链（逐 plane 各自的 PBA，位图 = 本子操作实际覆盖的 CW）；
-    // desc/buffer 池空 → 瞬态背压
     ftl_status_e ret = ftl_cmd_build_ppa_pair_cw(cmd, pba, cw_bitmap);
     if (ret != FTL_OK)
     {
         fc_command_release(cmd_id);
-        return ret; /* FTL_AGAIN（池空，瞬态）/ FTL_ERROR 原样上抛 */
+        return ret;
     }
 
-    // 注册 pending 子操作（必须早于 submit，避免竞态）。读：owners = 单组位、写专用字段传
-    // INVALID、cw_bitmap 传 0；lba 传**全局** LBA（L2P/Journal/META 均按全局索引）。
     pend_req_s *pending = pend_alloc(ftl->dev->pending, cmd_id);
 
     if (pending == NULL)
     {
         fc_command_release(cmd_id);
-        return FTL_AGAIN; /* pending 表满：瞬态 */
+        return FTL_AGAIN;
     }
 
     pending->owners    = ftl_group_bit(gi);
@@ -514,51 +497,56 @@ static ftl_status_e host_group_subop_issue(ftl_ctx_s *ftl, WORD gi, DWORD intern
     pending->cache_role = PEND_CACHE_ROLE_NONE;
     pend_validate(pending);
 
-    *n_cw = n; /* 回填实际消费的 LBA 数（调用者据此推进） */
+    *n_cw = n;
 
-    // 记账（**必须早于 submit**——submit 之后 completion 可能立即被 drain 处理）
     pend_group_add_subop(ftl->dev->pending, gi);
 
-    // 提交（tag = HOST_IO；ctx 传 NULL —— 私有状态在 pending 表）
     if (ftl_op_submit(cmd, FTL_OP_HOST_IO, NULL) != FTL_OK)
     {
         pend_remove(ftl->dev->pending, cmd_id);
         fc_command_release(cmd_id);
         pend_group_drop_subop(ftl->dev->pending, gi);
-        return FTL_AGAIN; /* SQ 满：瞬态 */
+        return FTL_AGAIN;
     }
 
     return FTL_OK;
 }
 
 /**
- * @brief 连续下发一个组的待下发子操作，直到全部下发完 / 遇瞬态背压（FTL_AGAIN）/遇永久失败（FTL_ERROR）。
+ * @brief 写子操作：把窗口内 LBA 段交给 wbuf；不在这里建 NAND 命令。
  *
- * @param ftl 实例
- * @param gi 组下标。
- *
- * @note **进度单位是 LBA 偏移**（g->next / g->total 都以 LBA 计），不是子操作序号：
- * 一个子操作消费 1..FTL_LBA_PER_PAIR（8）个 LBA，取决于 FTL 现场判断
- * （读路径按 L2P 分组收缩、写路径按 pair 窗口夹住，见 host_group_subop_issue）——
- * "怎么拆"完全由 FTL 决定，调用者不必预先算出子操作数。每次迭代**重取** g
- * （下发可能改变组状态甚至释放本组）；全部子操作都在本函数外异步完成，
- * 故循环末尾统一试触发组完成通知——覆盖"整段未映射读"这种从不进 outstanding、
- * 无人触发完成的组。
- */
-/**
- * @brief 关闭某组持有的 cache 序列（跨 die 查找 owner）。
- *
+ * @param ftl 实例（data die）
  * @param gi 组下标
+ * @param internal_lba 全局 host LBA
+ * @param buffer 数据源
+ * @param n_cw 入参兼出参（本轮最多可消费 / 实际消费的 LBA 数）
+ * @return wb_handle 的三态：FTL_OK / FTL_AGAIN / FTL_ERROR
  *
- * @note 全局序列只可能有一个 owner；逐 die 调 close 是幂等的，避免把序列留在
- *       已失败/已放弃的组上而永久关住序列门控。
+ * @note 一个子操作不跨 pair 窗口；真正的 NAND 页编程由 wbuf 满页或序列收尾触发，
+ *       本函数只负责把 LBA 段追加进写缓冲。
  */
-static void host_group_close_seq(WORD gi)
+static ftl_status_e host_write_subop_issue(ftl_ctx_s *ftl, WORD gi, DWORD internal_lba, void *buffer, BYTE *n_cw)
 {
-    for (BYTE die = 0U; die < DIE_MAX; die++)
+    BYTE n;
     {
-        ftl_cache_seq_close(ftl_ctx_get(die), gi);
+        const DWORD window_end = ftl_lba_pair_base(internal_lba) + FTL_LBA_PER_PAIR;
+        const BYTE  avail      = (window_end - internal_lba);
+
+        n = (*n_cw < avail) ? *n_cw : avail;
     }
+
+    // 回填窗口夹住后的实际消费数——调用者据此推进 g->next。
+    *n_cw = n;
+
+    wb_trigger_s trigger;
+    memset(&trigger, 0, sizeof(trigger));
+    trigger.kind = WBUF_TRIGGER_APPEND;
+    trigger.lba  = internal_lba;
+    trigger.data = buffer;
+    trigger.n    = n;
+    trigger.gi   = gi;
+
+    return wb_handle(ftl->wbuf, &trigger, NULL);
 }
 
 /**
@@ -629,35 +617,34 @@ static void host_group_note_stall(const ftl_ctx_s *ftl, WORD gi)
 }
 
 /**
- * @brief host group drain（设备级唯一实现）：die-major page run，逐窗口解析 data die。
+ * @brief 读组泵：按 die-major 页序推进一个读组，直到完成 / 背压 / 失败。
  *
- * @param ftl 诊断上下文（设备级状态 + 首个 die 的池现场）
+ * @param ftl 实例（设备级状态 + 调度器）
  * @param gi  pending 组下标
  *
- * @note single FTL 下所有 die 共用这一条路径；cache read/program 用
- *       `DIE_MAX × FTL_LBA_PER_PAIR` 的 stride，不再有单 die 分叉实现。
+ * @note 每个完整 pair 窗口先试 cache read 快路径，未命中再下发读子操作；
+ *       跨 die 以 `DIE_MAX` 为步长。组终止（stall / 子操作失败）时必须关闭
+ *       该组持有的 cache 序列门控，否则后续提交会被永久挡住。
  */
-void ftl_host_group_drain(ftl_ctx_s *ftl, WORD gi)
+static void read_group_pump(ftl_ctx_s *ftl, WORD gi)
 {
-    ASSERT(ftl != NULL);
-    ASSERT(gi < FTL_GROUP_MAX);
-
     pend_ctx_s   *table      = ftl->dev->pending;
     pend_group_s *g          = &table->groups[gi];
     const DWORD   start      = g->lba;
     const DWORD   end        = start + g->total;
-    const DWORD   page_start = start / FTL_LBA_PER_PAIR;
-    const DWORD   page_end   = (end + FTL_LBA_PER_PAIR - 1U) / FTL_LBA_PER_PAIR;
+    const DWORD   page_start = FTL_PAIR_PAGE_BEGIN(start);
+    const DWORD   page_end   = FTL_PAIR_PAGE_END(end);
 
+    // 组可能在本轮下发/完成过程中被释放，循环条件每轮重新读 g。
     while ((g->used == true) && (g->next < g->total) && (g->run_die < DIE_MAX))
     {
-        ftl->dev->flags.l2p_defer = false; /* 本轮背压原因由本次下发重新判定 */
+        ftl->dev->flags.l2p_defer = false;
 
+        // 换到新 die：先定位它在窗口内的第一个 page（die-major 顺序）。
         if (g->run_valid == false)
         {
-            const DWORD d     = g->run_die;
-            const DWORD delta = (d + DIE_MAX - (page_start % DIE_MAX)) % DIE_MAX;
-            const DWORD p     = page_start + delta;
+            const DWORD d = g->run_die;
+            const DWORD p = FTL_DIE_FIRST_PAGE(page_start, d);
 
             if (p >= page_end)
             {
@@ -666,36 +653,33 @@ void ftl_host_group_drain(ftl_ctx_s *ftl, WORD gi)
             }
 
             g->run_page  = p;
-            g->run_lba   = (p * FTL_LBA_PER_PAIR < start) ? start : (p * FTL_LBA_PER_PAIR);
+            g->run_lba   = FTL_PAIR_WINDOW_LBA(p, start);
             g->run_valid = true;
         }
 
-        const DWORD page_lba     = g->run_page * FTL_LBA_PER_PAIR;
-        DWORD       page_end_lba = page_lba + FTL_LBA_PER_PAIR;
+        const DWORD page_lba     = FTL_PAIR_PAGE_BASE(g->run_page);
+        const DWORD page_end_lba = FTL_PAIR_PAGE_END_LBA(g->run_page, end);
 
-        if (page_end_lba > end)
-        {
-            page_end_lba = end;
-        }
+        // 组首/尾窗口可能不与 pair 对齐：把游标夹到本页基址。
         if (g->run_lba < page_lba)
         {
             g->run_lba = page_lba;
         }
 
         const DWORD remain = page_end_lba - g->run_lba;
-        BYTE        n_cw   = (remain >= FTL_LBA_PER_PAIR) ? FTL_LBA_PER_PAIR : (BYTE)remain;
-        void       *buffer = (BYTE *)g->completion.buffer + ((g->run_lba - start) * FTL_IU_BYTES);
+        BYTE        n_cw   = FTL_PAIR_WINDOW_COUNT(remain);
+        void       *buffer = FTL_PAIR_WINDOW_BUFFER(g->completion.buffer, g->run_lba, start);
         ftl_ctx_s  *sub    = ftl_ctx_get(g->run_die);
 
-        /* 同一 die 的连续 page 尝试 cache read 序列（stride = DIE_MAX × pair）。 */
-        if ((g->op == PENDING_OP_READ) && (g->run_lba == page_lba) && (remain >= FTL_LBA_PER_PAIR))
+        // 只有「完整 pair + 窗口对齐」才值得进 cache read 批：批成员按 PBA 所在
+        // die 分组，首个 LBA 已映射时用它的 PBA die 取批上下文。
+        if ((g->run_lba == page_lba) && (remain >= FTL_LBA_PER_PAIR))
         {
-            const DWORD pages_left = ((page_end - 1U - g->run_page) / DIE_MAX) + 1U;
+            const DWORD pages_left = FTL_DIE_PAGES_LEFT(page_end, g->run_page);
             const DWORD step       = DIE_MAX * FTL_LBA_PER_PAIR;
             DWORD       used       = 0U;
-            // route 2：fast path 的 sequence 属于 **PBA 的 data die**（可与写策略 die 不同）。
-            // L2P/wbuf 检查已收口到 owner / 全局；这里只负责选物理 sequence 的 die。
-            ftl_ctx_s *cache_ftl   = sub;
+            ftl_ctx_s  *cache_ftl  = sub;
+
             {
                 DWORD p0;
 
@@ -716,6 +700,7 @@ void ftl_host_group_drain(ftl_ctx_s *ftl, WORD gi)
 
             const ftl_cache_read_result_e cr = ftl_cache_read_try(&cache_req, &used);
 
+            // 快路径一次消费多个完整 pair：直接跳到同 die 的下一页。
             if (cr == FTL_CACHE_READ_OK)
             {
                 const DWORD pages_used = used / FTL_LBA_PER_PAIR;
@@ -730,10 +715,11 @@ void ftl_host_group_drain(ftl_ctx_s *ftl, WORD gi)
                 }
                 else
                 {
-                    g->run_lba = g->run_page * FTL_LBA_PER_PAIR;
+                    g->run_lba = FTL_PAIR_PAGE_BASE(g->run_page);
                 }
                 continue;
             }
+            // 连续背压且没有任何确定完成源，才判真卡死；否则保持组等待。
             if (cr == FTL_CACHE_READ_AGAIN)
             {
                 if ((++g->stalls > FTL_DRAIN_STALL_MAX) && (host_drain_progress_pending(ftl->dev, gi) == false))
@@ -741,7 +727,7 @@ void ftl_host_group_drain(ftl_ctx_s *ftl, WORD gi)
                     host_group_note_stall(ftl, gi);
                     g->aggregate_status = SSD_STATUS_IO_ERROR;
                     g->next             = g->total;
-                    host_group_close_seq(gi);
+                    ftl_cache_seq_close(ftl, gi);
                 }
                 break;
             }
@@ -749,16 +735,120 @@ void ftl_host_group_drain(ftl_ctx_s *ftl, WORD gi)
             {
                 g->aggregate_status = SSD_STATUS_IO_ERROR;
                 g->next             = g->total;
-                host_group_close_seq(gi);
+                ftl_cache_seq_close(ftl, gi);
                 break;
             }
-            /* DECLINED：回退普通读。 */
         }
 
-        /* 同一 die 的连续 page 尝试 cache program 序列（stride = DIE_MAX × pair）。 */
-        if ((g->op == PENDING_OP_WRITE) && (g->run_lba == page_lba) && (remain >= FTL_LBA_PER_PAIR))
+        // 子操作可同步完成并释放组；调用后必须重新取组指针。
+        const ftl_status_e st = host_read_subop_issue(sub, gi, g->run_lba, buffer, &n_cw);
+
+        g = &table->groups[gi];
+
+        if (st == FTL_OK)
         {
-            const DWORD pages_left = ((page_end - 1U - g->run_page) / DIE_MAX) + 1U;
+            g->stalls = 0U;
+            g->next += n_cw;
+            g->run_lba += n_cw;
+
+            // 本页窗口消费完：同 die 下一页；越过组尾则换 die。
+            if (g->run_lba >= page_end_lba)
+            {
+                g->run_page = FTL_DIE_NEXT_PAGE(g->run_page);
+                if (g->run_page >= page_end)
+                {
+                    g->run_die++;
+                    g->run_valid = false;
+                }
+                else
+                {
+                    g->run_lba = FTL_PAIR_PAGE_BASE(g->run_page);
+                }
+            }
+            continue;
+        }
+
+        if (st == FTL_AGAIN)
+        {
+            if ((++g->stalls > FTL_DRAIN_STALL_MAX) && (host_drain_progress_pending(ftl->dev, gi) == false))
+            {
+                host_group_note_stall(ftl, gi);
+                g->aggregate_status = SSD_STATUS_IO_ERROR;
+                g->next             = g->total;
+                ftl_cache_seq_close(ftl, gi);
+            }
+            break;
+        }
+
+        LOGE_RL(&s_subop_fail_log, LOG_TAG_FTL "read subop failed gi=%hhu next=%lu/%lu", gi, g->next, g->total);
+        g->aggregate_status = SSD_STATUS_IO_ERROR;
+        g->next             = g->total;
+        ftl_cache_seq_close(ftl, gi);
+        break;
+    }
+
+    pend_group_maybe_finish(table, gi);
+}
+
+/**
+ * @brief 写组泵：按 die-major 页序把一个写组追加进 wbuf，并推进 cache program。
+ *
+ * @param ftl 实例（设备级状态 + 调度器）
+ * @param gi  pending 组下标
+ *
+ * @note 写路径只做 pair 窗口夹取 + wbuf APPEND；页编程、cache program 序列和
+ *       写确认由后续服务推进。组终止时同样关闭该组持有的 cache 序列门控。
+ */
+static void write_group_pump(ftl_ctx_s *ftl, WORD gi)
+{
+    pend_ctx_s   *table      = ftl->dev->pending;
+    pend_group_s *g          = &table->groups[gi];
+    const DWORD   start      = g->lba;
+    const DWORD   end        = start + g->total;
+    const DWORD   page_start = FTL_PAIR_PAGE_BEGIN(start);
+    const DWORD   page_end   = FTL_PAIR_PAGE_END(end);
+
+    // 组可能在本轮下发/完成过程中被释放，循环条件每轮重新读 g。
+    while ((g->used == true) && (g->next < g->total) && (g->run_die < DIE_MAX))
+    {
+        ftl->dev->flags.l2p_defer = false;
+
+        // 换到新 die：先定位它在窗口内的第一个 page（die-major 顺序）。
+        if (g->run_valid == false)
+        {
+            const DWORD d = g->run_die;
+            const DWORD p = FTL_DIE_FIRST_PAGE(page_start, d);
+
+            if (p >= page_end)
+            {
+                g->run_die++;
+                continue;
+            }
+
+            g->run_page  = p;
+            g->run_lba   = FTL_PAIR_WINDOW_LBA(p, start);
+            g->run_valid = true;
+        }
+
+        const DWORD page_lba     = FTL_PAIR_PAGE_BASE(g->run_page);
+        const DWORD page_end_lba = FTL_PAIR_PAGE_END_LBA(g->run_page, end);
+
+        // 组首/尾窗口可能不与 pair 对齐：把游标夹到本页基址。
+        if (g->run_lba < page_lba)
+        {
+            g->run_lba = page_lba;
+        }
+
+        const DWORD remain = page_end_lba - g->run_lba;
+        BYTE        n_cw   = FTL_PAIR_WINDOW_COUNT(remain);
+        void       *buffer = FTL_PAIR_WINDOW_BUFFER(g->completion.buffer, g->run_lba, start);
+        ftl_ctx_s  *sub    = ftl_ctx_get(g->run_die);
+
+        // 完整 pair 且按 die stride 连续时批量进 cache program；否则退回 wbuf
+        // 的单窗口追加，避免在不满页时提前开序列。
+        if ((g->run_lba == page_lba) && (remain >= FTL_LBA_PER_PAIR))
+        {
+            const DWORD pages_left = FTL_DIE_PAGES_LEFT(page_end, g->run_page);
             const DWORD step       = DIE_MAX * FTL_LBA_PER_PAIR;
             DWORD       used       = 0U;
 
@@ -773,6 +863,7 @@ void ftl_host_group_drain(ftl_ctx_s *ftl, WORD gi)
 
             const ftl_cache_write_result_e cw = ftl_cache_write_try(&cache_req, &used);
 
+            // 快路径一次消费多个完整 pair：直接跳到同 die 的下一页。
             if (cw == FTL_CACHE_WRITE_OK)
             {
                 const DWORD pages_used = used / FTL_LBA_PER_PAIR;
@@ -787,10 +878,11 @@ void ftl_host_group_drain(ftl_ctx_s *ftl, WORD gi)
                 }
                 else
                 {
-                    g->run_lba = g->run_page * FTL_LBA_PER_PAIR;
+                    g->run_lba = FTL_PAIR_PAGE_BASE(g->run_page);
                 }
                 continue;
             }
+            // 连续背压且没有任何确定完成源，才判真卡死；否则保持组等待。
             if (cw == FTL_CACHE_WRITE_AGAIN)
             {
                 if ((++g->stalls > FTL_DRAIN_STALL_MAX) && (host_drain_progress_pending(ftl->dev, gi) == false))
@@ -798,7 +890,7 @@ void ftl_host_group_drain(ftl_ctx_s *ftl, WORD gi)
                     host_group_note_stall(ftl, gi);
                     g->aggregate_status = SSD_STATUS_IO_ERROR;
                     g->next             = g->total;
-                    host_group_close_seq(gi);
+                    ftl_cache_seq_close(ftl, gi);
                 }
                 break;
             }
@@ -806,15 +898,15 @@ void ftl_host_group_drain(ftl_ctx_s *ftl, WORD gi)
             {
                 g->aggregate_status = SSD_STATUS_IO_ERROR;
                 g->next             = g->total;
-                host_group_close_seq(gi);
+                ftl_cache_seq_close(ftl, gi);
                 break;
             }
-            /* DECLINED：回退普通写 / wbuf。 */
         }
 
-        const ftl_status_e st = host_group_subop_issue(sub, gi, g->run_lba, buffer, &n_cw);
+        // 子操作可同步完成并释放组；调用后必须重新取组指针。
+        const ftl_status_e st = host_write_subop_issue(sub, gi, g->run_lba, buffer, &n_cw);
 
-        g = &table->groups[gi]; /* 重取：下发可能改变组状态 */
+        g = &table->groups[gi];
 
         if (st == FTL_OK)
         {
@@ -822,9 +914,10 @@ void ftl_host_group_drain(ftl_ctx_s *ftl, WORD gi)
             g->next += n_cw;
             g->run_lba += n_cw;
 
+            // 本页窗口消费完：同 die 下一页；越过组尾则换 die。
             if (g->run_lba >= page_end_lba)
             {
-                g->run_page += DIE_MAX;
+                g->run_page = FTL_DIE_NEXT_PAGE(g->run_page);
                 if (g->run_page >= page_end)
                 {
                     g->run_die++;
@@ -832,7 +925,7 @@ void ftl_host_group_drain(ftl_ctx_s *ftl, WORD gi)
                 }
                 else
                 {
-                    g->run_lba = g->run_page * FTL_LBA_PER_PAIR;
+                    g->run_lba = FTL_PAIR_PAGE_BASE(g->run_page);
                 }
             }
             continue;
@@ -845,19 +938,41 @@ void ftl_host_group_drain(ftl_ctx_s *ftl, WORD gi)
                 host_group_note_stall(ftl, gi);
                 g->aggregate_status = SSD_STATUS_IO_ERROR;
                 g->next             = g->total;
-                host_group_close_seq(gi);
+                ftl_cache_seq_close(ftl, gi);
             }
             break;
         }
 
-        LOGE_RL(&s_subop_fail_log, LOG_TAG_FTL "subop failed gi=%hhu next=%lu/%lu", gi, g->next, g->total);
+        LOGE_RL(&s_subop_fail_log, LOG_TAG_FTL "write subop failed gi=%hhu next=%lu/%lu", gi, g->next, g->total);
         g->aggregate_status = SSD_STATUS_IO_ERROR;
         g->next             = g->total;
-        host_group_close_seq(gi);
+        ftl_cache_seq_close(ftl, gi);
         break;
     }
 
     pend_group_maybe_finish(table, gi);
+}
+
+void ftl_host_group_drain(ftl_ctx_s *ftl, WORD gi)
+{
+    ASSERT(ftl != NULL);
+    ASSERT(gi < FTL_GROUP_MAX);
+
+    const pend_group_s *g = &ftl->dev->pending->groups[gi];
+
+    if (g->used == false)
+    {
+        return;
+    }
+
+    if (g->op == PENDING_OP_READ)
+    {
+        read_group_pump(ftl, gi);
+    }
+    else
+    {
+        write_group_pump(ftl, gi);
+    }
 }
 
 /* ── take ── */
@@ -888,103 +1003,67 @@ BOOL ftl_take_deferred_error(ftl_ctx_s *ftl)
 /* ── submit ── */
 
 /**
- * @brief 读/写共用的提交骨架——入参校验 + 建组 + 快路径下发。
+ * @brief host 读提交：校验 + 建组 + 快路径下发。
  *
- * @param ftl 实例
- * @param req 请求（count = 连续 LBA 数，buffer 非空）
- * @param op PENDING_OP_READ / PENDING_OP_WRITE（决定组类型与日志标签）。
+ * @param req host 读请求（count = 连续 LBA 数，buffer 非空）
+ * @return FTL_OK 已建组；FTL_AGAIN 组槽 / scheduler 满；FTL_ERROR 参数非法 / 越界 / deferred error
  *
- * @return FTL_OK    已建组（可能仍有余量待 host 补发步补发）
- *         FTL_AGAIN host 写被 admission 暂缓 / 组槽不足
- *         FTL_ERROR 参数非法 / 越界 / 延迟写错误
- *
- * @note 两个公开入口的流程**逐字相同**（差异只有 op 与日志文案）⇒ 收敛到本函数
- * 一份，避免两处各自漂移（H6：注释与代码不一致即缺陷，重复实现更甚）。
+ * @note 读路径不查写 admission、不重置写流；读预取只在本组下发完后触发。
  */
-static ftl_status_e host_submit_common(ftl_ctx_s *ftl, const ftl_io_req_s *req, pend_op_e op)
+ftl_status_e ftl_submit_read(const ftl_io_req_s *req)
 {
-    const char *label = (op == PENDING_OP_READ) ? "read" : "write";
-
-    // host 入口：入参来自 HIL，属**不可信输入**（H29）⇒ 保留返回码，不转 ASSERT。
-    if ((ftl == NULL) || (req == NULL) || (req->buffer == NULL))
+    // host 入口不可信（H29）：NULL / 起点 LBA 越界必须先于 owner die 解析拒绝。
+    if ((req == NULL) || (req->lba >= FTL_LBA_MAX))
     {
         return FTL_ERROR;
     }
 
-    // volatile write cache 的**延后错误**：上一次已回执的写后来被判
-    // 失败 ⇒ 用**下一条**命令承载这个结论（主机看到该命令失败一次），与控制器层
-    // `usb_msc_take_deferred_error` 同口径。
-    if (ftl->dev->flags.deferred_error == true)
+    ftl_ctx_s *home = ftl_ctx_get(ftl_lba_region_owner_die(req->lba));
+
+    if ((home == NULL) || (req->buffer == NULL))
     {
-        ftl->dev->flags.deferred_error = false;
-        LOGE(LOG_TAG_FTL "%s: deferred write error from an earlier acked segment — fail this command once\r\n", label);
         return FTL_ERROR;
     }
 
-    // host 写 admission：CMT dirty / free 水位高时不启动新写。USB 前端已在
-    // WAIT_MUTEX 侧暂缓；这里覆盖 CLI / 其他直接走 FTL 的 host 写入口。
-    // free 是设备级账本（B2）；CMT dirty 取 L2P region owner 的 cache。
-    if (op == PENDING_OP_WRITE)
+    // VWC 的延后错误：上一次已回执的写失败，由下一条命令承载一次。
+    if (home->dev->flags.deferred_error == true)
     {
-        const BYTE       owner     = ftl_lba_region_owner_die(req->lba);
-        const ftl_ctx_s *admit_ftl = ftl_ctx_get(owner);
-
-        if (ftl_sched_host_write_is_admitted(admit_ftl) == false)
-        {
-            return FTL_AGAIN;
-        }
+        home->dev->flags.deferred_error = false;
+        LOGE(LOG_TAG_FTL "read: deferred write error from an earlier acked segment — fail this command once\r\n");
+        return FTL_ERROR;
     }
 
-    // 长度 = 连续 LBA 数（上层 block_count）；FTL 自行决定单/双 plane 拆分
-    DWORD count = req->count;
+    const DWORD count = req->count;
+
     if (count == 0U)
     {
         return FTL_ERROR;
     }
 
-    // LBA 范围检查（含末 LBA）。先判起点再用减法判终点，避免 DWORD 加法回绕。
-    if ((req->lba >= FTL_LBA_MAX) || (count > (FTL_LBA_MAX - req->lba)))
+    if (count > (FTL_LBA_MAX - req->lba))
     {
-        LOGE(LOG_TAG_FTL "%s lba out of range lba=%lu count=%lu\r\n", label, req->lba, count);
+        LOGE(LOG_TAG_FTL "read lba out of range lba=%lu count=%lu\r\n", req->lba, count);
         return FTL_ERROR;
     }
 
-    // 写/flush/trim 会打断顺序读流；写在入口处重置检测器。
-    if (op != PENDING_OP_READ)
-    {
-        ftl_seq_reset(ftl);
-    }
+    // 提交读会刷新读流并复位写流；方向切换由 cache 序列门控决定能否延续。
+    host_stream_note(&home->dev->cache_stream.read, req->lba, count);
+    host_stream_reset(&home->dev->cache_stream.write);
 
-    // 顺序流检测（FTL 自判，不是 host 开关）：读 / 写各自累计连续 LBA；换向即复位另一侧。
-    // 它决定 cache 序列**能否开启**；序列打开后的延续由 cache_stream.seq.next_lba 判定
-    // （host 传输段边界不构成断点，见 docs/design/ftl_design.md §3.16）。
-    if (op == PENDING_OP_READ)
-    {
-        host_stream_note(&ftl->dev->cache_stream.read, req->lba, count);
-        host_stream_reset(&ftl->dev->cache_stream.write);
-    }
-    else
-    {
-        host_stream_note(&ftl->dev->cache_stream.write, req->lba, count);
-        host_stream_reset(&ftl->dev->cache_stream.read);
-    }
-
-    // 建完成组（一条 host 请求 = 一个组）。通知字段必须**早于任何下发**填入：
-    // 下发可能当场完成整组，届时通知就要读它们。
-    // 先回收已完成组的 scheduler item：group 槽会被复用，不能让旧 item 留在新组上。
-    ftl_sched_host_reap(ftl);
+    ftl_sched_host_reap(home);
 
     BYTE gi = 0U;
 
-    if (pend_group_alloc(ftl->dev->pending, &gi) == false)
+    if (pend_group_alloc(home->dev->pending, &gi) == false)
     {
-        // 组表满是**瞬态资源**（H38）：上层据此排队重试，不能报永久失败。
-        LOGE(LOG_TAG_FTL "%s: no free group slot\r\n", label);
+        LOGE(LOG_TAG_FTL "read: no free group slot\r\n");
         return FTL_AGAIN;
     }
-    pend_group_s *g      = &ftl->dev->pending->groups[gi];
-    g->op                = op;
-    g->total             = count; /* 进度以 **LBA** 计（子操作数由 drain 现场决定，可降级） */
+
+    // 组字段必须在 begin / kick 之前填完整：下发路径会立刻读取游标与 buffer。
+    pend_group_s *g      = &home->dev->pending->groups[gi];
+    g->op                = PENDING_OP_READ;
+    g->total             = count;
     g->next              = 0U;
     g->outstanding       = 0U;
     g->stalls            = 0U;
@@ -997,35 +1076,34 @@ static ftl_status_e host_submit_common(ftl_ctx_s *ftl, const ftl_io_req_s *req, 
     g->aggregate_status  = SSD_STATUS_OK;
     g->cmd_remaining     = req->cmd_remaining;
 
-    if (ftl_sched_host_begin(ftl->sched, gi, (op == PENDING_OP_READ)) == false)
+    // begin 失败只回滚组槽；此时还没有子操作，也没有 cache 序列归属。
+    if (ftl_sched_host_begin(home->sched, gi, true) == false)
     {
-        pend_group_release(ftl->dev->pending, gi);
-        return FTL_AGAIN; /* scheduler host 上限 / item 池满：瞬态 */
+        pend_group_release(home->dev->pending, gi);
+        return FTL_AGAIN;
     }
 
-    // 序列延续只看 **LBA 连续性**（与 host 传输段边界 / 命令身份无关）：方向不同或
-    // 接续点不一致 ⇒ 上一序列不可能再由本请求续。
-    //   读序列：直接放弃（不发 LAST）；
-    //   写序列：设备侧没有数据页可 END ⇒ 由 service 用 **padding END** 有序收尾
-    //          （不能 abort：未确认页已经对 host 提前回执，abort 会丢已确认数据）。
-    if (ftl->dev->cache_stream.seq.active == true)
+    // 设备级 cache 序列只允许一条：连续读才延续；读序列被打断就直接放弃，
+    // 写序列被打断只能请求收尾（已提前回执的页不能 abort）。
+    if (home->dev->cache_stream.seq.active == true)
     {
-        const ftl_cache_seq_kind_e want      = (op == PENDING_OP_READ) ? FTL_CACHE_SEQ_READ : FTL_CACHE_SEQ_WRITE;
-        const BOOL                 continues = (ftl->dev->cache_stream.seq.kind == want) && (ftl->dev->cache_stream.seq.next_lba == req->lba);
+        const BOOL continues = (home->dev->cache_stream.seq.kind == FTL_CACHE_SEQ_READ) &&
+                               (home->dev->cache_stream.seq.next_lba == req->lba);
 
         if (continues == false)
         {
-            if (ftl->dev->cache_stream.seq.kind == FTL_CACHE_SEQ_READ)
+            if (home->dev->cache_stream.seq.kind == FTL_CACHE_SEQ_READ)
             {
-                ftl_cache_seq_release(ftl);
+                ftl_cache_seq_release(home);
             }
             else
             {
-                ftl->dev->cache_stream.seq.close_requested = true;
+                home->dev->cache_stream.seq.close_requested = true;
             }
         }
     }
 
+    // 完成回调字段在 kick 前填好：快路径可能同步完成整个组。
     g->completion.complete_flag   = req->complete_flag;
     g->completion.status_out      = req->status_out;
     g->completion.on_complete     = req->on_complete;
@@ -1033,72 +1111,280 @@ static ftl_status_e host_submit_common(ftl_ctx_s *ftl, const ftl_io_req_s *req, 
     g->completion.read_ready      = req->read_ready;
     g->completion.read_ready_ctx  = req->read_ready_ctx;
 
-    // 先更新顺序检测（纯 RAM，无 I/O），drain 后才真正起预取，给 host 读让资源。
-    // 记 generation：drain 内 on_complete 可能重入 submit 并再次更新检测器。
-    DWORD seq_gen = 0U;
+    host_seq_note_read(home, req);
+    const DWORD seq_gen = home->dev->cache_stream.prefetch_generation;
 
-    if (op == PENDING_OP_READ)
+    // kick 可能同步推进到组完成；预取判据必须看 kick 之后的状态。
+    ftl_sched_host_kick(home, gi);
+
+    const pend_group_s *g_done = &home->dev->pending->groups[gi];
+
+    if (g_done->next >= g_done->total)
     {
-        host_seq_note_read(ftl, req);
-        seq_gen = ftl->dev->cache_stream.prefetch_generation;
-    }
-
-    // 快路径：只推进**本组**，不扫其它 host 组。批量派发留给 ftl_service；
-    // 否则一次 submit 会把所有组的 stall 计数推进一遍，无时间流逝却可能判卡死。
-    ftl_sched_host_kick(ftl, gi);
-
-    if (op == PENDING_OP_READ)
-    {
-        const pend_group_s *g_done = &ftl->dev->pending->groups[gi];
-
-        // 本组还有未下发的子操作（背压）⇒ 不给预取抢资源；等本组下发完再预取。
-        if (g_done->next >= g_done->total)
-        {
-            host_seq_prefetch_pending(ftl, seq_gen);
-        }
+        host_seq_prefetch_pending(home, seq_gen);
     }
 
     return FTL_OK;
 }
 
-/** @brief 设备级 host 读提交。 */
-ftl_status_e ftl_submit_read(const ftl_io_req_s *req)
-{
-    // host 入口不可信（H29）：NULL / 起点 LBA 越界必须先于 owner die 解析拒绝
-    // （owner 解析需要合法的 region 坐标）。
-    if ((req == NULL) || (req->lba >= FTL_LBA_MAX))
-    {
-        return FTL_ERROR;
-    }
-
-    // home ctx = L2P region owner（元数据落点）；data die 由 PBA 给出。
-    ftl_ctx_s *home = ftl_ctx_get(ftl_lba_region_owner_die(req->lba));
-
-    return host_submit_common(home, req, PENDING_OP_READ);
-}
-
-/** @brief 设备级 host 写提交。 */
+/**
+ * @brief host 写提交：校验 + admission + 建组 + 快路径下发。
+ *
+ * @param req host 写请求（count = 连续 LBA 数，buffer 非空）
+ * @return FTL_OK 已建组；
+ *         FTL_AGAIN 写 admission / 组槽 / scheduler 满；
+ *         FTL_ERROR 参数非法 / 越界 / deferred error
+ *
+ * @note 写路径不碰读预取、read_ready；会重置顺序读流，并处理 cache 写序列延续。
+ */
 ftl_status_e ftl_submit_write(const ftl_io_req_s *req)
 {
-    // host 入口不可信（H29）：NULL / 起点 LBA 越界必须先于 owner die 解析拒绝
-    // （owner 解析需要合法的 region 坐标）。
     if ((req == NULL) || (req->lba >= FTL_LBA_MAX))
     {
         return FTL_ERROR;
     }
 
-    // home ctx = L2P region owner（元数据落点）；data die 由 PBA 给出。
     ftl_ctx_s *home = ftl_ctx_get(ftl_lba_region_owner_die(req->lba));
 
-    return host_submit_common(home, req, PENDING_OP_WRITE);
+    if ((home == NULL) || (req->buffer == NULL))
+    {
+        return FTL_ERROR;
+    }
+
+    if (home->dev->flags.deferred_error == true)
+    {
+        home->dev->flags.deferred_error = false;
+        LOGE(LOG_TAG_FTL "write: deferred write error from an earlier acked segment — fail this command once\r\n");
+        return FTL_ERROR;
+    }
+
+    if (ftl_sched_host_write_is_admitted(home) == false)
+    {
+        return FTL_AGAIN;
+    }
+
+    const DWORD count = req->count;
+
+    if (count == 0U)
+    {
+        return FTL_ERROR;
+    }
+
+    if (count > (FTL_LBA_MAX - req->lba))
+    {
+        LOGE(LOG_TAG_FTL "write lba out of range lba=%lu count=%lu\r\n", req->lba, count);
+        return FTL_ERROR;
+    }
+
+    ftl_seq_reset(home);
+    // 提交写会刷新写流并复位读流；写序列只能在连续 LBA 上延续。
+    host_stream_note(&home->dev->cache_stream.write, req->lba, count);
+    host_stream_reset(&home->dev->cache_stream.read);
+
+    ftl_sched_host_reap(home);
+
+    BYTE gi = 0U;
+
+    if (pend_group_alloc(home->dev->pending, &gi) == false)
+    {
+        LOGE(LOG_TAG_FTL "write: no free group slot\r\n");
+        return FTL_AGAIN;
+    }
+
+    // 组字段必须在 begin / kick 之前填完整：下发路径会立刻读取游标与 buffer。
+    pend_group_s *g      = &home->dev->pending->groups[gi];
+    g->op                = PENDING_OP_WRITE;
+    g->total             = count;
+    g->next              = 0U;
+    g->outstanding       = 0U;
+    g->stalls            = 0U;
+    g->run_die           = 0U;
+    g->run_page          = 0U;
+    g->run_lba           = 0U;
+    g->run_valid         = false;
+    g->lba               = req->lba;
+    g->completion.buffer = req->buffer;
+    g->aggregate_status  = SSD_STATUS_OK;
+    g->cmd_remaining     = req->cmd_remaining;
+
+    // begin 失败只回滚组槽；此时还没有子操作，也没有 cache 序列归属。
+    if (ftl_sched_host_begin(home->sched, gi, false) == false)
+    {
+        pend_group_release(home->dev->pending, gi);
+        return FTL_AGAIN;
+    }
+
+    // 与读提交同一套门控：连续写延续写序列；方向切换时读序列直接放弃，
+    // 写序列请求 padding 收尾（已提前回执的页必须走有序结束）。
+    if (home->dev->cache_stream.seq.active == true)
+    {
+        const BOOL continues = (home->dev->cache_stream.seq.kind == FTL_CACHE_SEQ_WRITE) &&
+                               (home->dev->cache_stream.seq.next_lba == req->lba);
+
+        if (continues == false)
+        {
+            if (home->dev->cache_stream.seq.kind == FTL_CACHE_SEQ_READ)
+            {
+                ftl_cache_seq_release(home);
+            }
+            else
+            {
+                home->dev->cache_stream.seq.close_requested = true;
+            }
+        }
+    }
+
+    // 完成回调字段在 kick 前填好：快路径可能同步完成整个组。
+    g->completion.complete_flag   = req->complete_flag;
+    g->completion.status_out      = req->status_out;
+    g->completion.on_complete     = req->on_complete;
+    g->completion.on_complete_ctx = req->on_complete_ctx;
+    g->completion.read_ready      = req->read_ready;
+    g->completion.read_ready_ctx  = req->read_ready_ctx;
+
+    // kick 只尝试立即下发；遇到背压由组泵后续重试，本函数仍按已建组返回。
+    ftl_sched_host_kick(home, gi);
+
+    return FTL_OK;
 }
 
 /* ── host_io ── */
 
 /**
- * @brief host IO 命令完成入口
+ * @brief 一个读 FC 命令的完成结算：回拷数据 / 失败分派，再结算所属组。
  *
- * 按 {读,写}×{成功,失败} 分派到四个分支；组结算见各分支。
+ * @param ftl        实例
+ * @param cmd        FC 命令（释放用）
+ * @param pending    该命令对应的 pending 子操作
+ * @param cmd_id     命令号（从 pending 表移除用）
+ * @param completion FC 完成状态
+ *
+ * @note 普通读失败托管给 Read Recovery；cache read 成员失败不启动 RR——RR 会向
+ *       同一 LUN 插命令，破坏 31h/3Fh cache 管线，因此直接报组错误。
+ */
+static void host_read_complete(ftl_ctx_s *ftl, fc_cmd_s *cmd, pend_req_s *pending, WORD cmd_id, const fc_cmd_status_s *completion)
+{
+    ssd_status_e sub_op_status = SSD_STATUS_OK;
+
+    // 成功：按 desc 链序回拷；链比请求短时返回 IO_ERROR，不能把未写满的
+    // 缓冲当数据交给 host。
+    if (fc_cmd_status_is_success(completion->status))
+    {
+        sub_op_status = ftl_host_io_read_ok(ftl, cmd, pending, cmd_id);
+#if SSD_STATS_PERSIST_ENABLE
+        if (sub_op_status == SSD_STATUS_OK)
+        {
+            ftl_op_lifetime_note_host_io(ftl, pending, false);
+        }
+#endif
+    }
+    else if (pending->op == PENDING_OP_READ_CACHE)
+    {
+        // cache sequence 仍在同 LUN 队列里：这里启动 RR 会向同 LUN 插命令，
+        // 破坏 31h/3Fh 管线。直接报组错误；后续成员照常完成。
+        LOGE_RL(&s_cache_rd_err_log, LOG_TAG_FTL "cache read cmd failed lba=%lu cmd=%hu st=0x%02lX pba=%08lX", pending->lba, cmd_id, (DWORD)completion->status, ftl_cmd_pba(cmd));
+        sub_op_status = SSD_STATUS_IO_ERROR;
+    }
+    else
+    {
+        // 普通读失败：子操作托管给 RR（保留 pending、组在飞数不递减），
+        // 由恢复 job 收尾后再结算；不能在这里直接完成组。
+        ftl_host_io_read_fail(ftl, pending);
+        fc_command_release(cmd->cmd_id);
+        return;
+    }
+
+    // 子操作完成 → 组聚合。owners 必须在 pend_remove 之前取走：组完成通知可能重入
+    // ftl_submit_* 并复用本槽。
+    const DWORD owners = pending->owners;
+
+    pend_remove(ftl->dev->pending, cmd_id);
+    pend_group_subop_finish_multi(ftl->dev->pending, owners, sub_op_status);
+    fc_command_release(cmd->cmd_id);
+}
+
+/**
+ * @brief 一个写 FC 命令的完成结算：page0 / cache 成员 / 普通写的确认与重试。
+ *
+ * @param ftl        实例
+ * @param cmd        FC 命令（重试 / 释放用）
+ * @param pending    该命令对应的 pending 子操作
+ * @param cmd_id     命令号（从 pending 表移除用）
+ * @param completion FC 完成状态
+ *
+ * @note cache program 成员由序列上下文结算，不走透明重试；普通写失败在限额内
+ *       换新块重发一次，成功则组保持在飞，失败才按 IO_ERROR 收尾。
+ */
+static void host_write_complete(ftl_ctx_s *ftl, fc_cmd_s *cmd, pend_req_s *pending, WORD cmd_id, const fc_cmd_status_s *completion)
+{
+    ssd_status_e sub_op_status = SSD_STATUS_OK;
+
+    // cache program 成员：中间页/末页/失败均由 batch 上下文结算；
+    // 不走透明重试（op44 不能回读重发），也不走普通写失败分支（不按 plane 标坏）。
+    if (pend_op_is_write_cache(pending->op))
+    {
+        ftl_cache_write_member_finish(ftl, pending, completion);
+        fc_command_release(cmd->cmd_id);
+        return;
+    }
+
+    if (fc_cmd_status_is_success(completion->status))
+    {
+        // page0 异步写屏障：只记**本命令实际覆盖的 plane**。
+        if (pending->op == PENDING_OP_WRITE_PAGE0)
+        {
+            for (BYTE plane = 0U; plane < PLANE_NUM; plane++)
+            {
+                alc_super_open_note_page_programmed(ftl->alloc, FTL_TEMP_HOT, pending->new_pba[plane]);
+            }
+        }
+        else
+        {
+            for (BYTE p = 0U; p < PLANE_NUM; p++)
+            {
+                if (bit_mask_any(pending->cw_bitmap, ftl_cw_plane_mask(p)))
+                {
+                    alc_super_open_note_page_programmed(ftl->alloc, FTL_TEMP_HOT, pending->new_pba[p]);
+                }
+            }
+        }
+
+        // 普通写成功：确认 Journal + L2P。true = region 未就绪已转「待入账」，
+        // 子操作脱钩，由 ftl_confirm_service 推进，不能在此递减组在飞数。
+        if (ftl_host_io_write_ok(ftl, pending))
+        {
+#if SSD_STATS_PERSIST_ENABLE
+            ftl_op_lifetime_note_host_io(ftl, pending, true);
+#endif
+            fc_command_release(cmd->cmd_id);
+            return;
+        }
+    }
+    else
+    {
+        ftl_host_io_write_fail(ftl, pending, completion);
+
+        // 透明重试：同一页在新块上重发一次。成功 ⇒ 组保持 pending（不递减在飞数），
+        // 由新命令的完成继续推进；失败 ⇒ 走原 IO_ERROR 收尾。
+        if ((pending->op != PENDING_OP_WRITE_PAGE0) && (pending->retry_count < FTL_WRITE_RETRY_MAX) &&
+            (ftl_write_retry(ftl, pending, cmd) == FTL_OK))
+        {
+            fc_command_release(cmd->cmd_id);
+            return;
+        }
+
+        sub_op_status = SSD_STATUS_IO_ERROR;
+    }
+
+    const DWORD owners = pending->owners;
+
+    pend_remove(ftl->dev->pending, cmd_id);
+    pend_group_subop_finish_multi(ftl->dev->pending, owners, sub_op_status);
+    fc_command_release(cmd->cmd_id);
+}
+
+/**
+ * @brief host IO 命令完成入口：只做方向分派与查找，具体结算在 read/write complete。
  *
  * @param ftl        实例
  * @param completion FC 完成状态
@@ -1106,135 +1392,29 @@ ftl_status_e ftl_submit_write(const ftl_io_req_s *req)
  */
 void ftl_host_io_op_callback(ftl_ctx_s *ftl, const fc_cmd_status_s *completion, void *ctx)
 {
-    SSD_DISCARD(ctx); /* host I/O 不登记request 表 */
+    SSD_DISCARD(ctx);
 
-    // cmd_id 由 NAND 从本命令回填；公共壳 fc_command_lookup 已断言
-    // ID 在池内，恒返回非空指针。
     WORD      cmd_id = completion->cmd_id;
     fc_cmd_s *cmd    = fc_command_lookup(cmd_id);
 
-    // ftl 恒非空（归属表早于逐实例 boot 设好，见 ftl_op.h）；NULL = 编程错误 ⇒
-    // ASSERT 而非 if-guard：release 下解引用留现场，比静默吞完成可定位。
     ASSERT(ftl != NULL);
 
     pend_req_s *pending = pend_find(ftl->dev->pending, cmd_id);
 
-    if (pending != NULL)
+    if (pending == NULL)
     {
-        ssd_status_e sub_op_status = SSD_STATUS_OK;
-
-        // 成败判据 = **全部**错误位（UNC / CRC / META_ERROR / NAND_FAIL / TIMEOUT / RAID），
-        // 不是单看 NAND_FAIL：ECC 不可纠只置 UNC（fc_data_path.c 的 ECC 分支），
-        // 页内 META 不符只置 META_ERROR——两者的 NAND_FAIL 都恒清，单看它会把
-        // 「内容不可信」当成功。且 UNC 时 FC 跳过后面的解扰/修正步骤，缓冲里
-        // 是**加扰垃圾**，搬给 host 就是静默数据损坏。判据见 fc_cmd_status_has_error()。
-        //
-        // 分流依据是 pending->op（显式操作类型），不是 buffer——写请求的 buffer
-        // 是数据源、恒非空，用 buffer 判别会把写全判成读。
-        const BOOL is_read = pend_op_is_read(pending->op);
-
-        if (pend_op_is_write_cache(pending->op))
-        {
-            // cache program 成员：中间页/末页/失败均由 batch 上下文结算；
-            // 不走透明重试（op44 不能回读重发），也不走普通写失败分支（不按 plane 标坏）。
-            ftl_cache_write_member_finish(ftl, pending, completion);
-            fc_command_release(cmd->cmd_id);
-            return;
-        }
-
-        if (fc_cmd_status_is_success(completion->status))
-        {
-            if (is_read == false)
-            {
-                // page0 异步写屏障：只记**本命令实际覆盖的 plane**。PAGE0 补全写
-                // 覆盖两 plane（缺失 plane 写零），两个 page0 都已编程。
-                if (pending->op == PENDING_OP_WRITE_PAGE0)
-                {
-                    for (BYTE plane = 0U; plane < PLANE_NUM; plane++)
-                    {
-                        alc_super_open_note_page_programmed(ftl->alloc, FTL_TEMP_HOT, pending->new_pba[plane]);
-                    }
-                }
-                else
-                {
-                    for (BYTE p = 0U; p < PLANE_NUM; p++)
-                    {
-                        if (bit_mask_any(pending->cw_bitmap, ftl_cw_plane_mask(p)))
-                        {
-                            alc_super_open_note_page_programmed(ftl->alloc, FTL_TEMP_HOT, pending->new_pba[p]);
-                        }
-                    }
-                }
-            }
-
-            if (is_read)
-            {
-                sub_op_status = ftl_host_io_read_ok(ftl, cmd, pending, cmd_id);
-#if SSD_STATS_PERSIST_ENABLE
-                if (sub_op_status == SSD_STATUS_OK)
-                {
-                    ftl_op_lifetime_note_host_io(ftl, pending, false);
-                }
-#endif
-            }
-            else
-            {
-                // 普通写 / page0 写：完成后确认映射（cache program 成员已在上面分流）。
-                if (ftl_host_io_write_ok(ftl, pending))
-                {
-#if SSD_STATS_PERSIST_ENABLE
-                    ftl_op_lifetime_note_host_io(ftl, pending, true);
-#endif
-                    fc_command_release(cmd->cmd_id);
-                    return;
-                }
-            }
-        }
-        else if (is_read)
-        {
-            if (pending->op == PENDING_OP_READ_CACHE)
-            {
-                // cache sequence 仍在同 LUN 队列里：这里启动 RR 会向同 LUN 插命令，
-                // 破坏 31h/3Fh 管线。直接报组错误；后续成员照常完成。
-                // 失败原因（NAND_FAIL/UNC/CRC/META/EMPTY…）只在这条 completion 上有，
-                // 限流打出来：定位「缓存读指到了什么页」不靠猜。
-                LOGE_RL(&s_cache_rd_err_log, LOG_TAG_FTL "cache read cmd failed lba=%lu cmd=%hu st=0x%02lX pba=%08lX", pending->lba, cmd_id, (DWORD)completion->status, ftl_cmd_pba(cmd));
-                sub_op_status = SSD_STATUS_IO_ERROR;
-            }
-            else
-            {
-                ftl_host_io_read_fail(ftl, pending);
-                fc_command_release(cmd->cmd_id);
-                return;
-            }
-        }
-        else
-        {
-            ftl_host_io_write_fail(ftl, pending, completion);
-
-            // 透明重试：同一页在新块上重发一次。成功 ⇒ 组保持 pending（**不**递减
-            // 在飞数），由新命令的完成继续推进；失败 ⇒ 走原 IO_ERROR 收尾。
-            if ((pending->op != PENDING_OP_WRITE_PAGE0) && (pending->retry_count < FTL_WRITE_RETRY_MAX) && (ftl_write_retry(ftl, pending, cmd) == FTL_OK))
-            {
-                fc_command_release(cmd->cmd_id);
-                return;
-            }
-
-            sub_op_status = SSD_STATUS_IO_ERROR;
-        }
-
-        // 子操作完成 → 组聚合：通知字段（complete_flag/status_out/
-        // on_complete）只在组全部子操作完成后触发一次。
-        // ⚠ 页打包下一页可能由**多个组**拼成 ⇒ 按 owners 位掩码逐组递减。
-        // ⚠ owners 必须在 pend_remove **之前**取走：组完成通知会调 on_complete，
-        // 回调可能重入 ftl_submit_* 并复用本槽 ⇒ 释放后再读就是读别人的字段。
-        // （另外两处结算点 read_recovery.c / pend_confirm_settle 同此顺序。）
-        DWORD owners = pending->owners;
-
-        pend_remove(ftl->dev->pending, cmd_id);
-        pend_group_subop_finish_multi(ftl->dev->pending, owners, sub_op_status);
+        fc_command_release(cmd->cmd_id);
+        return;
     }
-    fc_command_release(cmd->cmd_id);
+
+    if (pend_op_is_read(pending->op))
+    {
+        host_read_complete(ftl, cmd, pending, cmd_id, completion);
+    }
+    else
+    {
+        host_write_complete(ftl, cmd, pending, cmd_id, completion);
+    }
 }
 
 /**

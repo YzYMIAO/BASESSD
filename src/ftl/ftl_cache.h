@@ -91,6 +91,11 @@ typedef struct FTL_CACHE_WRITE_S
     ftl_cache_verdict_s verdict[FTL_CACHE_SEQ_RING]; /* 页尚未入表时的暂存结论 */
 } ftl_cache_write_s;
 
+/*
+ * 读/写序列共用一个设备级 seq：同一 die 同时只能有一条 cache 序列（命令管线门控）。
+ * 拆成 read_seq / write_seq 会允许非法并发；方向差异由 read_try / write_try 与
+ * read/write group pump 分开，状态仍是共享服务。
+ */
 typedef struct FTL_CACHE_SEQ_S
 {
     ftl_cache_seq_kind_e kind;

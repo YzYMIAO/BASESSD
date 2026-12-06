@@ -60,6 +60,7 @@
 | `read_recovery` | `src/ftl/read_recovery.c` | `rr_*`、健康等级、预测退役、读失败闸门 | pure / media / negative |
 | `cache_batch` / L2P cache | `src/ftl/cache_batch.c`、`src/ftl/l2p_cache.c` | FAILC、早回执、序列读、CMT 写回 | pure / media / negative |
 | `ftl.c` / `ftl_fc_interface` | `src/ftl/ftl.c`、`ftl_fc_interface.c` | `ftl_*` 对外接口、提交 / 取完成 / 同步等待 | media / negative |
+| host IO / 读写路径 | `src/ftl/ftl_host_io.c` | `ftl_submit_read` / `ftl_submit_write`、read/write group pump、方向完成分派 | media / negative |
 | `power_failure_recovery` | `src/ftl/power_failure_recovery.c` | `pfr_*`、启动恢复、CP / Journal / BBT 对账 | media / negative |
 | `ftl_ut_common` | `tests/unit/ftl_ut_common.c` | 活实例、测试 RAM、伪时钟、模拟重启、清理断言 | 所有套件 |
 
@@ -554,6 +555,8 @@ media：`alloc_fail_bounded`、`gc_read_fail_bounded`、`gc_write_fail_bounded`�
 **设计要点**
 
 - host 入口返回码：`FTL_ERROR` 永久失败、`FTL_AGAIN` 瞬态资源；资源空 / 满一律 AGAIN。
+- `ftl_submit_read` / `ftl_submit_write` 是两个方向入口：读不查写 admission，写不碰读预取；
+  方向专属逻辑不得回流到共享 helper。
 - `ftl_submit_*` 在分配池资源前校验 count / buffer / LBA；非法参数不改任何账本。
 - 同步等待必须处理迟到完成与超时；不能永久悬挂。
 - `format_and_roundtrip` 是端到端最小闭环：format → 8 LBA 写 → flush → 读回逐字节一致。
@@ -561,6 +564,7 @@ media：`alloc_fail_bounded`、`gc_read_fail_bounded`、`gc_write_fail_bounded`�
 | 设计点 | 判据 | 代表用例 | 缺口 |
 |---|---|---|---|
 | host 参数 | count=0 / buffer=NULL / LBA 越界在分配资源前拒绝 | `host_submit_invalid_args`、`iface_sparse_page` | — |
+| 读写方向分离 | 写 admission 只挡写；读在写暂缓时仍受理，且写拒绝不建组 | `host_submit_read_skips_write_admission` | — |
 | 端到端写读 | format → 写 → flush → 读回逐字节一致 | `format_and_roundtrip` | — |
 | 参数矩阵 | count=1/7/8/9/64；8 是 pair 边界、9 跨 pair、7 奇尾；起点按种子随机 | `host_io_matrix` | — |
 | 随机构造 | 固定种子 8 轮随机 LBA/长度写读，每轮 flush 后读回 | `host_io_random` | — |
@@ -575,7 +579,8 @@ media：`alloc_fail_bounded`、`gc_read_fail_bounded`、`gc_write_fail_bounded`�
 （数据面失败有界）、`rr_read_fail_bounded`（RR 读失败有界）、`fc_status_nand_fail`
 （NAND 状态失败透传）、`seq_gate_starve`（序列门控不饿死前台）、
 `host_read_multiplane_stats`（多 plane 读统计正确）、`host_group_exhaustion`
-（host 组槽耗尽返回 AGAIN）。
+（host 组槽耗尽返回 AGAIN）、`host_submit_read_skips_write_admission`
+（写 admission 暂缓不挡读）。
 
 **缺口**
 

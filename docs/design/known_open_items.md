@@ -1532,7 +1532,7 @@
 - **影响**：组失败或被放弃后，序列门控可能永久关闭该 die 的提交；`AGAIN` 也可能把 cache ring / Journal 页写 / wbuf 编程等正常等待误判成卡死。
 - **缓解**：单 die 路径原本已关闭，且单 die 全量 UT（含组耗尽/背压负例）已过；多 die 形态不对外承诺。
 - **下一步**：多 die 验证跨 die 组放弃与正常背压不误报（单 die 判据已过）。
-- **证据**：`src/ftl/ftl_host_io.c` 的 `host_group_close_seq` / `host_drain_progress_pending` 与 `host_group_drain_global` 终止分支。
+- **证据**：`src/ftl/ftl_host_io.c` 的 `ftl_cache_seq_close` 调用点 / `host_drain_progress_pending` 与 `host_group_drain_global` 终止分支。
 - **关联**：`ISS-ARCH-08`。
 - **历史/验证**：
   - 2026-12-03 修复：全局 drain 在所有终止分支调用 `host_group_close_seq(gi)`；`AGAIN` 预算改用 `host_drain_progress_pending()`，与单 die 共用同一判据。`make all` / `make release` 通过。

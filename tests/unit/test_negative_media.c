@@ -705,7 +705,7 @@ static MunitResult test_l2p_load_fail_bounded(const MunitParameter params[], voi
 /* data_read_fail_bounded — 数据页读提交失败时 host 读有界报错，不返回陈旧/错误数据。
  *
  * 覆盖：host 读在 `ftl_op_submit`（`op==HOST_IO` + 读 opcode）注入 FTL_ERROR（持续）。
- *       host 读是 `host_group_subop_issue` 内联建链后直接提交，**不经过** `ftl_async_read_page`；
+ *       host 读是 `host_read_subop_issue / host_write_subop_issue` 内联建链后直接提交，**不经过** `ftl_async_read_page`；
  *       后者只覆盖 GC/RR/L2P/元数据读。
  * 判据：① 对照读成功；② 注入后读失败；③ 放开后读回原数据。
  * 备注：入口把提交失败归为 FTL_AGAIN（重试），持续失败由 drain 的无进展预算结算成
@@ -2702,6 +2702,70 @@ static MunitResult test_gc_write_complete_fail_closes_cold(const MunitParameter 
     return MUNIT_OK;
 }
 
+/* host_submit_read_skips_write_admission — 读写入口拆分后，写暂缓不得挡住读。
+ *
+ * 覆盖：把 CMT dirty 抬到主动写回水位，使 host 写 admission 拒绝；同一时刻
+ *       对同一 LBA 分别提交一条写和一条读。
+ * 判据：写入口返回 FTL_AGAIN 且不建组；读入口仍 FTL_OK 并最终以 OK 完成。
+ * 备注：cmt_dirty 只在提交窗口内临时抬高，读受理后立即恢复，避免后台写回真的被触发。 */
+
+static MunitResult test_host_submit_read_skips_write_admission(const MunitParameter params[], void *data)
+{
+    SSD_DISCARD(params);
+    SSD_DISCARD(data);
+
+    static BYTE          s_buf[FTL_IU_BYTES] NONCACHEABLE_BUFFER;
+    static volatile BYTE s_done;
+    static ssd_status_e  s_status;
+
+    ftl_ctx_s  *ftl = ftl_ut_live();
+    const DWORD lba = neg_lba(0U);
+
+    ftl_ut_trace_begin();
+    neg_drain_to_clean(ftl);
+    SSD_DISCARD(ftl_take_deferred_error(ftl));
+
+    const DWORD dirty0  = ftl->cache->stats.cmt_dirty;
+    const WORD  groups0 = pend_group_count(ftl->dev->pending);
+
+    ftl->cache->stats.cmt_dirty = L2P_CMT_WB_WATERMARK;
+    munit_assert_false(ftl_host_write_is_admitted(ftl));
+
+    s_done   = 0U;
+    s_status = SSD_STATUS_IO_ERROR;
+
+    ftl_io_req_s req;
+
+    memset(&req, 0, sizeof(req));
+    req.lba           = lba;
+    req.buffer        = s_buf;
+    req.count         = 1U;
+    req.complete_flag = &s_done;
+    req.status_out    = &s_status;
+
+    /* 写入口必须按 admission 拒绝，且在分配组槽之前返回。 */
+    munit_assert_int(ftl_submit_write(&req), ==, FTL_AGAIN);
+    munit_assert_uint16(pend_group_count(ftl->dev->pending), ==, groups0);
+
+    /* 读入口不查写 admission：写被暂缓时仍应受理。 */
+    munit_assert_int(ftl_submit_read(&req), ==, FTL_OK);
+
+    /* 读已受理；恢复真实 dirty 水位，再泵到组完成。 */
+    ftl->cache->stats.cmt_dirty = dirty0;
+
+    for (DWORD i = 0U; (i < 200000U) && (s_done == 0U); i++)
+    {
+        ftl_ut_pump();
+    }
+
+    ftl_ut_trace_detail("read during write admission: lba=%lu done=%hhu status=%d dirty=%lu->%lu groups=%hu->%hu", lba, s_done, s_status, dirty0, ftl->cache->stats.cmt_dirty, groups0, pend_group_count(ftl->dev->pending));
+
+    munit_assert_uint8(s_done, !=, 0U);
+    munit_assert_int(s_status, ==, SSD_STATUS_OK);
+
+    return MUNIT_OK;
+}
+
 /* host_group_exhaustion — 组表耗尽必须返回瞬态 FTL_AGAIN（HOST-12）。
  *
  * 覆盖：连续提交 FTL_GROUP_MAX 条 host 读（L2P 加载持续失败让组保持 pending）。
@@ -3486,15 +3550,16 @@ MunitTest g_negative_media_boot_tests[] = {
 };
 
 MunitTest g_negative_media_if_tests[] = {
-    {    "data_read_fail_bounded",     test_data_read_fail_bounded,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {   "data_write_fail_bounded",    test_data_write_fail_bounded,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {      "rr_read_fail_bounded",       test_rr_read_fail_bounded,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {       "fc_status_nand_fail",        test_fc_status_nand_fail,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {           "seq_gate_starve",            test_seq_gate_starve,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {       "rr_mixed_plane_fail",        test_rr_mixed_plane_fail,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {         "iface_sparse_page",          test_iface_sparse_page, neg_isolated_setup, neg_isolated_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {     "blank_ff_trim_rewrite",      test_blank_ff_trim_rewrite,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {"host_read_multiplane_stats", test_host_read_multiplane_stats,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {     "host_group_exhaustion",      test_host_group_exhaustion,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
-    {                        NULL,                            NULL,               NULL,                  NULL,             MUNIT_TEST_OPTION_NONE, NULL},
+    {                "data_read_fail_bounded",                 test_data_read_fail_bounded,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {               "data_write_fail_bounded",                test_data_write_fail_bounded,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {                  "rr_read_fail_bounded",                   test_rr_read_fail_bounded,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {                   "fc_status_nand_fail",                    test_fc_status_nand_fail,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {                       "seq_gate_starve",                        test_seq_gate_starve,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {                   "rr_mixed_plane_fail",                    test_rr_mixed_plane_fail,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {                     "iface_sparse_page",                      test_iface_sparse_page, neg_isolated_setup, neg_isolated_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {                 "blank_ff_trim_rewrite",                  test_blank_ff_trim_rewrite,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {            "host_read_multiplane_stats",             test_host_read_multiplane_stats,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {"host_submit_read_skips_write_admission", test_host_submit_read_skips_write_admission,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {                 "host_group_exhaustion",                  test_host_group_exhaustion,          neg_setup,          neg_teardown, MUNIT_TEST_OPTION_SINGLE_ITERATION, NULL},
+    {                                    NULL,                                        NULL,               NULL,                  NULL,             MUNIT_TEST_OPTION_NONE, NULL},
 };

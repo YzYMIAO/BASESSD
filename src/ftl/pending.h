@@ -145,7 +145,7 @@ typedef struct PENDING_REQUEST_S
  * ⚠ 进度以 **LBA 偏移**计（total = count，next = 已下发到的 LBA 偏移），不是
  *   "子操作序号"：CW 级下一个子操作最多消费 FTL_LBA_PER_PAIR（= 8）个 LBA——
  *   一个 pair 窗口内的连续 LBA 段。窗口内的 LBA 落在哪个物理页由 FTL 现场判断
- *   （读路径查 L2P 分组、写路径按 plane 位选页，见 host_group_subop_issue），
+ *   （读路径查 L2P 分组、写路径按 plane 位选页，见 read/write_subop_issue），
  *   消费几个 LBA 也由它决定。这样"怎么拆"不外泄给调用者。
  */
 /* 字段按对齐从大到小排列；_Static_assert 钉住 48B（-fshort-enums：枚举 1B）。 */

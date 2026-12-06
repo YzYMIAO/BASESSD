@@ -11,7 +11,7 @@
  * 弃未下发子操作、组报 IO_ERROR（已下发的照常完成）。 */
 #define FTL_DRAIN_STALL_MAX (8U)
 
-/** @brief 推进一个 host 完成组的待下发子操作。 */
+/** @brief 按组方向推进一个 host 完成组的待下发子操作。 */
 void ftl_host_group_drain(ftl_ctx_s *ftl, WORD gi);
 
 /** @brief 复位顺序读检测状态，并使已算出的预取计划失效。 */

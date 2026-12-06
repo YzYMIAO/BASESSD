@@ -222,7 +222,7 @@ flowchart TB
   H1["Host USB MSC / UART CLI"] --> H2["ssd_controller_submit 一次受理整条 host 请求（设备级 FTL 组）"]
   H2 --> H3["host 读 / 写入口 S3-9"]
   H3 --> H4["完成组 group next outstanding"]
-  H4 --> H5["host_group_subop_issue S3-9"]
+  H4 --> H5["read/write_subop_issue S3-9"]
  end
 
  subgraph "数据面"
@@ -1205,10 +1205,13 @@ FTL 不能把它当成一条 NAND 命令：
 
 #### 3.1.2 职责与边界
 
-- **做**：参数/LBA 校验、完成组分配、`ftl_host_group_drain` 循环、`host_group_subop_issue` 读写拆分、
+- **做**：参数/LBA 校验、完成组分配、`read/write group pump`、`read/write_subop_issue` 拆分、
  pending 槽登记、组完成聚合（`next==total && outstanding==0`）、待入账项管理。
 - **不做**：不建 FC 命令链（§3.15）；不决定 L2P 映射（§3.5）；不执行搬移/恢复（§3.12/§3.13）。
 - **上游**：HIL（USB MSC / CLI）经 `ssd_controller_submit` 进入；**下游**：L2P cache、wbuf、allocator、FC 接口。
+- **读写路径**：`ftl_submit_read` / `ftl_submit_write` 各自入口；`read/write group pump` 各自推进；
+ `read/write_subop_issue` 各自拆分；`host_read_complete` / `host_write_complete` 各自结算。
+ 共享的只有组/pending、L2P、allocator、wbuf 读可见性、FC 资源与 NAND 总线。
 
 #### 3.1.3 结构与不变量
 
@@ -1262,7 +1265,7 @@ plane 配对由 FTL 内部决定，不暴露 `pages`。
 3. **写页可能由多个组拼成**：`owners` 记录贡献组，完成时逐组递减 outstanding。
 4. **待入账项不与 FC 命令挂钩**：`command_id = NONE`，防止命令 id 复用后误撞。
 5. **组进度按 LBA 偏移计**，不是“子操作序号”：一个子操作最多消费 8 个 LBA，
- 消费几个由 `host_group_subop_issue` 现场决定。
+ 消费几个由 `read/write_subop_issue` 现场决定。
 
 **关键参数**：组表与 pending 表各 32 项（`FTL_PENDING_MAX` / `FTL_GROUP_MAX`）；脱钩哨兵 `FTL_PENDING_CMD_NONE`；drain 连续 8 轮无进展判卡死（`FTL_DRAIN_STALL_MAX`）；一页 8 个 LBA（`FTL_LBA_PER_PAIR`）；映射空间 LBA 上限 868,352（`FTL_LBA_MAX`）。
 
@@ -1275,7 +1278,7 @@ host 读入口 / write
  ② pend_group_alloc：建组、填通知字段与 total
     组槽满 → FTL_ERROR（隐式背压），host 自行重试
  ③ 循环（直到 next == total）：
-    host_group_subop_issue 按读/写分支消费 1..8 个 LBA
+    read/write group pump 调对应 subop_issue 消费 1..8 个 LBA
     ├─ 成功：pending 槽登记 → 提交命令 → outstanding++
     ├─ FTL_AGAIN：保留 next，本轮结束、下轮重试
     └─ 连续 8 轮无进展：弃未下发子操作、组报 IO_ERROR；
@@ -1317,7 +1320,7 @@ sequenceDiagram
 #### 3.1.5 流程（读子操作）
 
 ```text
-host_group_subop_issue(read) 对每个 LBA：
+read_subop_issue 对每个 LBA：
  ① wbuf 命中 → 直接从 wbuf 拷出，消费 1 个 LBA
  ② 否则 l2p_read(global_lba)
     - FTL_AGAIN（region 未驻留）→ l2p_defer 由在飞判据派生；
@@ -1346,12 +1349,12 @@ host_group_subop_issue(read) 对每个 LBA：
 见 `fc_nand_design.md §6.2` 的队列/完成模型；请求无资源时进 allocation/retry 队列、其它工作照跑，
 `docs/reference/README.md` 的 Cosmos+ `request_schedule/allocation.c` / SPDK FTL）。
 `l2p_load_start` 会因**无空闲行**或**提交被拒**而失败并返回 false，此时没有加载在飞；
-若仍宣称"在飞"，`ftl_host_group_drain` 的 stall 检测永久失效 ⇒ 组永不结束 ⇒ cache 序列永不关闭 ⇒
+若仍宣称"在飞"，read group pump 的 stall 检测永久失效 ⇒ 组永不结束 ⇒ cache 序列永不关闭 ⇒
 序列准入控制持续拒绝后台提交 ⇒ 脏行排不出去（形成环形等待）。
 因此 `l2p_defer` 一律由 L2P 在飞判据（`inflight.load || inflight.flush`）派生；
 「序列收尾」这类进展由后台进度的 `seq_closing` 表达，不借 L2P 的 `l2p_defer`。
 
-**cache 读序列（选读）**：`ftl_host_group_drain` 在下发普通子操作前先尝试
+**cache 读序列（选读）**：read group pump 在下发普通子操作前先尝试
 `ftl_cache_read_try`——命中时整窗按 `45h/46h/47h` 批量提交；窗口只是资源边界，
 序列可跨窗口、跨 host 命令保持。开序列条件（顺序流检测、pair 对齐、两 plane 物理
 连续）、lookahead、128 pair 单段上限、准入控制与 D4、放弃语义**全部见 §3.16.4**。
@@ -1360,10 +1363,10 @@ host_group_subop_issue(read) 对每个 LBA：
 
 #### 3.1.6 流程（写子操作）
 
-写路径不在 `host_group_subop_issue` 里建 NAND 命令，而是交给 wbuf（§3.3）：
+写路径不在 `write_subop_issue` 里建 NAND 命令，而是交给 wbuf（§3.3）：
 
 ```text
-host_group_subop_issue(write)：
+write_subop_issue：
  ① wb_handle(APPEND)：
     - 窗口变化 → 先 flush 旧窗口；flush 背压 → FTL_AGAIN，
       本子操作不消费
@@ -1778,7 +1781,7 @@ plane0/plane1 各写 1 个 CW ⇒ 一对页只用 2/8 ⇒ 75% 浪费
  `ftl_lba_pair_slot` 只用作 `data[]` 的**数组下标**（不是位）。
 2. **只有提交成功后才清 wbuf**：提交失败（命令池/描述符池满）保留数据，下轮重试。
 3. **一页可能由多个组拼成**：`owners` 必须逐组记录，完成时逐组递减；
- 每个贡献组对该窗口**至多一次** append（`host_group_subop_issue` 把 `n` 夹到窗口边界）。
+ 每个贡献组对该窗口**至多一次** append（`write_subop_issue` 把 `n` 夹到窗口边界）。
 4. **窗口切换先 flush**：不同窗口的 LBA 不能混进同一页。
 5. **页满尽力 flush**：失败不回滚已受理的写，留给后续 flush/空闲 flush。
 6. **`occupied` 清空 ⟺ `owners` 必须结算**：窗口被丢弃（TRIM 清空 / 介质擦净复位）时，
@@ -2092,7 +2095,7 @@ per-die `ftl_sched_dispatch` 只保留给 boot 早期 / UT（全局派发模式�
 
 | 相邻章节 | 关系 |
 |---|---|
-| **§3.1.5 读子操作 / `l2p_defer`** | 前台 `ftl_host_group_drain`（由 `ftl_sched_run_host` 驱动）能否推进，取决于 L2P region 是否驻留；`l2p_defer` 是它给 drain 的“有进展”信号。⚠ 该信号**必须由在飞命令派生**（L2P 在飞判据），否则 drain 永不判卡死、host 组永不结束，本节的后台任务会被序列准入控制长期挡住（形成环形等待） |
+| **§3.1.5 读子操作 / `l2p_defer`** | 前台 `read/write group pump`（由 `ftl_host_group_drain` 分派、`ftl_sched_run_host` 驱动）能否推进，取决于 L2P region 是否驻留；`l2p_defer` 是它给 drain 的“有进展”信号。⚠ 该信号**必须由在飞命令派生**（L2P 在飞判据），否则 drain 永不判卡死、host 组永不结束，本节的后台任务会被序列准入控制长期挡住（形成环形等待） |
 | **§3.2 完成派发面（`ftl_op`）** | 序列准入控制决定**后台提交能否成功**：cache 序列 `active/draining` 期间只放行所有者；被拒的任务调用返回 FTL_AGAIN，本轮白跑、下轮重试 |
 | **§3.3 页打包写缓冲（wbuf）** | `WBUF_TRIGGER_MAYBE_FLUSH_IDLE` 属于 wbuf 空闲 flush 步（host IO 收尾），不在本节的**后台调度**步；它是“没有写组会再 append 时就把缓冲编掉”的确定性动作 |
 
@@ -2268,7 +2271,7 @@ stateDiagram-v2
 7. **降级不是“合法未映射”**：连续 `L2P_LOAD_RETRY_MAX` 次加载失败（主备两份都读不出）
  后，行置 CLEAN + entries 全 INVALID + `degraded = 1`，并置 cache 级
  `region_degraded_bitmap`（行被驱逐/重载后仍能识别）。
- - **host 读**：`host_group_subop_issue` 在 `p == INVALID` 时查 降级 region 判据，
+ - **host 读**：`read_subop_issue` 在 `p == INVALID` 时查 降级 region 判据，
   命中返回 `FTL_ERROR`（主机看到读错误），不再静默零填；
  - **开机恢复**：Journal 回放 / `probe` 用 降级 region 判据 识别，
   走范围化恢复（保留块元数据快照，`bit=scoped`），不再回退 full metadata rebuild
@@ -3785,7 +3788,7 @@ flowchart TD
 `no-gain` 结论由 `mig_handle_s.benefit.nogain` 保存，退避 `GC_NOGAIN_BACKOFF_MS`（5000 ms）；
 新建写、进入紧急水位、或时钟缺失（`now_ms == 0`）时立即重扫。紧急水位下若连目的页都分配
 不到（迁移中止）同样记 `no-gain`——否则会陷入「选中 → 分配失败 →
-abort」的循环。写路径的 `ftl_host_group_drain` 在连续无进展后把组判为 `IO_ERROR`，并打
+abort」的循环。写路径的 `write group pump` 在连续无进展后把组判为 `IO_ERROR`，并打
 `[FTL] no space: GC no-gain` 归因行。
 
 victim 评分（cost 取小）：
@@ -4363,7 +4366,7 @@ sequenceDiagram
  `info` 的 `cr=` / `cw=` / `sw=` / `pc=` / `jf=` / `d4=` 计数。
 - **不做**：FC 序列句柄 / tag；IRQ 驱动；多 LUN 交织（序列 per 实例）；器件 opcode 顺序；
  控制器槽管理（在 `usb_msc.c`）。
-- **调用者**：`ftl_host_group_drain` 在读 / 写子操作路径最前面各试一次；每 die 后端服务
+- **调用者**：`read/write group pump` 在读 / 写子操作路径最前面各试一次；每 die 后端服务
  **序列收尾**步每轮调 `ftl_cache_seq_close_step`。
 
 #### 3.16.3 结构与约束
@@ -4391,6 +4394,7 @@ sequenceDiagram
 | 控制器对所有写段**提交即回执** | 主机命令完成不再依赖最后一页的 FAIL_CACHE ⇒ 设备序列可跨命令 |
 | 写失败 = **deferred error**（下一条命令上报） | 已回执命令的 CSW 无法改写；主流写缓存语义（无自定义 sense，用"下一条命令失败"近似） |
 | 序列延续只看 `next_lba` | host 传输段 / 命令身份都不是 FTL 语义边界 |
+| 序列状态不按读/写拆成两套 | 同一 die 同时只能有一条 cache 序列（命令管线门控）；拆成 read_seq / write_seq 会允许非法并发。方向差异在 `read_try` / `write_try` 与 group pump |
 | 主动断点 = Journal 顺序页写满（508 条 → 504 整 pair） | 顺序序列占用 plane cache 寄存器，元数据只能在断点落盘；页可跨命令续用 |
 | 填充页（dummy page）收尾 | 器件没有"无数据 END"；用一个不映射的零页给最后一页提供 FAIL_CACHE 结算点（≤每 252 KiB 一次） |
 | 读序列同样跨命令 | LAST 只在物理/region 断点 / 命令尾不足一对 / D4；放弃不发 LAST。⚠ 同步主机（等 `complete_flag` 才发下一条）在序列挂着期间会多等空闲守卫 1 s —— 见 （本仓信息项，目标主机 USB 不受影响） |
