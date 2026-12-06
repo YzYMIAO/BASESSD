@@ -10,7 +10,7 @@
 |---|---|---|---|
 | 系统总览 | [`../architecture.md`](../architecture.md) → [`../hardware_contract.md`](../hardware_contract.md) | — | — |
 | 启动流程 / Boot policy | [`../boot_flow.md`](../boot_flow.md)、`../src/boot/`（当前未接入 main） | — | — |
-| FTL | `ftl_design.md`（含 §3.4.10 request scheduler；ADR/主流对照见 `controller_target_features.md` §8/§9） | `revision_history/ftl_revision_history.md` | `ftl_ut_design.md` |
+| FTL | `ftl_design.md`（含 §3.4.9 request scheduler；ADR/主流对照见 `controller_target_features.md` §8/§9） | `revision_history/ftl_revision_history.md` | `ftl_ut_design.md` |
 | FC-NAND | `fc_nand_design.md`（§6.2 行业对照 = 判据） | `revision_history/fc_nand_revision_history.md` | `fc_nand_ut.md` |
 | HIL / USB | `hil_design.md`（含 USB MSC 前端） | — | `hil_ut_design.md` |
 | 平台 / 移植 | `platform_design.md` | — | — |
