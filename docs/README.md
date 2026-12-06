@@ -21,7 +21,7 @@
 | **专业术语 / 中英对照 / 禁用机翻** | `glossary.md`（全仓唯一术语表；正文首现按「专业中文（English）」） |
 | 技能分层 / 维护 skill | `.claude/skill-collection/README.md` → `docs/skill-map.md` |
 | 设计原则 / 学习 | `design/storage_controller_design.md`（设计要点手册）；CW 布局事实见 `design/ftl_design.md` §2.1/§2.2 |
-| **系统学习主控 / 面试准备** | [`guides/controller_design_questions.md`](guides/controller_design_questions.md)（问题驱动题单 + 面试补强卷）→ `design/storage_controller_design.md`（知识参照）→ `design/controller_target_features.md`（SoC / ADR） |
+| **系统学习主控 / 设计理解** | [`guides/controller_design_questions.md`](guides/controller_design_questions.md)（基础问答 + 要点速查 + 追问链）→ `design/storage_controller_design.md`（知识参照）→ `design/controller_target_features.md`（SoC / ADR） |
 | **存储主控 SoC 介绍** | `design/controller_target_features.md`（硬件功能块 + FTL/固件功能块 + 消费/企业差异 + 当前平台案例 + 候选平台） |
 | **项目水平 / 定位评估** | `archive/project_positioning_20261029.md`（对照 OpenSSD / SPDK FTL 的定性评估；不是基准报告） |
 | **模块接口 / 解耦判据** | `design/ftl_design.md` §5.1.1/§5.1.2（handle 契约 / 字段所有权 / 超时 / 多 LUN；全文在 `archive/ftl_module_contracts.md`） |
