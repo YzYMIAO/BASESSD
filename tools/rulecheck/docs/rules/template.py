@@ -119,9 +119,7 @@ MODULE_REQUIRED = (
     ("职责与边界", ("职责",)),
     ("结构与不变量", ("结构",)),
     ("流程", ("流程", "路径")),
-    ("失败语义", ("失败",)),
     ("设计取舍", ("取舍", "主流")),
-    ("常量与阈值", ("常量",)),
 )
 
 
@@ -185,28 +183,33 @@ def selftest_modules() -> tuple[bool, str]:
         root = Path(td)
         design = root / "docs/design/ftl_design.md"
         design.parent.mkdir(parents=True)
-        design.write_text(
+        good = (
             "### 3.1 demo\n"
             "#### 3.1.1 背景与需求\n"
             "#### 3.1.2 职责与边界\n"
             "#### 3.1.3 结构与不变量\n"
             "#### 3.1.4 流程\n"
-            "#### 3.1.5 失败语义\n"
-            "#### 3.1.6 设计取舍\n"
-            "#### 3.1.7 常量与阈值\n",
-            encoding="utf-8",
+            "#### 3.1.5 设计取舍\n"
         )
+        design.write_text(good, encoding="utf-8")
         if check_modules(root, None):
-            failures.append("complete module flagged")
-        design.write_text("### 3.1 demo\n#### 3.1.1 背景与需求\n", encoding="utf-8")
+            failures.append("complete 5-section module flagged")
+
+        # 可选的失败语义/常量小节允许存在，但不强制。
+        design.write_text(good + "#### 3.1.6 失败语义\n#### 3.1.7 常量与阈值\n", encoding="utf-8")
+        if check_modules(root, None):
+            failures.append("optional failure/constants sections flagged")
+
+        # 缺流程必须失败。
+        design.write_text(good.replace("#### 3.1.4 流程\n", ""), encoding="utf-8")
         if not any("缺模板小节" in item.message for item in check_modules(root, None)):
-            failures.append("missing module section not caught")
+            failures.append("missing flow section not caught")
     return (not failures, "; ".join(failures))
 
 
 MODULE_RULE = Rule(
     rule_id="DOC-MODULE",
-    title="模块七段模板完整性",
+    title="模块骨架完整性",
     kind="doc",
     check=check_modules,
     selftest=selftest_modules,
