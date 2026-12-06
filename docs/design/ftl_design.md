@@ -55,6 +55,7 @@
   - [4.7 Checkpoint](#s4-7)
   - [4.8 GC / WL / 预测性迁移](#s4-8)
   - [4.9 后台调度一轮](#s4-9)
+  - [4.10 大范围读写命令的拆分与物理落点](#s4-10)
 - [5. 数据与状态模型](#s5)
   - [5.1 结构体关系](#s5-1)
   - [5.1.1 模块 handle 契约](#s5-1-1)
@@ -63,17 +64,16 @@
   - [5.3 持久化对象与恢复来源](#s5-3)
   - [5.4 单 FTL 与全局坐标](#s5-4)
   - [5.5 不变量清单](#s5-5)
-- [6. 设计取舍索引](#s6)
-- [7. 已知限制与待办](#s7)
-  - [7.1 未验证状态](#s7-1)
-  - [7.2 已知限制](#s7-2)
-  - [7.3 后续阶段](#s7-3)
-  - [7.4 明确不实现](#s7-4)
-- [8. 附录](#s8)
-  - [8.A 常量/阈值总表](#s8-a)
-  - [8.B 当前结构索引](#s8-b)
-  - [8.C 静默失效与证据判据清单](#s8-c)
-  - [8.D 术语速查](#s8-d)
+- [6. 已知限制与待办](#s6)
+  - [6.1 未验证状态](#s6-1)
+  - [6.2 已知限制](#s6-2)
+  - [6.3 后续阶段](#s6-3)
+  - [6.4 明确不实现](#s6-4)
+- [7. 附录](#s7)
+  - [7.A 常量/阈值总表](#s7-a)
+  - [7.B 当前结构索引](#s7-b)
+  - [7.C 静默失效与证据判据清单](#s7-c)
+  - [7.D 术语速查](#s7-d)
 
 <a id="s0" name="s0"></a>
 
@@ -130,18 +130,18 @@ FTL 把主机的逻辑块地址（LBA）覆盖写映射到 NAND 的追加写。�
 - FC / NAND 内部实现（命令链、ECC / CRC、时序）→ `fc_nand_design.md`；
 - 对外接口的逐字段契约 → 公共 FTL 接口头（签名以头文件为准）；
 - 逐版本决策史与上板记录 → revision history 与验证文档；
-- 未实现 / 未验证项的当前状态 → §7。
+- 未实现 / 未验证项的当前状态 → §6。
 
 <a id="s0-4" name="s0-4"></a>
 
 ### 0.4 文档约定
 
-- **主流 / 本仓自定**：写「主流」必须给出出处（§6 每条 ADR）；说不出出处标「本仓自定」，
+- **主流 / 本仓自定**：写「主流」必须给出出处（`controller_target_features.md` §8 的 ADR）；说不出出处标「本仓自定」，
   不得写成行业标准。
 - **代码为准**：常量与签名以代码 / 头文件为唯一权威；本文只给名称、值与设计含义。
 - **章节引用**：本文 `§x.y` 均指向本文自身；跨文档引用写全文件名。
 - **图与表**：图只表达结构与顺序，不替代不变量；表中的值必须能从代码推导。
-- **术语**：术语速查见 §8.D。
+- **术语**：术语速查见 §7.D。
 
 ---
 
@@ -205,7 +205,7 @@ FTL 不直接碰 NAND，一律经 FC 接口下发命令，由 FC 保证 CRC + EC
 **不可协商的约束**：
 
 - FTL 只经 FC 访问 NAND，不直接操作 NAND 寄存器/引擎（§3.15）。
-- `CONFIG_FC_RAID` 保持 0；当前不实现 RAID（§7.4）。
+- `CONFIG_FC_RAID` 保持 0；当前不实现 RAID（§6.4）。
 - 单线程 superloop + ISR，无 RTOS；所有异步性由状态机 + 完成回调表达。
 - 介质格式由 `FTL_MEDIA_LAYOUT_VERSION` 标记；版本不符时首启自动格式化（§2.5）。
 
@@ -1160,7 +1160,8 @@ L2P region log（固定预留区，追加块）
 
 > **本节模板**：每个模块按「背景与需求 → 职责与边界 → 结构与不变量 → 流程 →
 > 失败语义 → 设计取舍 → 常量与阈值」组织。背景写“没有它会怎样”，
-> 不是“它实现了什么”。
+> 不是“它实现了什么”。失败语义按「瞬态背压 / 永久失败 / 正常分支」分组，
+> 并给出对应的流程位置。
 
 **模块地图**：
 
@@ -1263,20 +1264,25 @@ plane 配对由 FTL 内部决定，不暴露 `pages`。
 5. **组进度按 LBA 偏移计**，不是“子操作序号”：一个子操作最多消费 8 个 LBA，
  消费几个由 `host_group_subop_issue` 现场决定。
 
+**关键参数**：组表与 pending 表各 32 项（`FTL_PENDING_MAX` / `FTL_GROUP_MAX`）；脱钩哨兵 `FTL_PENDING_CMD_NONE`；drain 连续 8 轮无进展判卡死（`FTL_DRAIN_STALL_MAX`）；一页 8 个 LBA（`FTL_LBA_PER_PAIR`）；映射空间 LBA 上限 868,352（`FTL_LBA_MAX`）。
+
 #### 3.1.4 流程（提交）
 
 ```text
-host 读入口/write
- ① 校验：LBA 范围 / count ≠ 0 / buffer 非空（host 输入 ⇒ 返回码，不转断言）
+host 读入口 / write
+ ① 校验：LBA 范围 / count ≠ 0 / buffer 非空
+    失败 → 立即 FTL_ERROR；无数据影响
  ② pend_group_alloc：建组、填通知字段与 total
+    组槽满 → FTL_ERROR（隐式背压），host 自行重试
  ③ 循环（直到 next == total）：
-  host_group_subop_issue 按读/写分支消费 1..8 个 LBA
-  ├─ 成功：pending 槽登记 → 提交命令 → outstanding++
-  ├─ FTL_AGAIN：保留 next，本轮结束、下轮重试
-  └─ 连续 8 轮无进展（stalls 达 FTL_DRAIN_STALL_MAX）：弃未下发子操作、组报 IO_ERROR
- ④ 命令完成 → pend_group_complete_subop_multi：outstanding--、粘 aggregate_status
+    host_group_subop_issue 按读/写分支消费 1..8 个 LBA
+    ├─ 成功：pending 槽登记 → 提交命令 → outstanding++
+    ├─ FTL_AGAIN：保留 next，本轮结束、下轮重试
+    └─ 连续 8 轮无进展：弃未下发子操作、组报 IO_ERROR；
+       已下发子操作照常完成
+ ④ 命令完成：outstanding--，粘 aggregate_status
  ⑤ next == total && outstanding == 0 → 通知一次
-  （写 status_out、置 complete_flag、调 on_complete，最后才释放组）
+    （写 status_out、置 complete_flag、调 on_complete，最后释放组）
 ```
 
 要点：提交侧只负责「把子操作交出去」，完成侧只负责「把组收齐」；两者靠 pending 表 +
@@ -1312,15 +1318,25 @@ sequenceDiagram
 
 ```text
 host_group_subop_issue(read) 对每个 LBA：
- ① wbuf 命中（该窗口尚未 flush）⇒ 直接从 wbuf.data 拷出，消费 1 个 LBA
+ ① wbuf 命中 → 直接从 wbuf 拷出，消费 1 个 LBA
  ② 否则 l2p_read(global_lba)
-  - FTL_AGAIN（region 未驻留）⇒ `l2p_defer` 由 L2P 在飞判据派生，
-   停止本子操作、下轮重试
-  - FTL_OK + INVALID（未映射）⇒ 零填充，消费 1 个 LBA
-  - FTL_OK + PBA ⇒ 按 (physical plane, page) 分组
- ③ 页变化/plane 变化时收缩子操作范围
- ④ 校验 PBA 的 plane 与 LBA 低 3 位的 plane 位一致
- ⑤ pend_alloc → 填 read 字段 → outstanding++ → 提交命令
+    - FTL_AGAIN（region 未驻留）→ l2p_defer 由在飞判据派生；
+      停止本子操作，下轮重试
+    - FTL_OK + INVALID（未映射）→ 零填充，消费 1 个 LBA
+    - FTL_OK + PBA → 按 (physical plane, page) 分组
+ ③ 页变化 / plane 变化 → 收缩子操作范围
+ ④ 校验 PBA：
+    - 非法 PBA / plane 与 LBA 低 3 位不一致
+      → FTL_ERROR，组 IO_ERROR；错误页数据不得交给 host
+ ⑤ 建命令：
+    - pending 满 / FC 池满 / SQ 满
+      → FTL_AGAIN，保留位置，下轮重试
+ ⑥ NAND 读完成：
+    - 读成败看全错误位（UNC/CRC/RAID → DATA_ERROR，
+      META → META_ERROR），不能只看 NAND_FAIL
+    - 读失败 → 脱钩托管给 RR；不递减 outstanding；
+      恢复成功拷回，失败 IO_ERROR
+    - desc 链短于请求 → 立即 IO_ERROR；尾部缓冲不得交给 host
 ```
 
 `l2p_defer` 的作用：**确实有** region 加载/写回命令在飞时是“有进展”，不能计入 `stalls`；
@@ -1348,11 +1364,26 @@ host_group_subop_issue(read) 对每个 LBA：
 
 ```text
 host_group_subop_issue(write)：
- wb_handle(WBUF_TRIGGER_APPEND, lba, buffer, n, gi)
- ├─ 窗口变化 ⇒ 先 flush 旧窗口
- ├─ 打开/复用窗口；逐 CW 拷进 wbuf.data[plane*CW_NUM+cw]
- ├─ occupied 置位；owners |= 1<<gi；group.outstanding 加一
- └─ 页满 ⇒ 尽力 flush（失败不影响已受理）
+ ① wb_handle(APPEND)：
+    - 窗口变化 → 先 flush 旧窗口；flush 背压 → FTL_AGAIN，
+      本子操作不消费
+    - occupied / owners 置位；页满 → 尽力 flush；
+      flush 失败不影响已受理
+ ② wbuf flush：
+    - 分配不到页 → 释放命令槽 + FTL_AGAIN + 紧急 GC；
+      数据仍在 wbuf
+    - 命令池 / pending / SQ 满 → FTL_AGAIN；归还页对，缓冲保留
+    - 建链 / 填数据失败 → FTL_ERROR / 上抛；归还页对，不重试
+ ③ NAND program：
+    - 失败 → 关 SB + 标坏；L2P 不动，自动回滚旧数据
+    - page0 屏障未满足 → 回退页对 + FTL_AGAIN
+    - cache program 批次失败 → 关 SB；整批不确认映射；
+      已完成成员 IO_ERROR，在飞成员等各自完成回调
+ ④ 掉电 / TRIM：
+    - 中途掉电 → wbuf 是 RAM，未提交页丢失；
+      这些写尚未 acked，属容忍窗口
+    - TRIM 清空 / 复位 → DROP/RESET 结算 owners；
+      未落盘写丢弃
 ```
 
 真正的 NAND 写、pending 登记、L2P/Journal 确认都在 `wb_handle` 与完成路径里。
@@ -1370,6 +1401,12 @@ pend_group_complete_subop_multi(owners, status)
  └─ 每组：used && next==total && outstanding==0
   ⇒ 写 status_out、置 complete_flag、调 on_complete
   ⇒ 最后才 used=0（回调可能重入 submit 再申请组）
+
+失败/脱钩：
+ · 读 NAND 失败 → PENDING_OP_READ_RECOVERY：托管给 RR；
+   恢复成功拷回，失败 IO_ERROR
+ · 写成功但 L2P 未就绪 → PENDING_OP_WRITE_CONFIRM：待入账；
+   下一轮 confirm 补齐
 ```
 
 两种**脱钩态**（FC 命令已释放、组 `outstanding` 不递减；两者都复用 pending 表，但语义不同）：
@@ -1392,28 +1429,11 @@ Journal 换块擦除待做（`need_erase`，此时 `phase` 仍是 IDLE）/ Journ
 
 #### 3.1.8 失败语义
 
-| 情况 | 结果 | 数据影响 |
-|---|---|---|
-| 参数非法 / LBA 越界 | 立即 `FTL_ERROR` | 无 |
-| pending/组槽满 | `FTL_ERROR`（隐式背压） | 请求被拒，host 自行重试 |
-| 子操作遇到 `FTL_AGAIN` | 保留 `next`，下轮重试 | 无 |
-| 连续 8 轮无进展 | 弃未下发子操作，组报 IO_ERROR | 已下发子操作照常完成 |
-| 读 NAND 失败 | 脱钩（托管给 RR）；不递减 outstanding | 恢复成功则拷回，失败则 IO_ERROR |
-| 读成败判据 | **全错误位**（`fc_cmd_status_has_error`），非仅 `NAND_FAIL` | UNC / CRC / RAID 置 `FC_CMD_STATUS_DATA_ERROR`，META 置 `FC_CMD_STATUS_META_ERROR`，单看 `NAND_FAIL` 会把加扰页当成功搬给 host |
-| 读 desc 链短于请求 | 立即 `SSD_STATUS_IO_ERROR` | 尾部缓冲未写，不得当数据交给 host |
-| cache program 批次任一成员失败 | 关闭目的 SB；整批不确认映射；已完成的成员立即 IO_ERROR，在飞成员等各自完成回调 | 未确认页成为无映射垃圾，由 GC 回收；host 可重试 |
-| 写 NAND 失败 | 关 SB + 标坏；L2P 不动 | 自动回滚到旧数据 |
-| 写成功但 L2P 未就绪 | 待入账 → `ftl_confirm_service` | 下轮补齐，不重复记账 |
+失败分支已并入 §3.1.4~§3.1.7 的对应步骤；本节不再单列表格。
 
 #### 3.1.9 常量与阈值
 
-| 常量 | 值 |
-| --- | --- |
-| `FTL_PENDING_MAX` / `FTL_GROUP_MAX` | 32 / 32 |
-| `FTL_PENDING_CMD_NONE` | `0xFFFF` |
-| `FTL_DRAIN_STALL_MAX` | 8 |
-| `FTL_LBA_PER_PAIR` | 8（2 plane × 4 CW） |
-| `FTL_LBA_MAX` | `FTL_HOST_DATA_BLOCKS_PER_INSTANCE × PAGES_PER_BLOCK × CW_NUM × DIE_MAX`（= 868,352） |
+本节的常量值已内联到正文；集中清单见 §7.A。
 
 #### 3.1.10 FLUSH / TRIM（相邻控制面命令）
 
@@ -1548,6 +1568,8 @@ typedef struct
 | `FTL_OP_SYNC_WAIT` 成功 | 调用者：`ftl_sync_submit_wait` 返回后读数据再 release |
 | `FTL_OP_SYNC_WAIT` 超时后的迟到完成 | `ftl_op_drain`（missing-request 分支） |
 
+**关键参数**：request 表按 command_id 直接索引，容量 = FC 命令池 64（`FTL_OP_REQ_TABLE_SIZE`）；每项 `ftl_op_req_s` 8 B（4 B ctx + 1 B op + 1 B pending + 2 B 对齐）；`FTL_OP_COUNT` 个完成回调表项；同步自旋预算 100,000 轮（`L2P_SYNC_GUARD_MAX`）。
+
 #### 3.2.4 流程（提交）
 
 入口：`ftl_op_submit` / `ftl_op_submit_batch`。
@@ -1603,6 +1625,12 @@ sequenceDiagram
  `FTL_AGAIN`，其余返回 `FTL_ERROR`；
 - 失败时命令仍归调用者。
 
+**失败/背压**
+
+- 序列准入控制拒绝 → `FTL_AGAIN`，未提交；命令由调用者 release。
+- request 登记失败（cmd_id 越界）→ `FTL_ERROR`，未提交；op/ctx 配对违反是编程错误，debug 由 ASSERT 停机。
+- FC SQ 满 / 提交失败 → 回滚 request；`QUEUE_FULL` → `FTL_AGAIN`，命令由调用者 release。
+
 #### 3.2.5 流程（完成）
 
 入口：`ftl_op_drain` 循环 `fc_poll_completion`，每条完成的派发直接在循环体内完成
@@ -1650,6 +1678,12 @@ sequenceDiagram
  `ftl_op_is_in_dispatch` 供同步等待器拒绝嵌套泵。深度不会溢出——每层都要消费一条命令。
 6. **release 归属**：合法回调不在这里 release；由 §3.2.3 的归属表决定。
 
+**失败/背压**
+
+- request 表项缺失（迟到/孤儿）→ `LOGE` + 丢弃，不回调；命令由 drain release。
+- op 非法 / 完成回调表为空 → `LOGE` + 丢弃；命令由 drain release。
+- 归属表项为 NULL → 编程错误；回调按自身约定处理（实例无关回调只用 ctx），命令由对应服务函数 release。
+
 #### 3.2.6 流程（同步等待）
 
 同步等待器不在完成派发模块，而在同步原语内部。
@@ -1685,28 +1719,18 @@ sequenceDiagram
 - `ftl_sync_wait_op_callback` **不 release**：调用者要在 wait 返回后读 `ftl_cmd_read_data`
  等命令数据，提前释放会悬垂。
 
+**失败/背压**
+
+- 同步等待超时 → 清 request 表项，返回错误；迟到完成走 missing-request 分支，命令由调用者/drain release。
+- 服务函数里调同步等待 → `ASSERT(ftl_op_is_in_dispatch == false)`，debug 停机。
+
 #### 3.2.7 失败语义
 
-| 情况 | 判定点 | 行为 | 命令 release |
-|---|---|---|---|
-| request 表项缺失（迟到/孤儿） | `req->pending == false` | `LOGE` + 丢弃，不回调 | drain |
-| op 非法 / `完成回调表[op] == NULL` | `fn == NULL` | `LOGE` + 丢弃 | drain |
-| 归属表项为 NULL | 实例归属返回 NULL | 编程错误；回调按自身约定处理（实例无关回调只用 ctx） | 对应服务函数（与正常完成相同） |
-| 序列准入控制拒绝 | 序列准入控制 | `FTL_AGAIN`，未提交 | 调用者 |
-| request 登记失败（cmd_id 越界） | 登记 request | `FTL_ERROR`，未提交；op/ctx 配对违反是编程错误，debug 由 ASSERT 停机 | 调用者 |
-| FC SQ 满 / 提交失败 | 提交到 FC / `fc_submit_batch` | 回滚 request；`QUEUE_FULL` → `FTL_AGAIN` | 调用者 |
-| 同步等待超时 | wait 循环 | 清 request 表项，返回错误；迟到完成走 missing-request 分支 | 调用者；迟到完成由 drain release |
-| 服务函数里调同步等待 | `ASSERT(ftl_op_is_in_dispatch == false)` | debug 停机 | N/A |
+失败分支已并入 §3.2.4~§3.2.6 的对应步骤；本节不再单列表格。
 
 #### 3.2.8 常量与阈值
 
-| 常量 | 值 | 出处 / 推导 |
-|---|---|---|
-| `FTL_OP_REQ_TABLE_SIZE` | `FC_COMMAND_POOL_DEPTH` | command_id 是命令池槽位号，直接索引；容量 = 池深，没有“表满” |
-| `ftl_op_req_s` | 8 B | `4 B ctx + 1 B op + 1 B pending + 2 B 对齐`（`-fshort-enums`） |
-| `FTL_OP_COUNT` | 枚举值 | `完成回调表[]` 下标；无 7 位字段限制 |
-| 实例归属表容量 | `FTL_DIE_MAX` | die 号统一 `BYTE`，`FTL_DIE_MAX` 静态断言 ≤ 255 |
-| 同步自旋预算 | `L2P_SYNC_GUARD_MAX` / 各 job 的 `submit_deadline` | 超过即返回 `FTL_AGAIN` / 中止 job |
+本节的常量值已内联到正文；集中清单见 §7.A。
 
 #### 3.2.9 设计取舍
 
@@ -1785,6 +1809,8 @@ plane0/plane1 各写 1 个 CW ⇒ 一对页只用 2/8 ⇒ 75% 浪费
  ⚠ 回归判据不能用 CLI 的 `wr/rd` 固定 pattern（每 2KB 相同，缺陷不可见），
  必须用每 2KB 互不相同的数据（见 `docs/guides/usb_msc_verify.md` USB-V05）。
 
+**关键参数**：一页 8 个 LBA（`FTL_LBA_PER_PAIR`），wbuf 数据 8 × 512 = 4096 B；`occupied` 是 8 位 flat 位图，`owners` 是 32 位组位图（`FTL_GROUP_MAX` = 32）。
+
 #### 3.3.4 流程
 
 ```mermaid
@@ -1852,27 +1878,24 @@ sequenceDiagram
 
 **读图要点**：资源顺序是不占资源检查→取页对→建链；提交成功才清 wbuf；失败保留数据。
 
+**失败/背压**
+
+- 分配不到页 → 释放命令槽 + `FTL_AGAIN` + 紧急 GC；数据仍在 wbuf，下轮重试。
+- 命令池满 → `FTL_AGAIN`（尚未取页对）。
+- pending 表满 → `FTL_AGAIN` + 归还页对。
+- 命令提交失败（SQ 满）→ 先摘 pending，再归还页对 + `FTL_AGAIN`。
+- 建链 / 填数据失败 → `FTL_ERROR` / 原样上抛 + 归还页对；缓冲保留，但永久错误不再重试。
+- PROGRAM 失败 → 关 SB + 标坏；L2P 不动，自动回滚旧数据。
+- TRIM 清空窗口 / 介质擦净复位 → `WBUF_TRIGGER_DROP` / `WBUF_TRIGGER_RESET` 结算 `owners`；未落盘写被丢弃（TRIM 无映射变更；复位按写失败收尾）。
+- 中途掉电 → wbuf 是 RAM，丢失未提交页；这些 host 写尚未 acked，属容忍窗口。
+
 #### 3.3.5 失败语义
 
-| 情况 | 结果 | 数据影响 |
-|---|---|---|
-| 分配不到页 | 释放命令槽 + `FTL_AGAIN` + 紧急 GC | 数据仍在 wbuf，下轮重试 |
-| 命令池满（`fc_command_alloc` NULL） | `FTL_AGAIN`（尚未取页对） | 同上 |
-| pending 表满 | `FTL_AGAIN` + 归还页对 | 同上 |
-| 命令提交失败（SQ 满） | 先摘 pending，再归还页对 + `FTL_AGAIN` | 同上 |
-| 建链/填数据失败 | `FTL_ERROR` / 原样上抛 + 归还页对 | 同上（缓冲保留，但永久错误不再重试） |
-| PROGRAM 失败 | 关 SB + 标坏；L2P 不动 | 自动回滚旧数据 |
-| TRIM 清空窗口 / 介质擦净复位 | `WBUF_TRIGGER_DROP` / `WBUF_TRIGGER_RESET` 结算 `owners` | 未落盘写被丢弃（TRIM 无映射变更；复位按写失败收尾） |
-| 中途掉电 | wbuf 是 RAM，丢失未提交页 | 这些 host 写尚未 acked，属容忍窗口 |
+失败分支已并入 §3.3.4 流程的对应步骤；本节不再单列表格。
 
 #### 3.3.6 常量与阈值
 
-| 常量 | 值 |
-| --- | --- |
-| `FTL_LBA_PER_PAIR` | 8 |
-| wbuf 数据 | 8 × 512 = 4096 B |
-| `occupied` | 8 bit |
-| `owners` | 32 bit（`FTL_GROUP_MAX`） |
+本节的常量值已内联到正文；集中清单见 §7.A。
 
 #### 3.3.7 设计取舍
 
@@ -2003,6 +2026,8 @@ host 挂起。逐项理由见下表“语义”列，不必逐个记。
 6. **`bg_suspend` 最先 return**：全片擦除后 RAM 状态已陈旧，任何后台写都是往干净芯片倒垃圾。
  判定收在 `ftl_sched_dispatch` 的后台策略步首行（早于必跑任务）。
 
+**关键参数**：NAND 提交预算每轮 4（`NAND_SUBMIT_BUDGET`）；L2P flush 每轮 NORMAL/BUSY 4/1（`L2P_FLUSH_MAX_NORMAL` / `L2P_FLUSH_MAX_BUSY`）；GC 求值 10 ms、无收益退避 5 s、RR 巡检 1 s；后台任务 10 个（`FTL_BG_JOB_NUM`），单轮墙钟上限 4 ms（`BG_ROUND_HARD_LIMIT_US`）；负载档位配额 IDLE/NORMAL/BUSY = 4/4/1。
+
 #### 3.4.5 流程（一轮走查：host 正在连续写）
 
 > 本节描述**提交**动作；`ftl_sched` 的后台策略步只把任务提交为 scheduler job，真正调用
@@ -2080,6 +2105,13 @@ per-die `ftl_sched_dispatch` 只保留给 boot 早期 / UT（全局派发模式�
 6. 本轮提交的后台 job 由 `ftl_sched_dispatch` 按 `FTL_SCHED_PRIO_E` 执行；后台策略步
  不再直接调用模块 handle。详见 §3.4.10。
 
+**失败/背压**
+
+- 某任务提交被背压 → 任务调用保留状态，下轮重试；后台变慢，不影响正确性。
+- 强制任务自身卡死 → 心跳日志（job phase/age）暴露；由各 job 的 stall 上限中止。
+- 时钟缺失 → 墙钟兜底失效（配额仍生效）；靠内部事件门防刷屏。
+- `bg_suspend` 置位 → host 仍派发；后台 job / L2P flush 在调度内跳过；只能复位恢复。
+
 #### 3.4.8 与相邻章节的关系（读本节前先看这三条）
 
 | 相邻章节 | 关系 |
@@ -2090,12 +2122,7 @@ per-die `ftl_sched_dispatch` 只保留给 boot 早期 / UT（全局派发模式�
 
 #### 3.4.9 失败语义
 
-| 情况 | 结果 | 影响 |
-|---|---|---|
-| 某任务提交被背压 | 任务调用保留状态，下轮重试 | 后台变慢，不影响正确性 |
-| 强制任务自身卡死 | 心跳日志（job phase/age）暴露 | 由各 job 的 stall 上限中止 |
-| 时钟缺失 | 墙钟兜底失效（配额仍生效） | 靠内部事件门防刷屏 |
-| `bg_suspend` 置位 | host 仍派发；后台 job / L2P flush 在 `ftl_sched_dispatch` 内跳过 | 只能复位恢复（诊断/擦片后） |
+失败分支已并入 §3.4.5~§3.4.7 的对应步骤；本节不再单列表格。
 
 #### 3.4.10 流程（请求调度器：调度策略）
 
@@ -2166,20 +2193,7 @@ per-die `ftl_sched_dispatch` 只保留给 boot 早期 / UT（全局派发模式�
 
 #### 3.4.12 常量与阈值
 
-| 常量 | 值 |
-| --- | --- |
-| `NAND_SUBMIT_BUDGET` | 4 |
-| `L2P_FLUSH_MAX_NORMAL` / `L2P_FLUSH_MAX_BUSY` | 4 / 1 |
-| `GC_EVAL_INTERVAL_MS` | 10 |
-| `GC_NOGAIN_BACKOFF_MS` | 5000 |
-| `RR_SCAN_INTERVAL_MS` | 1000 |
-| `FTL_BG_JOB_NUM` | 10 |
-| `FTL_PENDING_MAX` | 32（负载档位分界 = 它的一半） |
-| 负载档位配额 | 4 / 4 / 1（工作量单位） |
-| `BG_ROUND_HARD_LIMIT_US` | 4000 |
-
-
-
+本节的常量值已内联到正文；集中清单见 §7.A。
 
 <a id="s3-5" name="s3-5"></a>
 
@@ -2306,6 +2320,8 @@ stateDiagram-v2
  途径就是「CP 完成」⇒ 互相等待。此时 CP 本身就是恢复机制：它完成后快照全部 L2P
  并截断 Journal，CP 未提交时新写的映射区间页无人引用，不产生额外损失。
 
+**关键参数**：cache 64 行（`L2P_CACHE_SIZE`），写回在飞上限 4（`L2P_FLUSH_MAX_INFLIGHT`）；抖动检测窗口 256、进入/退出 90%/70%（`L2P_THRASH_WINDOW` / `L2P_THRASH_ENTER_PCT` / `L2P_THRASH_EXIT_PCT`）；预取在飞上限 2（`L2P_PREFETCH_MAX_INFLIGHT`），顺序读门槛 2、提前 64 LBA（`FTL_SEQ_PREFETCH_MIN_RUN` / `FTL_SEQ_PREFETCH_AHEAD_LBAS`）；每 region 512 条（`L2P_ENTRIES_PER_REGION`）。
+
 #### 3.5.4 流程（读路径）
 
 ```mermaid
@@ -2331,6 +2347,14 @@ flowchart TD
 - 失败：entries 保持全 `NAND_PBA_INVALID`（= 该 region 全部未映射），state = **CLEAN**。
  这样后续访问走“未映射”路径，不会每次重试加载。
 - 两者都置 `fresh=1`：下一次命中是本次访问的重试，不计 hit（保持 miss 率口径）。
+
+**失败/背压**
+
+- `FTL_AGAIN` → 加载中 / 背压 / 行在飞；调用者下轮重试，不是错误。
+- 所有行在飞 → 驱逐返回 -1，调用者得到 `FTL_AGAIN`。
+- `FTL_OK` + `NAND_PBA_INVALID` → **未映射**（合法结果）。
+- `FTL_ERROR`（越界）→ 也回填 `INVALID`，调用者按未映射处理。
+- 加载失败 → 行 CLEAN + 全 INVALID + `degraded=1`；该 region 视为全未映射。boot 恢复用降级 region 判据区分“合法未映射”与“读失败降级”；后者回退 full metadata rebuild。
 
 #### 3.5.5 流程（写回）
 
@@ -2364,6 +2388,10 @@ l2p_flush_kick(line)
 ⑥ 扫完一圈无可驱逐 → -1（调用者 FTL_AGAIN）
 ```
 
+**失败/背压**
+
+- 写回失败 → 行回 DIRTY；Directory 仍指旧位置，Journal 可恢复。
+
 #### 3.5.6 流程（thrashing 检测与降级）
 
 ```text
@@ -2381,27 +2409,11 @@ l2p_flush_kick(line)
 
 #### 3.5.7 失败语义
 
-| 情况 | 返回值/结果 | 数据影响 |
-|---|---|---|
-| `FTL_AGAIN` | 加载中/背压/行在飞 | 调用者下轮重试；不是错误 |
-| `FTL_OK` + `NAND_PBA_INVALID` | **未映射**（合法结果） | 读路径零填充；写路径分配新位置 |
-| `FTL_ERROR`（越界） | 也回填 `INVALID` | 调用者按未映射处理 |
-| 加载失败 | 行 CLEAN + 全 INVALID + `degraded=1` | 该 region 视为全未映射；不反复重试。**boot 恢复**用 降级 region 判据 区分“合法未映射”与“读失败降级”：后者计入 读错误计数，回退 full metadata rebuild，不再报 `restored` |
-| 写回失败 | 行回 DIRTY | Directory 仍指旧位置；Journal 可恢复 |
-| 所有行在飞 | 驱逐返回 -1 | 调用者 FTL_AGAIN |
+失败分支已并入 §3.5.4 / §3.5.5 的对应步骤；本节不再单列表格。
 
 #### 3.5.8 常量与阈值
 
-| 常量 | 值 |
-| --- | --- |
-| `L2P_CACHE_SIZE` | 64 |
-| `L2P_FLUSH_MAX_INFLIGHT` | 4 |
-| `L2P_THRASH_WINDOW` | 256 |
-| `L2P_THRASH_ENTER_PCT` / `L2P_THRASH_EXIT_PCT` | 90 / 70 |
-| `L2P_SYNC_GUARD_MAX` | 100,000 轮 |
-| `L2P_PREFETCH_MAX_INFLIGHT` | 2 |
-| `FTL_SEQ_PREFETCH_MIN_RUN` / `FTL_SEQ_PREFETCH_AHEAD_LBAS` | 2 / 64 |
-| `L2P_ENTRIES_PER_REGION` | 512 |
+本节的常量值已内联到正文；集中清单见 §7.A。
 
 #### 3.5.9 设计取舍
 
@@ -2566,6 +2578,8 @@ L2P 表按 region 分片，每个 region 是一页（2 KiB）。如果所有 reg
 5. **`entries` 存 PBA，不存 PAA**；读取一律经 `md_entry_find`，不现场手写位置公式。
 6. **未映射没有物理位置**：`md_slot_pair_append` 分配失败时返回 `NAND_PBA_INVALID`；不存在可回退的固定块。
 
+**关键参数**：目录检查点池 32 块（`DIR_CKPT_POOL_BLOCKS`），每页 256 条、每次 16 页（主 8 + 备 8）、每块 4 条 record；L2P 日志区理想 64 块、每 plane 48 块、起始块 46（`L2P_LOG_IDEAL_BLOCKS` / `L2P_LOG_BLOCKS_PER_PLANE` / `L2P_LOG_BLOCK0`）；压缩触发活日志块 >64（`L2P_LOG_COMPACT_TRIGGER`）；Directory 2048 条（`METADATA_DIR_ENTRIES`），条目 7 B，目录检查点页 2048 B；元数据区结束 `FTL_METADATA_AREA_END`。
+
 #### 3.6.5 地址模型：ring / locate / prepare
 
 **ring 地址计算**
@@ -2711,6 +2725,12 @@ sequenceDiagram
 目录检查点装配、测试使用；运行期 L2P region 的更新走 `md_commit_region`，以维护 live 位图。
 两者不要混用。
 
+**掉电/失败点**
+
+- `md_slot_pair_append` 之后、写页之前 → 该槽作废；Directory 指旧位置；Journal 回放恢复映射。
+- 写页成功、`md_commit_region` 之前 → 新页成孤儿；Directory 指旧位置；Journal 回放恢复。
+- `md_commit_region` 之后 → 目录检查点可能还是旧的 ⇒ boot 从旧检查点加载后靠 Journal 回放补齐。
+
 #### 3.6.8 流程（回收与压缩）
 
 **为什么需要 live 位图**：一个日志块装 64 页 = 64 个 region 的最新位置。只有当这 64 个
@@ -2806,6 +2826,12 @@ Directory（`dir_ckpt_for_reclaim`），否则就是同一个掉电丢映射。
 `md_handle`。原因是 `CP_DIR_CKPT_PREP` 在游标未建立时会**同步**扫池定位，
 在完成派发里跑就是嵌套泵。
 
+**掉电/失败点**
+
+- 目录检查点已落盘、擦 victim 之前 → victim 未擦，映射完整；下次压缩重来。
+- 擦 victim 中掉电 → `l2p_live == 0` 才擦，且目录检查点已先落盘 ⇒ 无映射指向 victim。
+- 回收日志块时掉电 → 仅在 `l2p_live == 0`、目录检查点已覆盖当前 Directory（`!dirty`）时擦；满足后无映射引用它。
+
 #### 3.6.9 流程（目录检查点）
 
 | 项 | 值/行为 |
@@ -2840,6 +2866,16 @@ md_dir_ckpt_commit(dir, &w)
 在新槽重写整条；**不允许**把“旧快照 + 新变更”误标为已落盘（否则回收会擦掉
 目录检查点仍引用的旧块）。
 
+**掉电/失败点**
+
+- 目录检查点写一半 → 整条 record 校验失败；旧 record 仍有效。
+- 目录检查点写入期间有新 commit → `dirty_gen != ckpt.covered_gen` ⇒ commit 不清 dirty；job 在下一槽重写整条。
+- 目录检查点池 / 日志块 NAND 读失败 → record/页作废；回退到上一个有效的目录检查点；最坏走 full metadata rebuild。
+- 介质版本不符 → `pfr_media_format` 全片格式化（§2.5）。
+
+⚠ **“没有本层 CRC”不是漏洞**：元数据页的 FC CRC 由 `FTL_PAGE_CFG_META` 统一开启；
+CRC 覆盖 META+USER，且自身在 ECC 码字内，能消除“ECC 误纠后看似成功”的假阳性。
+
 #### 3.6.10 职责（与 L2P cache / Checkpoint 的交界）
 
 | 交界 | 行为 |
@@ -2866,43 +2902,11 @@ md_dir_ckpt_commit(dir, &w)
 
 #### 3.6.11 失败语义与掉电点
 
-| 掉电/失败点 | 介质状态 | 恢复结果 |
-|---|---|---|
-| `md_slot_pair_append` 之后、写页之前 | 槽位已推进，页仍是擦除态 | 该槽作废；Directory 指旧位置；Journal 回放恢复映射 |
-| 写页成功、`md_commit_region` 之前 | 新页有数据，Directory 未登记 | 新页成孤儿；Directory 指旧位置；Journal 回放恢复 |
-| `md_commit_region` 之后 | Directory 已指向新页 | 目录检查点可能还是旧的 ⇒ boot 从旧目录检查点加载后，靠 Journal 回放补齐；**若该 commit 释放了旧日志块，回收准入条件 会先写目录检查点再擦** |
-| 目录检查点写一半 | 部分页新、部分页旧 | 整条 record 校验失败；旧 record 仍有效 |
-| 目录检查点写入期间有新 commit | 新 entry 不在本条 record 里 | `dirty_gen != ckpt.covered_gen` ⇒ commit 不清 dirty；job 在下一槽重写整条，期间**不允许**回收 |
-| 目录检查点已落盘、擦 victim 之前 | 新位置已登记且落盘 | victim 未擦，映射完整；下次压缩重来 |
-| 擦 victim 中掉电 | victim 部分块擦除 | `l2p_live == 0` 才擦，且目录检查点已先落盘 ⇒ 无映射指向 victim |
-| 回收日志块时掉电 | 无活 region 的块被擦 | 仅在 `l2p_live == 0`、目录检查点已覆盖当前 Directory（`!dirty`）时擦；满足后无映射引用它，安全 |
-| 目录检查点池/日志块 NAND 读失败 | record/页作废 | 回退到上一个有效的目录检查点；最坏走 full metadata rebuild |
-| 介质版本不符 | 记录作废 | `pfr_media_format` 全片格式化（§2.5） |
-
-⚠ **“没有本层 CRC”不是漏洞**：元数据页的 FC CRC 由 `FTL_PAGE_CFG_META` 统一开启；
-CRC 覆盖 META+USER，且自身在 ECC 码字内，能消除“ECC 误纠后看似成功”的假阳性。
+失败/掉电分支已并入 §3.6.7~§3.6.9 的对应步骤；本节不再单列表格。
 
 #### 3.6.12 常量与阈值
 
-| 常量 | 值 |
-| --- | --- |
-| `DIR_CKPT_POOL_BLOCKS` | 32（0..31） |
-| `DIR_CKPT_ENTRIES_PER_PAGE` | 256 |
-| `DIR_CKPT_PAGE_COUNT` | 16（主 8 + 备 8） |
-| `DIR_CKPT_RECORDS_PER_BLOCK` | 4 |
-| `CHECKPOINT_POOL_BLOCKS` | 8（32..39） |
-| `BBT_POOL_BLOCKS` | 2（40..41） |
-| `JOURNAL_BLOCKS` | `CW_NUM` = 4（42..45） |
-| `L2P_LOG_IDEAL_BLOCKS` | 32（4 MiB 表 ÷ 64 页/块） |
-| `L2P_LOG_BLOCKS_PER_PLANE` | 48（总 96 gblock = 12 MiB：2 份副本 + 1× 余量） |
-| `L2P_LOG_BLOCK0` / `FTL_METADATA_AREA_END` | 46 / 98（per-plane） |
-| `L2P_LOG_COMPACT_TRIGGER` | 64（两份活数据 = 2× ideal 32） |
-| `METADATA_DIR_ENTRIES` | 2048 |
-| `md_entry_s` | 7 B |
-| `md_dir_ckpt_page_s` | 2048 B |
-| 介质版本 | 16（单 die）/ 0x80000000 + topology hash（多 die） |
-| `FTL_SUBMIT_TIMEOUT_MS` | 10 |
-| 目录检查点触发 | `dirty` 置位（元数据 job 异步） |
+本节的常量值已内联到正文；集中清单见 §7.A。
 
 #### 3.6.13 设计取舍
 
@@ -3000,6 +3004,8 @@ Journal 追加是小的、顺序的；region 写回可以攒批、后台做。
  环满标志，停止写入并拒绝新条目（绝不写未擦块，也不再无限重试）。坏块在
  `jrn_ring_scan` 中被跳过，不会把回放误判为“不完整”。
 
+**关键参数**：Journal 环形池 4 块（`JOURNAL_BLOCKS` = `CW_NUM`）；页 2048 B、页头 16 B；每页 127 条通用条目、508 条顺序流条目（`JRN_SEG_ENTRIES_PER_PAGE`）；水位 85%/95%（`JRN_FULL_THRESHOLD` / `JRN_CRITICAL`）；magic `0x524F554A` / `0x4745534A`，无块哨兵 `0xFF`。
+
 #### 3.7.4 流程（写路径）
 
 ```mermaid
@@ -3033,6 +3039,12 @@ F10 屏障走 `MIG_FLUSH_JRN`：`jrn_handle` 冲刷半满页，等 job 空闲 **
 页写失败时 pending 会阻止 victim 擦除，直到一次 Checkpoint Header 成功
 （其 journal 水位 ≥ 失败点）把 L2P 落盘后才清除。
 
+**失败/背压**
+
+- 环形写满且 CP 未完成 → `emergency=1`，强制 CP；前台写入可能被背压。
+- 页写失败 → 条目已随页缓冲丢弃；置 `write_fail_pending` + `checkpoint_needed/emergency`；迁移侧中止且不擦 victim；CP 把当前 L2P 落盘后清 pending。
+- 顺序页确认坐标断裂 → `jrn_seq_is_ready` 刷页并返 false ⇒ 确认待入账重试（落新页）。
+
 #### 3.7.5 流程（回放与恢复）
 
 ```text
@@ -3054,6 +3066,12 @@ jrn_replay(journal, cache, cp_sequence, &entries, block_ctx)
 但 NAND 上的环形块**没有被擦**。不接回去会有两个后果：序号从 1 重来 ⇒ 新页排到旧页之后，
 下次开机回放过滤把它们整页丢弃；写指针回到已编程页 ⇒ 二次编程（AND 损坏）。
 
+**失败/背压**
+
+- 回放某页读失败 → 跳过该页；该页条目丢失，映射回退一版。
+- 回放基线 region 降级 → 降级 region 判据命中 ⇒ `block_ctx->ok=0`；旧映射不可信：回退 full metadata rebuild，不报 restored。
+- 序号不连续 → 在该处截断；之后的页不应用。
+
 #### 3.7.6 流程（自身掉电保护）
 
 | 掉电点 | 现象 | 保护 |
@@ -3066,31 +3084,17 @@ jrn_replay(journal, cache, cp_sequence, &entries, block_ctx)
 多块环形轮换（不是双写）。Journal 条目本身无独立 CRC——16 B 已被字段占满，
 完整性靠整页 CRC/ECC + 页序判定。
 
+**正常分支**
+
+- 截断水位不覆盖全部已写条目 → `JRN_TRUNC_NO_TRUNCATE`，不截断；最旧块仍持有回放条目，安全。
+
 #### 3.7.7 失败语义
 
-| 情况 | 结果 | 数据影响 |
-|---|---|---|
-| 环形写满且 CP 未完成 | `emergency=1`，强制 CP | 前台写入可能被背压 |
-| 截断水位不覆盖全部已写条目 | `JRN_TRUNC_NO_TRUNCATE`，不截断 | 最旧块仍持有回放条目，安全 |
-| 页写失败 | 条目已随页缓冲丢弃；置 `write_fail_pending` + `checkpoint_needed/emergency` | 迁移侧中止且不擦 victim；CP 把当前 L2P 落盘后清 pending |
-| 回放某页读失败 | 跳过该页 | 该页条目丢失；映射回退一版 |
-| 回放基线 region 降级 | 降级 region 判据 命中 ⇒ `block_ctx->ok=0` | 旧映射不可信：回退 full metadata rebuild，不报 restored |
-| 序号不连续 | 在该处截断 | 之后的页不应用 |
-| 顺序页确认坐标断裂 | `jrn_seq_is_ready` 刷页并返 false ⇒ 确认待入账重试（落新页） | 无丢失；确认 FIFO 保证重试时同批仍连续（§3.16.5） |
+失败分支已并入 §3.7.4~§3.7.6 的对应步骤；本节不再单列表格。
 
 #### 3.7.8 常量与阈值
 
-| 常量 | 值 |
-| --- | --- |
-| `JOURNAL_BLOCKS` | `CW_NUM` = 4 |
-| `JRN_PAGE_SIZE` | 2048 |
-| `JRN_HEADER_SIZE` | 16 |
-| `JRN_ENTRIES_PER_PAGE` | 127 |
-| `JRN_SEG_ENTRIES_PER_PAGE` | 508 |
-| `JRN_FULL_THRESHOLD` | 85% |
-| `JRN_CRITICAL` | 95% |
-| `JRN_MAGIC` | `0x524F554A` ("JOUR") |
-| `JRN_MAGIC_SEG` | `0x4745534A` ("JSEG") |
+本节的常量值已内联到正文；集中清单见 §7.A。
 
 #### 3.7.9 设计取舍
 
@@ -3206,6 +3210,8 @@ title CP 块元数据 word（16 bit；packet-beta bit0 在左）
 6. **完成服务函数不推进状态机**：`CP_DIR_CKPT_PREP` / `CP_HDR_PREP` 可能含同步定位，
  在完成泵里跑会嵌套泵；推进留给下一轮 `cp_handle`。
 
+**关键参数**：CP 池 8 块（`CHECKPOINT_POOL_BLOCKS`）；一条 record 21 页（1 Header + 4 块元数据 + 16 磨损）；Header magic `0xCCCCCCCC`；触发间隔 1024 次写 / 10 s / Journal 增量 64（`CP_WRITE_INTERVAL` / `CP_TIME_INTERVAL_MS` / `CP_T3_MIN_JOURNAL_DELTA`）；CP epoch 超时 `CP_EPOCH_TIMEOUT_MS`。
+
 #### 3.8.4 流程（触发条件）
 
 | 触发 | 条件 | 行为 |
@@ -3266,6 +3272,10 @@ stateDiagram-v2
 | `CP_TRUNC_ERASE` | 预擦 Journal 最旧块 | 失败仅 LOGW，仍记账（预擦只是磨损优化） |
 | `CP_DONE` | 清 active，记日志 | — |
 
+**失败/背压**
+
+- 提交侧长期背压 → `submit_deadline` 超过 `FTL_SUBMIT_TIMEOUT_MS` 中止；下轮重试，不丢映射。
+
 #### 3.8.6 流程（执行）
 
 1. `cp_job_begin`：单飞行检查 → memset job → 快照局部脏位图 + `journal_seq` →
@@ -3275,30 +3285,22 @@ stateDiagram-v2
 4. `CP_FLUSH_REGIONS` 用 `md_is_busy` 区分“压缩在推进”与“真卡死”，
  不把正常的长压缩计成 CP stall。
 
+**失败/背压**
+
+- L2P flush 失败 → 中止，不写 Header；boot 用上一个 CP + Journal 回放，一致。
+- 目录检查点分页失败 → 整条目录检查点作废，保留 dirty；旧目录检查点仍有效。
+- 块元数据快照失败 → 不写 Header；本次 CP 未提交，下次重来。
+- 磨损快照失败 → 不写 Header；本次 CP 未提交；计数窗口延长，用户数据不受影响。
+- Header 写失败 → 游标仍推进；中止；旧 Header 仍有效。
+- Journal 截断失败 → 只记日志；预擦是磨损优化，不影响一致性。
+
 #### 3.8.7 失败语义
 
-| 情况 | 结果 | 数据影响 |
-|---|---|---|
-| L2P flush 失败 | 中止，不写 Header | boot 用上一个 CP + Journal 回放，一致 |
-| 目录检查点分页失败 | 整条目录检查点作废，保留 dirty | 旧目录检查点仍有效 |
-| 块元数据快照失败 | 不写 Header | 本次 CP 未提交；下次重来 |
-| 磨损快照失败 | 不写 Header | 本次 CP 未提交；计数窗口延长，用户数据不受影响 |
-| Header 写失败 | 游标仍推进；中止 | 旧 Header 仍有效 |
-| Journal 截断失败 | 只记日志 | 预擦是磨损优化，不影响一致性 |
-| 提交侧长期背压 | `submit_deadline` 超过 `FTL_SUBMIT_TIMEOUT_MS` 中止 | 下轮重试；不丢映射 |
+失败分支已并入 §3.8.5 / §3.8.6 的对应步骤；本节不再单列表格。
 
 #### 3.8.8 常量与阈值
 
-| 常量 | 值 |
-| --- | --- |
-| `CP_MAGIC` | `0xCCCCCCCC` |
-| `CHECKPOINT_POOL_BLOCKS` | 8 |
-| 一条 record | 21 页（1 Header + 4 块元数据 + 16 磨损） |
-| `CP_WRITE_INTERVAL` | 1024 |
-| `CP_TIME_INTERVAL_MS` | 10,000 |
-| `CP_T3_MIN_JOURNAL_DELTA` | 64 |
-| `FTL_SUBMIT_TIMEOUT_MS` | 10 |
-| `CP_EPOCH_TIMEOUT_MS` | 10,000（全局 epoch 存活上界） |
+本节的常量值已内联到正文；集中清单见 §7.A。
 
 #### 3.8.9 设计取舍
 
@@ -3427,6 +3429,8 @@ NAND 的写必须落在**已擦除**的页上，而擦除以块为单位。FTL �
 4. **无归属的块是 NONE**：固定元数据区、OP 池、Spare 池不参与分配。
 5. **选块以 Free Pool 数组为准**：选中即 `alc_free_remove` 必命中，避免“选中→移除失败→重选”死循环。
 
+**关键参数**：Free Pool 目标水位 32、紧急水位 8（`FREE_POOL_TARGET` / `FREE_POOL_EMERGENCY`）；OP 10%（204 块/plane）；Spare 50 块/plane；Closed 列表上限 4096（`SUPER_BLOCK_LIST_MAX` = `FTL_BLOCK_TOTAL`）；BST 条目 20 B。
+
 #### 3.9.4 流程（块状态机）
 
 ```mermaid
@@ -3454,6 +3458,13 @@ stateDiagram-v2
 
 **读图要点**：块状态互斥；BAD 是终态；退役块不入 Free Pool。
 
+**失败/不变量**
+
+- 入池块是 BAD → debug 停机；release 拒绝；防止把 BAD 覆盖成 FREE。
+- 出池块不在池 → no-op（文档化契约）；幂等，不制造反向分叉。
+- 退役块先入池 → 会被再次分配；违反不变量 2，必须出池后置 RETIRED。
+- Closed 列表满 → 结构上不可能（容量 = 全部块）；真满即断言，不静默丢条目。
+
 #### 3.9.5 流程（分配）
 
 1. **分配一页**（成对分配）：
@@ -3468,27 +3479,17 @@ stateDiagram-v2
  空闲块（置 LOG）；擦除完成后 `md_log_release` 置 NONE，**不回 Free Pool**
  。
 
+**失败/背压**
+
+- Free Pool 空 → `FTL_AGAIN`；写路径起紧急 GC；持续为空则写失败。
+
 #### 3.9.6 失败语义
 
-| 情况 | 结果 | 后果 |
-|---|---|---|
-| Free Pool 空 | `FTL_AGAIN` | 写路径起紧急 GC；持续为空则写失败 |
-| 入池块是 BAD | debug 停机；release 拒绝 | 防止把 BAD 覆盖成 FREE |
-| 出池块不在池 | no-op（文档化契约） | 幂等；不制造反向分叉 |
-| 退役块先入池 | 会被再次分配 | 违反不变量 2，必须出池后置 RETIRED |
-| Closed 列表满 | 结构上不可能（容量 = 全部块） | 真满即断言，不静默丢条目 |
+失败/不变量分支已并入 §3.9.4 / §3.9.5 的对应步骤；本节不再单列表格。
 
 #### 3.9.7 常量与阈值
 
-| 常量 | 值 |
-| --- | --- |
-| `FREE_POOL_TARGET` | 32 |
-| `FREE_POOL_EMERGENCY` | 8 |
-| `FTL_OP_PERCENT` | 10%（204 块/plane） |
-| `FTL_SPARE_POOL_PER_PLANE` | 50 |
-| `SUPER_BLOCK_LIST_MAX` | `FTL_BLOCK_TOTAL`（4096） |
-| `bst_block_s` 尺寸 | 20 B |
-| 温度 | HOT=0 / COLD=1 |
+本节的常量值已内联到正文；集中清单见 §7.A。
 
 #### 3.9.8 设计取舍
 
@@ -3546,6 +3547,8 @@ spare[0] 变成 FTL 自己的数据；此时重扫会把所有写过的块（含
  `alloc->pools->dirty`，由元数据 job 重算候选池；Journal / L2P 日志失块
  额外置 BBT header `reserved[1]` 的 **`BBT_FLAG_REBUILD_REQUIRED`**（本仓自拟），新 CP 落盘后清除。
 
+**关键参数**：BBT 池 2 块；magic `0x424254AB`；坏块位图 512 B = 4096 bit（`BBT_BITMAP_SIZE` / `bad_map`）；出厂坏块标记列 2048（spare 首字节）；Spare 50 块/plane。
+
 #### 3.10.4 流程（判定）
 
 ```mermaid
@@ -3566,6 +3569,11 @@ flowchart TD
 ```
 
 **读图要点**：出厂标记先读后擦；候选池跳过 BAD；sequence 最大者胜。
+
+**失败/数据影响**
+
+- 无有效 BBT 且介质已用过 → 拒绝扫描，坏块表从空开始；已知坏块靠运行时失败兜底，不会误标活块。
+- 出厂扫描读列失败 → 保守判坏；可能多标，不会少标。
 
 #### 3.10.5 流程（持久化）
 
@@ -3610,24 +3618,18 @@ sequenceDiagram
 
 **读图要点**：标坏先出池再置 BAD；record 写失败保留 dirty；换块先擦后写。
 
+**失败/背压**
+
+- BBT 写失败 → dirty 保留，下轮重试；掉电后可能丢最后一次坏块更新。
+- Spare 池耗尽 → 新坏块直接减少可用容量；用户容量下降，不丢已写数据。
+
 #### 3.10.6 失败语义
 
-| 情况 | 结果 | 数据影响 |
-|---|---|---|
-| 无有效 BBT 且介质已用过 | 拒绝扫描，坏块表从空开始 | 已知坏块靠运行时失败兜底；不会误标活块 |
-| 出厂扫描读列失败 | 保守判坏 | 可能多标；不会少标 |
-| Spare 池耗尽 | 新坏块直接减少可用容量 | 用户容量下降，不丢已写数据 |
-| BBT 写失败 | dirty 保留，下轮重试 | 掉电后可能丢最后一次坏块更新 |
+失败分支已并入 §3.10.4 / §3.10.5 的对应步骤；本节不再单列表格。
 
 #### 3.10.7 常量与阈值
 
-| 常量 | 值 |
-| --- | --- |
-| `BBT_MAGIC` | `0x424254AB` |
-| BBT 池块数 | 2（块 40..41） |
-| `bad_map` | 512 B = 4096 bit |
-| 出厂标记列 | 2048（`PAGE_MAIN_SIZE`） |
-| Spare / plane | 50 |
+本节的常量值已内联到正文；集中清单见 §7.A。
 
 #### 3.10.8 设计取舍
 
@@ -3692,6 +3694,8 @@ BST 里的 `erase_count` / `read_count` / `rr` 是**纯 RAM**，实例初始化�
  擦完归还 Free Pool，源块由动态 WL 优先选中写入，擦除计数回升。
  退役只属于预测性退役 / read recovery。
 
+**关键参数**：磨损条目 8 B（`FTL_CHECKPOINT_WEAR_ENTRY_BYTES`），快照 16 页；ECC 趋势/健康掩码 `0x0F`/`0x03`（`CP_WEAR_RISING_MASK` / `CP_WEAR_HEALTH_MASK`）；静态 WL 门限 200（`WL_THRESHOLD`，UBI 判据缩放，本仓自拟）。
+
 #### 3.11.4 流程（计算）
 
 ```mermaid
@@ -3708,6 +3712,11 @@ flowchart TD
 ```
 
 **读图要点**：UBI 差值触发；最冷 used SB 优先；目的块取高擦除空闲块。
+
+**失败/数据影响**
+
+- 磨损快照读失败 / CRC 错 → 计数从 0 开始；WL/read-disturb 精度下降，用户数据不丢。
+- 磨损页写失败 → `block_ok=0`，整条 CP record 作废（不写 Header），游标推进一槽；下一 CP 重试。
 
 #### 3.11.5 流程（触发/搬移）
 
@@ -3728,15 +3737,15 @@ flowchart TD
  job；目标页对走成对分配（每 plane 取擦除最多的空闲块，无 OP
  兜底）。收尾 `MIG_POST_FREE`：擦完归还 Free Pool，源块由动态 WL 优先选中写入。
 
+**失败/背压**
+
+- WL 无 victim → 不触发，下轮再试；磨损继续累积。
+- WL 搬移中分配不到目标页 → 中止且不擦 victim；数据无损，下轮重来。
+- 擦除失败 → 标坏，不退役；数据由 GC/BBT 处理。
+
 #### 3.11.6 失败语义
 
-| 情况 | 结果 | 数据影响 |
-|---|---|---|
-| 磨损快照读失败 / CRC 错 | 计数从 0 开始 | WL/read-disturb 精度下降；用户数据不丢 |
-| 磨损页写失败 | `block_ok=0`，整条 CP record 作废（不写 Header），游标推进一槽 | 下一 CP 重试；计数窗口延长 |
-| WL 无 victim | 不触发，下轮再试 | 磨损继续累积 |
-| WL 搬移中分配不到目标页 | 中止且不擦 victim | 数据无损，下轮重来 |
-| 擦除失败 | 标坏，不退役 | 数据由 GC/BBT 处理 |
+失败分支已并入 §3.11.4 / §3.11.5 的对应步骤；本节不再单列表格。
 
 #### 3.11.7 设计取舍
 
@@ -3746,14 +3755,7 @@ flowchart TD
 
 #### 3.11.8 常量与阈值
 
-| 常量 | 值 |
-| --- | --- |
-| `FTL_CHECKPOINT_WEAR_ENTRY_BYTES` | 8 |
-| `FTL_CHECKPOINT_WEAR_PAGES` | 16 |
-| `CP_WEAR_RISING_MASK` / `CP_WEAR_HEALTH_MASK` | 0x0F / 0x03 |
-| `WL_THRESHOLD` | 200（本仓自拟；判据沿用 UBI） |
-
-
+本节的常量值已内联到正文；集中清单见 §7.A。
 
 <a id="s3-12" name="s3-12"></a>
 
@@ -3843,6 +3845,8 @@ flowchart TD
  `benefit.nogain` 并按 `GC_NOGAIN_BACKOFF_MS` 退避（有新建写 / 进入紧急水位 / 时钟缺失
  时立即重扫）；紧急水位下目的页也分配不到（`no free block`）同样置 no-gain。
  写路径在失速配额耗尽后据此报 `IO_ERROR`（不再无限 `FTL_AGAIN`）。
+
+**关键参数**：victim 评分权重 500/200/200/100（valid/erase/temp/age）；GC 触发位 `0x01`/`0x08`；提交/等待超时 10/50 ms（`FTL_SUBMIT_TIMEOUT_MS` / `FTL_WAIT_TIMEOUT_MS`）；页镜像 2 × 2048 B。
 
 #### 3.12.4 流程（触发与选块）
 
@@ -3963,29 +3967,25 @@ stateDiagram-v2
 8. `MIG_DONE`：移除 Closed 条目；只有擦除成功且条目确实移除才
  内部 `state.counters.reclaimed++`（外部诊断直接读）/ 打 predict 日志；复位 job。
 
+**失败/背压**
+
+- 分配不到目标页 → 中止，不擦 victim；已搬移页指向新页，未搬移页仍指向 victim，下轮重来。
+- NAND 读失败 → 中止，不擦 victim；该 plane 源块 `fail_count++`；空页（无错误 + `FC_CW_STATUS_EMPTY`）才跳过。
+- NAND 写失败 → 中止，不擦 victim；该 plane 的 L2P 未动，源数据仍有效。
+- Journal append 丢弃 / L2P 写失败 → 中止，不擦 victim；该 CW 的映射未持久化，前一 CW 的迁移保持有效。
+- Journal 页写失败 → 置 `write_fail_pending`，中止 F10；pending 阻止一切 victim 擦除，直到 CP 确认 L2P 落盘。
+- 提交侧超过 `FTL_SUBMIT_TIMEOUT_MS` 无进展 → 中止（`timed_out`）；数据无损，命令在飞由 NAND 超时保证完成。
+- 擦除失败 → 未 BAD 则标坏一次；`erase_failed`；数据由 BBT/GC 处理，不计入 `reclaimed`。
+- 同一 plane 源块读失败累计 3 次 → 标坏 + 摘除该 plane 的 Closed 条目；坏块被隔离，GC 换候选。
+- 掉电 → 每 die 后端在飞迁移 job 最多一个孤悬 COLD SB；已入 Journal 的映射由回放恢复，未入账页成为垃圾；victim 未擦或已擦但 L2P/CP 已落盘。
+
 #### 3.12.7 失败语义
 
-| 情况 | 结果 | 数据影响 |
-|---|---|---|
-| 分配不到目标页 | 中止，不擦 victim | 已搬移页指向新页；未搬移页仍指向 victim；下轮重来 |
-| NAND 读失败 | 中止，不擦 victim；该 plane 源块 `fail_count++` | 源数据仍在；空页（无错误 + `FC_CW_STATUS_EMPTY`）才跳过 |
-| 同一 plane 源块读失败累计 3 次 | 标坏 + 摘除该 plane 的 Closed 条目 | 坏块被隔离，GC 换候选；该块上不可读的数据本就无法恢复 |
-| NAND 写失败 | 中止，不擦 victim | 该 plane 的 L2P 未动；源数据仍有效，下轮再搬 |
-| Journal append 丢弃 / L2P 写失败 | 中止，不擦 victim | 该 CW 的映射未持久化；前一 CW 的迁移保持有效 |
-| Journal 页写失败 | 置 `write_fail_pending`，中止 F10 | pending 阻止一切 victim 擦除，直到 CP 确认 L2P 落盘 |
-| 提交侧超过 `FTL_SUBMIT_TIMEOUT_MS` 无进展 | 中止（`timed_out`） | 数据无损；命令在飞由 NAND 超时保证完成 |
-| 擦除失败 | 未 BAD 则标坏一次；`erase_failed` | 数据由 BBT/GC 处理；不计入 `state.counters.reclaimed` |
-| 掉电 | 每 die 后端在飞迁移 job 最多一个孤悬 COLD SB | 已入 Journal 的映射由回放恢复；未入账页成为垃圾，由 GC 回收；victim 未擦或已擦但 L2P/CP 已落盘 |
+失败分支已并入 §3.12.4~§3.12.6 的对应步骤；本节不再单列表格。
 
 #### 3.12.8 常量与阈值
 
-| 常量 | 值 |
-| --- | --- |
-| `GC_WEIGHT_VALID/ERASE/TEMP/AGE` | 500/200/200/100 |
-| `GC_TRIGGER_WATERMARK/EMERGENCY` | 0x01/0x08 |
-| `FTL_SUBMIT_TIMEOUT_MS` | 10 |
-| `FTL_WAIT_TIMEOUT_MS` | 50 |
-| 页镜像 | 2 × 2048 B |
+本节的常量值已内联到正文；集中清单见 §7.A。
 
 #### 3.12.9 设计取舍
 
@@ -4041,6 +4041,8 @@ NAND 读会失败：保持性（retention）、读干扰（read disturb）、编
 4. **提交侧超过 `FTL_SUBMIT_TIMEOUT_MS` 无进展 ⇒ 按失败收尾**，不标坏块（避免把命令池泄漏当介质问题）。
 5. **退役不是坏块**：RETIRED 仍可读、不再分配、不标坏；有效数据已搬走。
 
+**关键参数**：ECC 上升阈值 4，高水位/上限 6/15（`RR_ECC_RISING_THRESHOLD` / `RR_ECC_HIGH_WATER` / `RR_ECC_MAX`）；read disturb 阈值 1000；提交超时 10 ms。
+
 #### 3.13.4 流程（状态机）
 
 ```mermaid
@@ -4064,6 +4066,11 @@ stateDiagram-v2
 
 **读图要点**：托管项不递减 outstanding；CRC 只重读一次；失败标坏/迁移。
 
+**正常分支**
+
+- 首次读成功 → 拷回数据；ECC 趋势更新；host 读成功。
+- CRC 重读成功 → 同上。
+
 #### 3.13.5 流程（恢复执行）
 
 1. host 读完成回调检测到**任一错误位**（`fc_cmd_status_has_error`：NAND_FAIL / FAIL_CACHE /
@@ -4078,30 +4085,24 @@ stateDiagram-v2
 7. **预测巡检**：`rr_predictive_scan` 找 health ≥ CRITICAL 的 Closed 块 →
  `mig_predict_begin`（搬空并退役）。
 
-#### 3.13.6 失败语义
+**失败/背压**
 
-| 情况 | 结果 | 数据影响 |
-|---|---|---|
-| 首次读成功 | 拷回数据；ECC 趋势更新 | host 读成功 |
-| CRC 重读成功 | 同上 | host 读成功 |
-| 全部失败 | 清零 + 标坏 + 迁移 | 该页数据不可恢复；其余有效数据被搬走 |
-| 提交侧超过 `FTL_SUBMIT_TIMEOUT_MS` 无进展 | 按失败收尾，不标坏 | 避免误伤；由上层报 IO 错误 |
-| 预测搬移中分配不到页 | 中止，不擦 victim | 数据无损，下轮重来 |
-| 退役块被再次分配 | 不变量违例 | `MIG_POST_RETIRE` 必须先出池 |
+- 提交侧超过 `FTL_SUBMIT_TIMEOUT_MS` 无进展 → 按失败收尾，不标坏；避免误伤，由上层报 IO 错误。
+- 预测搬移中分配不到页 → 中止，不擦 victim；数据无损，下轮重来。
+- 全部失败 → 清零 + 标坏 + 迁移；该页数据不可恢复，其余有效数据被搬走。
+- 退役块被再次分配 → 不变量违例；`MIG_POST_RETIRE` 必须先出池。
 
 ⚠ **器件约束**：`0x89` 在 MT29F4G08 是**保留地址**，SLC 也没有 read-retry table
-（见 §7.2，用户明确不处理）。⇒ 多级读电压重试与邻居页辅助在本板上没有物理意义，
+（见 §6.2，用户明确不处理）。⇒ 多级读电压重试与邻居页辅助在本板上没有物理意义，
 已移除；失败即块退役。
+
+#### 3.13.6 失败语义
+
+失败分支已并入 §3.13.4 / §3.13.5 的对应步骤；本节不再单列表格。
 
 #### 3.13.7 常量与阈值
 
-| 常量 | 值 |
-| --- | --- |
-| `RR_ECC_RISING_THRESHOLD` | 4 |
-| `RR_ECC_HIGH_WATER` | 6 |
-| `RR_ECC_MAX` | 15 |
-| `RR_READ_DISTURB_THRESHOLD` | 1000 |
-| `FTL_SUBMIT_TIMEOUT_MS` | 10 |
+本节的常量值已内联到正文；集中清单见 §7.A。
 
 #### 3.13.8 设计取舍
 
@@ -4163,6 +4164,8 @@ FTL 的运行时状态分两类：
  续写会二次编程；Policy B 下两 plane 的配对也无法可靠恢复。
 5. **快照失败只回退 full metadata rebuild，不格式化**：格式化只由介质版本判据触发。
 
+**关键参数**：启动恢复用 `page_seq + entry_count` 校验页序列；`replay_pages[256]` 记录回放页；恢复路径可用同步逃生口。
+
 #### 3.14.4 流程（启动判定）
 
 ```mermaid
@@ -4197,6 +4200,10 @@ flowchart TD
 3. 全部 die `pfr_boot_prepare_load`，再逐 die `pfr_boot_replay`。
 
 这样块表加载前 barrier 已一致，避免各 die 按不同 epoch 各自恢复（详见 §3.8.10）。
+
+**失败/恢复**
+
+- 无有效 CP → fresh + full metadata rebuild；旧映射不可达（介质已被格式化/版本不符时这是预期）。
 
 #### 3.14.5 流程（恢复）
 
@@ -4261,29 +4268,29 @@ flowchart TD
 快照/回放，rebuild 只作兜底。
 <!-- /doc-policy -->
 
-#### 3.14.6 失败语义
+**失败/恢复**
 
-| 失败点 | 结果 | 数据影响 |
-|---|---|---|
-| 无有效 CP | fresh + full metadata rebuild | 旧映射不可达（介质已被格式化/版本不符时这是预期） |
-| 块元数据快照 CRC 失败 | 该快照丢弃，走 full metadata rebuild | 用户数据不丢；恢复时间变长 |
-| 快照 word 为 `NONE/no-pool`（live L2P 日志块） | **不丢弃**：Directory 是权威，第 3 遍修正为 LOG | 自愈旧版 rebuild 留下的快照；避免每次冷启动全盘 rebuild |
-| 快照 word 非法且**不是** live 日志块 | 该快照丢弃，走 full metadata rebuild | 保守：块账本可能不可信 |
-| Journal 回放某页读失败 | 跳过该页，继续其余页 | 该页条目丢失；映射可能回退到上一版本 |
-| L2P region 加载降级（两份副本都读失败） | 行 CLEAN + 全 INVALID + `degraded=1`，置 cache 级降级位图 | 保留快照走**范围化恢复**（`bit=scoped`）；该 region 未被 Journal 覆盖的旧映射丢失，host 读该范围返回 `IO_ERROR`；其余数据不受影响 |
-| 块元数据恢复与 probe 不一致 | reset → full metadata rebuild → carve | 以介质为准；块元数据重新计算 |
-| full metadata rebuild 中某块读失败 | 跳过该块 | 该块数据不可恢复；后续由 GC 处理 |
+- 块元数据快照 CRC 失败 → 该快照丢弃，走 full metadata rebuild；用户数据不丢，恢复时间变长。
+- 快照 word 非法且**不是** live 日志块 → 该快照丢弃，走 full metadata rebuild；保守：块账本可能不可信。
+- Journal 回放某页读失败 → 跳过该页，继续其余页；该页条目丢失，映射可能回退到上一版本。
+- L2P region 加载降级（两份副本都读失败）→ 行 CLEAN + 全 INVALID + `degraded=1`，置 cache 级降级位图；保留快照走**范围化恢复**（`bit=scoped`）；该 region 未被 Journal 覆盖的旧映射丢失，host 读该范围返回 `IO_ERROR`；其余数据不受影响。
+- 块元数据恢复与 probe 不一致 → reset → full metadata rebuild → carve；以介质为准，块元数据重新计算。
+- full metadata rebuild 中某块读失败 → 跳过该块；该块数据不可恢复，后续由 GC 处理。
+
+**正常自愈**
+
+- 快照 word 为 `NONE/no-pool`（live L2P 日志块）→ **不丢弃**：Directory 是权威，第 3 遍修正为 LOG；自愈旧版 rebuild 留下的快照，避免每次冷启动全盘 rebuild。
 
 ⚠ **恢复路径不在完成派发里**：它在 superloop 之前运行，无人 drain CQ，所以允许使用
 `*_sync` 逃生口（内部自旋泵）。服务函数禁止调用这些同步口（会嵌套泵）。
 
+#### 3.14.6 失败语义
+
+失败分支已并入 §3.14.4 / §3.14.5 的对应步骤；本节不再单列表格。
+
 #### 3.14.7 常量与阈值
 
-| 常量 | 值 |
-| --- | --- |
-| 判型口径 | `page_seq + entry_count` |
-| Journal 回放缓冲 | 栈上 `replay_pages[256]`（2 KiB） |
-| 介质版本 | 16（单 die）/ 0x80000000 + topology hash（多 die） |
+本节的常量值已内联到正文；集中清单见 §7.A。
 
 #### 3.14.8 设计取舍
 
@@ -4337,6 +4344,8 @@ FTL 只应该表达“读写哪一页/哪些 CW、数据在哪”。FC 层负责
  `ftl_cw_span_mask` / `fc_command_plane_span_cw_bitmap` 算出；`config.cw` 不参与建链。
 - **`cmd->paa` 只能是 `pba_to_paa` 的结果**；FTL 业务层不手写 PAA 位运算。
 - **`cmd->config.ch/ce/lun` 从 PBA 高位拆出**；多实例下命令必须回到正确芯片。
+
+**关键参数**：FC 页配置 `FTL_PAGE_CFG_META` / `FTL_PAGE_CFG_DATA` / `FTL_PAGE_CFG_DATA_ANY` 决定 CRC/加扰/ECC 组合；命令池/描述符池/缓冲池 64/256/128×528 B；SQ/HSQ/CQ 64/16/64。
 
 #### 3.15.4 流程（写序列）
 
@@ -4398,6 +4407,15 @@ sequenceDiagram
 
 **读图要点**：读路径同样只经 FC；数据在命令完成时拷出；short chain / 错误位按失败处理。
 
+**失败/背压（读写序列共用）**
+
+- 命令池 / 描述符池 / 缓冲池满 → `FTL_AGAIN`；调用者保留状态，下轮重试。
+- SQ / HSQ 满 → `FTL_AGAIN`。
+- 命令超时 → `FC_CMD_STATUS_TIMEOUT`；job 的 stall 计数兜底。
+- per-CW NAND_FAIL → 完成状态返回失败；写：关 SB + 标坏；读：进 RR。
+- ECC 超限 → 完成状态返回 UNC；读：进 RR；写：视为失败。
+- 建链 / 配置错误 → debug ASSERT；release 可能静默；这是 FC 层最贵的一类，必须用负例验证。
+
 #### 3.15.6 结构（不变量与禁止项）
 
 | 约束 | 原因 |
@@ -4410,24 +4428,11 @@ sequenceDiagram
 
 #### 3.15.7 失败语义
 
-| 情况 | 结果 | 数据影响 |
-|---|---|---|
-| 命令池/描述符池/缓冲池满 | `FTL_AGAIN` | 调用者保留状态，下轮重试 |
-| SQ/HSQ 满 | `FTL_AGAIN` | 同上 |
-| per-CW NAND_FAIL | 完成状态返回失败 | 写：关 SB + 标坏；读：进 RR |
-| ECC 超限 | 完成状态返回 UNC | 读：进 RR；写：视为失败 |
-| 命令超时 | `FC_CMD_STATUS_TIMEOUT` | job 的 stall 计数兜底 |
-| 建链/配置错误 | debug ASSERT；release 可能静默 | 这是 FC 层最贵的一类，必须用负例验证 |
+失败分支已并入 §3.15.4 / §3.15.5 的对应步骤；本节不再单列表格。
 
 #### 3.15.8 常量与阈值
 
-| 常量 | 值 |
-| --- | --- |
-| 命令池 | 64 |
-| 描述符池 | 256 |
-| 缓冲池 | 128 × 528 B |
-| SQ / HSQ / CQ | 64 / 16 / 64 |
-| `FTL_PAGE_CFG_META/DATA/DATA_ANY` | 见头文件 |
+本节的常量值已内联到正文；集中清单见 §7.A。
 
 #### 3.15.9 设计取舍
 
@@ -4542,6 +4547,8 @@ flowchart TD
 
 **读图要点**：序列键是 next_lba；断点在页满/不连续/空闲/flush；准入控制归属独占。
 
+**关键参数**：顺序流门槛 64 LBA（`FTL_STREAM_MIN_LBAS`）；cache 读最少 2 pair（`FTL_CACHE_READ_MIN_PAIRS`）；cache 写最多 4 页（`FTL_CACHE_WRITE_MAX_PAGES`）；页拷贝 job 环 8、超时 100 ms（`FTL_CACHE_COPY_DEPTH` / `FTL_CACHE_COPY_TIMEOUT_MS`）；顺序流映射页 508 条/页（`JRN_SEG_ENTRIES_PER_PAGE`）；序列 ring 16（`FTL_CACHE_SEQ_RING`），空闲 1 s、drain stall 1 s（`FTL_CACHE_SEQ_IDLE_MS` / `FTL_CACHE_SEQ_DRAIN_STALL_MS`）。
+
 #### 3.16.4 流程（读序列）
 
 ```text
@@ -4597,6 +4604,11 @@ sequenceDiagram
 ```
 
 **读图要点**：读序列同样跨命令；断点看物理连续与 next_lba；预取只在 START 前做。
+
+**失败/回退**
+
+- 读命令级失败（UNC / CRC / META / TIMEOUT）→ 逐页上报组 `IO_ERROR`、序列关闭；RR 不介入；该页不可用。
+- 请求不足 2 个 pair → 回退普通读。
 
 #### 3.16.5 流程（写序列）
 
@@ -4740,6 +4752,19 @@ sequenceDiagram
 命令续用**：START 时若 `lba == base_lba + entry_count` 且剩余空间 ≥ 一个窗口 ⇒ 不刷页。
 回放时 `old_pba` 从 L2P 基线现读（与确认路径"完成时重查 L2P"同源）。
 
+**失败/背压**
+
+- 写任一错误位（NAND_FAIL / TIMEOUT / `FC_CMD_STATUS_DATA_ERROR`）→ 序列中止：本页按 `IO_ERROR` 当场结算（尚未回执），其余未证明页按 `IO_ERROR` 结算、关 hot SB；**deferred error** 由下一条命令上报；失败页及其后不确认，已回执命令的 CSW 不改写。
+- 写命令的 FAIL_CACHE（判**前一页**失败）→ 前一页标失败 + **整个序列中止**（同一条可疑管线；保住的 page0 捷径）；本页也按 `IO_ERROR` 结算；器件已证明的页保留，失败页撤销 + region degraded。
+- 已回执页后来被判失败 → 撤销：Journal + L2P 写 `NAND_PBA_INVALID`；region **立即**置 degraded；读该 region 的未映射 LBA / 失败页覆盖的 LBA 报 `IO_ERROR`；主机可见地失败（不是零填、不是旧数据），同 region 其它未映射 LBA 也报错（已知取舍）。
+- 填充页（dummy page）失败 → 最后一页按 `IO_ERROR` 结算；关 hot SB；该页映射不确认（deferred error）。
+- 盘满：padding 页也分配不到 → 放弃序列（未确认页 `IO_ERROR`、关 hot SB、deferred error），放开 L2P 让 GC 回收；未确认页映射丢失（±1 页）。
+- 页拷贝 DMA 错误 / 超时 → 本窗口命令置 `COPY_ERROR`，FC 不 encode；按写失败结算，整批中止；该窗口数据不编程，host 走 deferred error 路径。
+- deferred error 被下一条命令取走 → 该命令 CSW 失败一次；主机重试；失败写的数据丢失，无 sense 指明 LBA（本仓近似）。
+- 请求不足窗口 → 回退 wbuf 写。
+- 顺序页预留失败 / 页满 → 本窗口 END（页满断点）。
+- 空闲 / LBA 不连续 / flush → 填充页（dummy page）有序收尾。
+
 #### 3.16.6 结构（不变量与禁止项）
 
 | 约束 | 原因 |
@@ -4756,19 +4781,7 @@ sequenceDiagram
 
 #### 3.16.7 失败语义
 
-| 情况 | 结果 | 数据影响 |
-|---|---|---|
-| 读命令级失败（UNC / CRC / META / TIMEOUT） | 逐页上报组 IO_ERROR、序列关闭；RR 不介入 | 该页不可用 |
-| 写任一错误位（NAND_FAIL / TIMEOUT / FC_CMD_STATUS_DATA_ERROR） | 序列中止：本页按 IO_ERROR 当场结算（尚未回执），其余未证明页按 IO_ERROR 结算、关 hot SB；**deferred error** 由下一条命令上报 | 失败页及其后不确认；已回执命令的 CSW 不改写 |
-| 写命令的 FAIL_CACHE（判**前一页**失败） | 前一页标失败 + **整个序列中止**（同一条可疑管线；保住的 page0 捷径）；本页也按 IO_ERROR 结算 | 器件已证明的页保留；失败页撤销 + region degraded |
-| 已回执页后来被判失败 | 撤销：Journal + L2P 写 `NAND_PBA_INVALID`；region **立即**置 degraded；读该 region 的未映射 LBA / 失败页覆盖的 LBA 报 IO_ERROR | 主机可见地失败（不是零填、不是旧数据）；同 region 其它未映射 LBA 也报错（已知取舍） |
-| 填充页（dummy page）失败 | 最后一页按 IO_ERROR 结算；关 hot SB | 该页映射不确认（deferred error） |
-| 顺序页预留失败 / 页满 | 本窗口 END（页满断点） | 无 |
-| 空闲 / LBA 不连续 / flush | 填充页（dummy page）有序收尾 | 无（最后一页正常结算） |
-| 盘满：padding 页也分配不到 | 放弃序列（未确认页 IO_ERROR、关 hot SB、deferred error），放开 L2P 让 GC 回收 | 未确认页映射丢失（±1 页） |
-| 页拷贝 DMA 错误 / 超时 | 本窗口命令置 COPY_ERROR，FC 不 encode；按写失败结算，整批中止 | 该窗口数据不编程；host 走 deferred error 路径 |
-| deferred error 被下一条命令取走 | 该命令 CSW 失败一次；主机重试 | 失败写的数据丢失；无 sense 指明 LBA（本仓近似） |
-| 请求不足 2 个 pair（读）/ 不足窗口（写） | 回退普通读 / wbuf 写 | 无 |
+失败分支已并入 §3.16.4 / §3.16.5 的对应步骤；本节不再单列表格。
 
 #### 3.16.8 端到端分层限制表
 
@@ -4803,18 +4816,7 @@ sequenceDiagram
 
 #### 3.16.10 常量与阈值
 
-| 常量 | 值 |
-| --- | --- |
-| `FTL_STREAM_MIN_LBAS` | 64（32 KiB = 两个 16 KiB 传输段） |
-| `FTL_CACHE_READ_MIN_PAIRS` | 2 |
-| `FTL_CACHE_WRITE_MAX_PAGES` | 4 |
-| `FTL_CACHE_COPY_DEPTH` | 8（页拷贝 job 环深度） |
-| `FTL_CACHE_COPY_TIMEOUT_MS` | 100（单次 2D 拷贝超时） |
-| `JRN_SEG_ENTRIES_PER_PAGE` | 508（`(2048 − 16) / 4`；按整 pair 用到 504 = 63 pair ≈252 KiB） |
-| `FTL_CACHE_SEQ_RING` | 16 |
-| `FTL_CACHE_SEQ_IDLE_MS` | 1000 |
-| `FTL_CACHE_SEQ_DRAIN_STALL_MS` | 1000 |
-| `FTL_SUBMIT_TIMEOUT_MS` | 10 |
+本节的常量值已内联到正文；集中清单见 §7.A。
 
 <a id="s4" name="s4"></a>
 
@@ -4993,6 +4995,8 @@ sequenceDiagram
 
 ### 4.4 主机读
 
+> 拆分顺序、中间缓冲与物理落点见 §4.10。
+
 **入口**：host 读入口。
 
 ```mermaid
@@ -5047,6 +5051,8 @@ sequenceDiagram
 <a id="s4-5" name="s4-5"></a>
 
 ### 4.5 主机写
+
+> 拆分顺序、中间缓冲与物理落点见 §4.10。
 
 **入口**：host 写入口。
 
@@ -5304,6 +5310,201 @@ CP 可能推进一个 phase；RR 可能提交一条命令。真正的完成在�
 
 ---
 
+<a id="s4-10" name="s4-10"></a>
+
+### 4.10 大范围读写命令的拆分与物理落点
+
+> §4.4 / §4.5 讲时序；本节用一条大请求说明：LBA 如何拆成 page/pair，page 如何落到某个 die/lun/block/page/plane/CW，以及中间的合并、标脏和读写差异。
+> 本节只描述设计语义，不给代码坐标。
+
+#### 4.10.1 示例假设
+
+- `DIE_MAX = 2`；当前硬件 `DIE_MAX = 1`，单 die 时所有页落 die 0。
+- 每页 = 2 plane × 4 CW = 8 个 512 B LBA。
+- die 0 当前 HOT SB：PL0 实际块 `B0a`，PL1 实际块 `B0b`，`next_page = P0`。
+- die 1 当前 HOT SB：PL0 实际块 `B1a`，PL1 实际块 `B1b`，`next_page = P1`。
+- 格子内容 `LBA/顺序`：`1008/1` = LBA 1008，FTL 第 1 个下发；顺序是 die-major，不是 host LBA 顺序。
+- `—` = 未使用，`Z` = 补零，`D` = dirty，`V` = valid，`X` = invalid。
+
+#### 4.10.2 写：物理填充矩阵
+
+`B0` / `B1` 是 super block；PL0 / PL1 的实际块号见 §4.10.3。
+
+<table>
+  <thead>
+    <tr>
+      <th rowspan="2">die</th>
+      <th rowspan="2">lun</th>
+      <th rowspan="2">SB</th>
+      <th rowspan="2">page</th>
+      <th colspan="4">PL0</th>
+      <th colspan="4">PL1</th>
+    </tr>
+    <tr>
+      <th>CW0</th><th>CW1</th><th>CW2</th><th>CW3</th>
+      <th>CW0</th><th>CW1</th><th>CW2</th><th>CW3</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td rowspan="2">0</td><td rowspan="2">0</td><td rowspan="2">B0</td>
+      <td>P0</td>
+      <td>1008/1</td><td>1009/2</td><td>1010/3</td><td>1011/4</td>
+      <td>1012/5</td><td>1013/6</td><td>1014/7</td><td>1015/8</td>
+    </tr>
+    <tr>
+      <td>P0+1</td>
+      <td>1024/9</td><td>1025/10</td><td>1026/11</td><td>1027/12</td>
+      <td>1028/13</td><td>1029/14</td><td>1030/15</td><td>1031/16</td>
+    </tr>
+    <tr>
+      <td rowspan="2">1</td><td rowspan="2">0</td><td rowspan="2">B1</td>
+      <td>P1</td>
+      <td>1000/17</td><td>1001/18</td><td>1002/19</td><td>1003/20</td>
+      <td>1004/21</td><td>1005/22</td><td>1006/23</td><td>1007/24</td>
+    </tr>
+    <tr>
+      <td>P1+1</td>
+      <td>1016/25</td><td>1017/26</td><td>1018/27</td><td>1019/28</td>
+      <td>1020/29</td><td>1021/30</td><td>1022/31</td><td>1023/32</td>
+    </tr>
+  </tbody>
+</table>
+
+**读图要点**：
+
+- 顺序号是 **FTL die-major 下发顺序**：die 0 先 1–16，die 1 后 17–32；
+- host LBA 顺序是 1000 → 1031，和格子里的顺序号不是一回事；
+- 每个 die 的 `next_page` 独立前进：die 0 从 `P0` → `P0+2`，die 1 从 `P1` → `P1+2`。
+
+#### 4.10.3 SB 与 plane 实际块
+
+| die | lun | SB | PL0 实际块 | PL1 实际块 | 初始 next_page |
+|---:|---:|---|---|---|---|
+| 0 | 0 | `B0` | `B0a` | `B0b` | `P0` |
+| 1 | 0 | `B1` | `B1a` | `B1b` | `P1` |
+
+- `page` 来自该 die 的 HOT SB `next_page`，不由 LBA 推导；
+- 每个 plane 独立选块，所以 PL0/PL1 的块号可以不同；
+- 同一 SB 内 `next_page` 单调递增；写满 `PAGES_PER_BLOCK` 后关闭旧 SB、开新 SB。
+
+#### 4.10.4 拆分与读写差异
+
+| 操作 | host LBA | page | die | lun | SB | plane | CW | 说明 |
+|---|---|---|---|---|---|---|---|---|
+| 写 | 1000–1007 | 125 | 1 | 0 | `B1` | PL0 + PL1 | CW0–3 | 一条 pair 写 |
+| 写 | 1008–1015 | 126 | 0 | 0 | `B0` | PL0 + PL1 | CW0–3 | 一条 pair 写 |
+| 写 | 1016–1023 | 127 | 1 | 0 | `B1` | PL0 + PL1 | CW0–3 | 一条 pair 写 |
+| 写 | 1024–1031 | 128 | 0 | 0 | `B0` | PL0 + PL1 | CW0–3 | 一条 pair 写 |
+| 读 | 1000–1007 | 125 | 1 | 0 | `B1` | L2P PBA 决定 | PBA 决定 | 不按 page 条带反推 |
+| 读 | 1008–1015 | 126 | 0 | 0 | `B0` | L2P PBA 决定 | PBA 决定 | L2P miss 先加载 region |
+
+- 32 个 LBA 先拆成 4 个 page 窗口，每页再拆成 PL0 / PL1 两段 CW；
+- 写路径先进入 wbuf，页满 / 窗口切换才 flush；
+- 读路径按 L2P 的 `(plane, page)` 分组，不按 host LBA 顺序。
+
+#### 4.10.5 整合与标脏
+
+**整合**：多个组可以拼成同一个物理页。
+
+| 组 | host LBA | die | lun | SB | page | plane | CW |
+|---|---|---|---|---|---|---|---|
+| A | 1000–1003 | 1 | 0 | `B1` | `P1` | PL0 | CW0–3 |
+| B | 1004–1007 | 1 | 0 | `B1` | `P1` | PL1 | CW0–3 |
+
+- `owners = A | B`；
+- 一次 NAND 写；
+- 页完成后 A、B 的 `outstanding` 各减一；
+- 如果 page0 只填了一半，缺失 CW/plane 补 `Z`，命令按 full pair 写，映射只确认原 CW 位图。
+
+**标脏与确认**：
+
+| 阶段 | die | lun | SB | page | 新页 | L2P | Journal | BST | 旧页 |
+|---|---:|---:|---|---|---|---|---|---|---|
+| wbuf append | 1 | 0 | `B1` | `P1` | 缓冲 | 旧 PBA | 无 | 不变 | 有效 |
+| NAND program | 1 | 0 | `B1` | `P1` | 写入中 | 旧 PBA | 未确认 | 不变 | 有效 |
+| confirm | 1 | 0 | `B1` | `P1` | `V` | 新 PBA；cache line `D`→clean | 追加 | valid++ | `X`，等 GC |
+| program 失败 | 1 | 0 | `B1` | `P1` | 失败 | 保持旧 PBA | 不追加 | 不变 | 有效 |
+
+- **D（dirty）**：L2P cache line 已改、尚未落盘；
+- **V（valid）**：新页可读，L2P 已确认；
+- **X（invalid）**：旧页不再被 L2P 指向，等待 GC。
+
+#### 4.10.6 读：L2P PBA 决定位置
+
+| LBA | die | lun | SB | page | plane | CW | 来源 |
+|---:|---:|---:|---|---:|---:|---:|---|
+| 1000 | 1 | 0 | `B1` | `P1` | 0 | 0 | L2P PBA |
+| 1001 | 1 | 0 | `B1` | `P1` | 0 | 1 | L2P PBA |
+| 1002 | 1 | 0 | `B1` | `P1` | 0 | 2 | L2P PBA |
+| 1003 | 1 | 0 | `B1` | `P1` | 0 | 3 | L2P PBA |
+| 1004 | 1 | 0 | `B1` | `P1` | 1 | 0 | L2P PBA |
+| 1005 | 1 | 0 | `B1` | `P1` | 1 | 1 | L2P PBA |
+| 1006 | 1 | 0 | `B1` | `P1` | 1 | 2 | L2P PBA |
+| 1007 | 1 | 0 | `B1` | `P1` | 1 | 3 | L2P PBA |
+
+读路径的三种例外：
+
+- **L2P miss**：加载 region，本轮停下，下轮重试；
+- **wbuf 命中**：该 LBA 还没编程，直接从写缓冲取；
+- **未映射**：同步零填，不占 `outstanding`。
+
+**home die 与 data die**：
+
+- home die 管 L2P region / journal / checkpoint；
+- data die 是 PBA 所在、真正执行 NAND 读写的 die；
+- 两者可以不同：读可能先到 home die 查 L2P，再去 data die 读数据。
+
+#### 4.10.7 物理地址字段
+
+```mermaid
+packet-beta
+  title PBA
+  0-1: "cw"
+  2: "plane"
+  3-6: "die"
+  7-12: "page"
+  13-23: "block"
+```
+
+字段来源：
+
+- `cw` / `plane`：LBA 低 3 位；
+- `die`：写路径按 `page % DIE_MAX` 选择；读路径取 L2P PBA；
+- `page`：该 die 的 HOT SB `next_page`；
+- `block`：该 die 的 HOT SB `plane_blocks[plane]`。
+
+#### 4.10.8 单页填充图
+
+```mermaid
+block-beta
+  columns 8
+  c0["PL0 CW0<br/>1000/17"]
+  c1["PL0 CW1<br/>1001/18"]
+  c2["PL0 CW2<br/>1002/19"]
+  c3["PL0 CW3<br/>1003/20"]
+  c4["PL1 CW0<br/>1004/21"]
+  c5["PL1 CW1<br/>1005/22"]
+  c6["PL1 CW2<br/>1006/23"]
+  c7["PL1 CW3<br/>1007/24"]
+```
+
+`block-beta` 只适合画“一页 8 个 CW”的局部；完整 block/page 矩阵用 §4.10.2 的表。
+
+#### 4.10.9 约束清单
+
+- **页内位置**：`cw = LBA & 3`，`plane = (LBA >> 2) & 1`。
+- **page 条带**：写 `data_die = page % DIE_MAX`；读由 L2P PBA 决定。
+- **block/page 来源**：该 die 的 HOT SB `plane_blocks[plane]` + `next_page`，不由 LBA 推导。
+- **pair 窗口**：8 LBA 一页；写按 full pair 位图提交。
+- **换块**：SB 满 `PAGES_PER_BLOCK` 页 / 含坏块 → 关旧 SB、开新 SB；每 plane 独立选块。
+- **page0 屏障**：page > 0 必须等同 plane page0 成功。
+- **资源**：pending 槽、FC 命令/描述符/buffer、SQ；失败回退页对，不能漏账。
+- **顺序**：先编程后映射（program-before-map）；成功后 L2P + journal + BST；旧页 `X`，等 GC。
+- **读**：L2P PBA 唯一真值；home die 管 L2P/journal，data die 执行 NAND 读写。
+
+---
+
 <a id="s5" name="s5"></a>
 
 ## 5. 数据与状态模型
@@ -5550,51 +5751,21 @@ classDiagram
 
 <a id="s6" name="s6"></a>
 
-## 6. 设计取舍索引
-
-> 完整 ADR 与模块主流对照已迁到 `controller_target_features.md` §8 / §9；
-> 本节只给索引，避免两处维护。
-
-| ADR | 当前选择 | 主要替代 / 与主流差异 | 详见 |
-|---|---|---|---|
-| ADR-1 | 纯 CW 级页映射（IU = 512 B） | 块映射 / 混合映射 / 4 KiB 页映射；本仓与 ECC/CRC/加扰单位对齐 | 架构 §8 ADR-1 |
-| ADR-2 | L2P 全表存 NAND + 64 行 SRAM cache | DRAM / SDRAM / 全表 SRAM；DRAM-less 形态 | 架构 §8 ADR-2 |
-| ADR-3 | 不实现 RAID / XOR | 企业级常用；消费级 DRAM-less 通常不做 | 架构 §8 ADR-3 |
-| ADR-4 | FTL 只经 FC 接口访问 NAND | 直接操作 NAND；分层底线 | 架构 §8 ADR-4 |
-| ADR-5 | CLOCK 替换 | LRU / FIFO / 2Q；近似 LRU、O(1) | 架构 §8 ADR-5 |
-| ADR-6 | 跨 plane 的 Super Block | 单块管理；跨 plane 条带提升并行 | 架构 §8 ADR-6 |
-| ADR-7 | Hot / Cold 双 Open SB | 单 Open SB；冷热分离降低 GC 成本 | 架构 §8 ADR-7 |
-| ADR-8 | OP 预留 10% | 0~28%；容量换 GC 缓冲 | 架构 §8 ADR-8 |
-| ADR-9 | 一个已擦除 Free Pool + 三级水位 + 独立 OP/Spare | 三个物理池；本仓按水位而非擦除状态分区 | 架构 §8 ADR-9 |
-| ADR-10 | 不实现 SLC Cache | TLC/QLC 才需要；本介质是 SLC | 架构 §8 ADR-10 |
-| ADR-11 | 出厂扫描 + 运行时标坏 + Spare | Block Remap Table；无两层映射 | 架构 §8 ADR-11 |
-| ADR-12 | 每 `(ch,ce)` 共享 L2P cache + 全局 LBA（ADR-18 已把 cache 改为每 die 归属） | 每 die 后端独立 cache + 局部 LBA | 架构 §8 ADR-12 |
-| ADR-13 | 描述符 + 模块自持 workspace | 内嵌大数组 / 全部外置 | 架构 §8 ADR-13 |
-| ADR-14 | 资源不足返回 `FTL_AGAIN` / `FTL_ERROR` | 内部重试队列 / 门铃（doorbell）流控 | 架构 §8 ADR-14 |
-| ADR-15 | Multi-Plane + 受限 Cache Program | 单命令 / 全流水；批次策略本仓自拟 | 架构 §8 ADR-15 |
-| ADR-16 | 工作量配额 + 强制任务 | 每轮全跑 / 固定顺序 / 时间片 | 架构 §8 ADR-16 |
-| ADR-17 | FTL 构链，FC 执行 chain | 全局连续入队假设 / 逐条提交并 defer | 架构 §8 ADR-17 |
-| ADR-18 | 单 FTL 管理全部 LUN + per-LUN 后端 | per-die FTL 实例 / partition manager | 架构 §8 ADR-18（单 die 已上板验证；多 die 待硬件） |
-
----
-
-<a id="s7" name="s7"></a>
-
-## 7. 已知限制与待办
+## 6. 已知限制与待办
 
 > 支撑摘要：摘要承诺之外的未实现 / 未验证项。
 
 > 这是全文**唯一的待办出口**。各模块正文只描述当前设计，未实现/未验证项统一列在这里。
 
-<a id="s7-1" name="s7-1"></a>
+<a id="s6-1" name="s6-1"></a>
 
-### 7.1 未验证状态
+### 6.1 未验证状态
 
 当前未实现 / 未验证项与残余风险见 `docs/design/known_open_items.md`；测试方法、上板结果与吞吐快照见 `docs/guides/testing_guide.md`。
 
-<a id="s7-2" name="s7-2"></a>
+<a id="s6-2" name="s6-2"></a>
 
-### 7.2 已知限制
+### 6.2 已知限制
 
 **恢复与元数据**
 
@@ -5633,12 +5804,12 @@ classDiagram
 | 限制 | 影响 | 备注 |
 |---|---|---|
 | FTL 模块内部 API 仍演进 | host/boot 入口为 `ftl_interface.h`（API v1）；模块内部签名/枚举/访问器仍可能变 | `ftl_interface.h` 是 host/boot 契约；CLI 诊断仍是内部例外；用户后续可能换模块 API |
-| UT 测试源由用户维护 | 覆盖率以用户维护的测试集为准 | 不为 UT 回退生产代码；板端结果见 §7.1 的验证文档 |
+| UT 测试源由用户维护 | 覆盖率以用户维护的测试集为准 | 不为 UT 回退生产代码；板端结果见 §6.1 的验证文档 |
 | 每 die L2P 缓存的跨 LUN 公平性未实测 | 某归属可能占满 flush credit | 当前 `inflight.flush` 是每 cache 的 credit 池；后续按实测调 |
 
-<a id="s7-3" name="s7-3"></a>
+<a id="s6-3" name="s6-3"></a>
 
-### 7.3 后续阶段
+### 6.3 后续阶段
 
 | 阶段 | 内容 | 出口判据 |
 |---|---|---|
@@ -5648,31 +5819,31 @@ classDiagram
 | **API 定稿** | 按新接口重构调用点与文档 | 用户发话后再动 |
 | **性能/容量优化** | CLOCK 升级、GC bitmap、CP 批量写、N=4 表瘦身 | 有实测瓶颈后再排优先级 |
 
-<a id="s7-4" name="s7-4"></a>
+<a id="s6-4" name="s6-4"></a>
 
-### 7.4 明确不实现
+### 6.4 明确不实现
 
 | 项 | 原因 |
 |---|---|
 | RAID / XOR 恢复 | `CONFIG_FC_RAID` 保持 0；SLC 单盘优先级低（ADR-3） |
 | SLC Cache | 介质本身是 SLC（ADR-10） |
 | Cache Program 的提前确认 / write-back (写回) | 15h 不确认映射；见 ADR-15 的受限批次 |
-| NVMe host / doorbell 流控 | 学习主控不实现 NVMe；host 为 USB MSC / UART CLI（ADR-14） |
+| NVMe host / 门铃（doorbell）流控 | 学习主控不实现 NVMe；host 为 USB MSC / UART CLI（ADR-14） |
 | RTOS | 单线程 superloop + ISR 足够；主控常见形态 |
 | SDRAM 参与 FTL | DRAM-less 设计不依赖外置 DRAM |
 | `0x89` 读重试修正 | 本器件保留地址；用户明确不处理 |
 
 ---
 
-<a id="s8" name="s8"></a>
+<a id="s7" name="s7"></a>
 
-## 8. 附录
+## 7. 附录
 
 > 支撑摘要：P1~P6 的常量、结构与判据索引。
 
-<a id="s8-a" name="s8-a"></a>
+<a id="s7-a" name="s7-a"></a>
 
-### 8.A 常量/阈值总表
+### 7.A 常量/阈值总表
 
 > 值为设计参数；具体定义在对应模块头文件。这里只给名称、值/推导与设计含义，不列文件路径。
 > 改阈值前先读对应模块的“背景与需求”，确认它解决的是什么问题。
@@ -5838,9 +6009,9 @@ classDiagram
 
 > 内存占用与对象落点属于平台文档；本设计只约束 workspace 的所有权、访问温度与生命周期（§5.1.2）。不清零 workspace 必须由拥有它的模块显式初始化。
 
-<a id="s8-b" name="s8-b"></a>
+<a id="s7-b" name="s7-b"></a>
 
-### 8.B 当前结构索引
+### 7.B 当前结构索引
 
 > 只列类型/字段语义，不列文件路径；实现细节直接看代码。
 
@@ -5866,17 +6037,17 @@ classDiagram
 | `bbt_header_s` / `bbt_state_s` | BBT | 坏块位图 / 池游标 / 异步持久化 handle |
 | `cp_wear_entry_s` | checkpoint | CP 磨损快照条目（8 B/块） |
 
-<a id="s8-c" name="s8-c"></a>
+<a id="s7-c" name="s7-c"></a>
 
-### 8.C 静默失效与证据判据清单
+### 7.C 静默失效与证据判据清单
 
 静默失效、假通过与证据判据见 [`common/fault_capture.md`](common/fault_capture.md) 的「静默失效与证据判据清单」。本节不再在 FTL 设计文档中重复代码级例子。
 
 ---
 
-<a id="s8-d" name="s8-d"></a>
+<a id="s7-d" name="s7-d"></a>
 
-### 8.D 术语速查
+### 7.D 术语速查
 
 统一术语表见 [`../glossary.md`](../glossary.md)。本节不再维护副本；正文首次出现按
 「专业中文（English）」书写。
